@@ -43,6 +43,7 @@ import com.badmanners.murglar.lib.core.model.node.Node.Companion.bestCoverUrl
 import com.badmanners.murglar.lib.core.model.node.NodeType
 import com.badmanners.murglar.lib.core.model.radio.BaseRadio
 import com.badmanners.murglar.lib.core.model.track.BaseTrack
+import melos.core.PageCache
 import melos.download.Downloads
 import melos.host.Services
 import melos.host.Toasts
@@ -54,30 +55,79 @@ import melos.player.Status
 import androidx.compose.ui.window.Popup
 import kotlinx.coroutines.launch
 
-// Постраничная загрузка содержимого узла, как в Murglar: страницы до пустой, «Ещё» — следующая.
+// Постраничная загрузка содержимого узла, как в Murglar: страницы до пустой, следующая — сама, когда докрутили.
+// Страница, уже лежащая в кэше, показывается мгновенно, свежие данные приходят фоном и тихо подменяют кэш.
 class NodeContent(val node: Node) {
     val items = mutableStateListOf<Node>()
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var page = 0
     var end by mutableStateOf(false)
-    private val resolver = Services.forNode(node)?.murglar?.nodeResolver
+    private val service = Services.forNode(node)
+    private val resolver = service?.murglar?.nodeResolver
     val pageable = runCatching { node.nodeParameters.isPageable }.getOrDefault(false)
+
+    // ключ кэша: сервис + узел + страница + аккаунт (аккаунт — хеш логина, чтобы чужой вход не читал чужой кэш)
+    private val account = service?.murglar?.loginResolver?.let {
+        if (!it.isLogged) "anon" else Integer.toHexString(it.loginInfo.hashCode())
+    } ?: "anon"
+    private fun pageKey(p: Int) = "page:${service?.id ?: "local"}:${node.nodePath}:${if (pageable) p else 0}:$account"
+
+    private val pageSizes = mutableListOf<Int>()
+    private val bg = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val revalidated = mutableSetOf<Int>()
+    private var wantMore = false
+    private var lastPageSize = 0
+
+    /** Предзагрузка: следующая страница просится, когда докрутили до ~60% текущей. */
+    val prefetchAt get() = if (lastPageSize > 8) (lastPageSize * 0.4f).toInt().coerceIn(6, 30) else 6
+
+    private fun apply(list: List<Node>) {
+        val known = items.map { it.nodePath }.toSet()
+        val fresh = list.filter { it.nodePath !in known }
+        items += fresh; page++
+        pageSizes += fresh.size
+        lastPageSize = fresh.size
+        if (!pageable || fresh.isEmpty()) end = true
+    }
+
+    private suspend fun fetch(p: Int): List<Node>? =
+        runCatching { resolver!!.getNodeContent(node.nodePath, if (pageable) p else null) }
+            .onFailure { error = it.message ?: it.javaClass.simpleName }.getOrNull()
 
     suspend fun more() {
         val resolver = resolver ?: return
-        if (loading || end) return
+        if (end) return
+        if (loading) { wantMore = true; return }                 // затянувшаяся загрузка — запросим и следующую пачкой
         loading = true; error = null
-        runCatching { resolver.getNodeContent(node.nodePath, if (pageable) page else null) }
-            .onSuccess { list ->
-                val known = items.map { it.nodePath }.toSet()
-                val fresh = list.filter { it.nodePath !in known }
-                items += fresh; page++
-                if (!pageable || fresh.isEmpty()) end = true
+        val p = page
+        val cached = PageCache.get<List<Node>>(pageKey(p))
+        if (!cached.isNullOrEmpty()) {
+            val start = items.size
+            apply(cached)
+            loading = false
+            if (p !in revalidated) {                             // фон: сверяем кэш с сервисом, подмена без прыжков списка
+                revalidated += p
+                bg.launch(kotlinx.coroutines.Dispatchers.Main) {
+                    val fresh = runCatching { resolver.getNodeContent(node.nodePath, if (pageable) p else null) }.getOrNull() ?: return@launch
+                    val unique = fresh.distinctBy { it.nodePath }
+                    if (unique.isEmpty() || start + unique.size > items.size + 500) return@launch
+                    val old = minOf(cached.size, items.size - start).coerceAtLeast(0)
+                    repeat(old) { items.removeAt(start) }
+                    items.addAll(start, unique)
+                }
             }
-            .onFailure { error = it.message ?: it.javaClass.simpleName; end = true }
+            if (wantMore && !end) { wantMore = false; more() }
+            return
+        }
+        val list = fetch(p)
+        list?.let { PageCache.put(pageKey(p), it); apply(it) }
         loading = false
+        if (wantMore && !end && error == null) { wantMore = false; more() }
     }
+
+    /** Ошибка не глушит автодогрузку: повтор — по кнопке или после её сброса. */
+    val canAutoLoad get() = !end && error == null
 
     val tracks get() = items.filterIsInstance<BaseTrack>()
     val dirs get() = items.filter { it !is BaseTrack }
@@ -97,12 +147,58 @@ fun NodeScreen(node: Node) {
     val service = Services.forNode(node)
     val related = remember(node.nodePath) { runCatching { service?.murglar?.nodeResolver?.getRelatedNodePaths(node) }.getOrNull().orEmpty() }
     LaunchedEffect(node.nodePath) { content.more() }
-    val tracks = content.tracks
+    // сортировка ≠ «как в сервисе»: фоном собираем все страницы (до 5000 треков), сортируем локально
+    val sort = rememberTrackSort("node:${node.nodePath}")
+    var collecting by remember { mutableStateOf(false) }
+    LaunchedEffect(sort.value.key, content) {
+        if (sort.value.key == SortKey.SERVICE) return@LaunchedEffect
+        collecting = true
+        var guard = 0
+        while (content.canAutoLoad && content.tracks.size < 5000 && guard++ < 200) content.more()
+        collecting = false
+    }
+    val tracks = remember(content.items.size, sort.value) {
+        if (sort.value.key == SortKey.SERVICE) content.tracks else content.tracks.sortedWith(trackComparator(sort.value))
+    }
     val dirs = content.dirs
     val context = node.nodeName
 
-    ScrollList(Modifier.fillMaxSize()) {
+    // фильтр: по загруженным трекам мгновенно; совпадений мало — дополняем серверным поиском сервиса (450 мс, от 2 символов)
+    var filter by remember(node.nodePath) { mutableStateOf("") }
+    val q = filter.trim()
+    val filteredTracks = remember(tracks, q) { if (q.isEmpty()) tracks else tracks.filter { trackMatches(it, q) } }
+    val filteredDirs = remember(dirs, q) { if (q.isEmpty()) dirs else dirs.filter { nodeMatches(it, q) } }
+    var supplement by remember(node.nodePath) { mutableStateOf<List<BaseTrack>>(emptyList()) }
+    var supplementOn by remember(node.nodePath) { mutableStateOf(false) }
+    LaunchedEffect(q, node.nodePath) {
+        supplement = emptyList()
+        if (q.length < 2) return@LaunchedEffect
+        kotlinx.coroutines.delay(450)
+        if (filteredTracks.size > 3) return@LaunchedEffect
+        val s = service ?: return@LaunchedEffect
+        val root = runCatching { s.murglar.nodeResolver.getRootNodes(true)
+            .firstOrNull { it.nodeParameters.isSearchable && it.nodeParameters.contentNodeType == NodeType.TRACK } }.getOrNull() ?: return@LaunchedEffect
+        supplementOn = true
+        val found = runCatching {
+            val sn = s.murglar.nodeResolver.specifySearchableNode(root, q)
+            s.murglar.nodeResolver.getNodeContent(sn.nodePath, null).filterIsInstance<BaseTrack>()
+        }.getOrDefault(emptyList())
+        supplement = found.filter { t -> filteredTracks.none { it.mediaId == t.mediaId } }.take(10)
+        supplementOn = false
+    }
+
+    ScrollList(Modifier.fillMaxSize(), onNearEnd = { if (content.canAutoLoad) scope.launch { content.more() } }, nearEndItems = content.prefetchAt) {
+        item(key = "filter") {
+            FilterField(filter, { filter = it; ListFilter.text = it }, Modifier.padding(bottom = 8.dp),
+                placeholder = "Фильтр по названию, исполнителю, альбому")
+        }
         item {
+            androidx.compose.foundation.ContextMenuArea(items = {
+                listOf(
+                    if (melos.host.Pins.pinned(node)) androidx.compose.foundation.ContextMenuItem("Открепить") { melos.host.Pins.toggle(node) }
+                    else androidx.compose.foundation.ContextMenuItem("Закрепить") { melos.host.Pins.toggle(node); Toasts.shortNotify("Закреплено на Главной") }
+                )
+            }) {
             Row(Modifier.fillMaxWidth().padding(bottom = 14.dp).enter(0, node.nodePath), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Bottom) {
                 Cover(node.bestCoverUrl, 140.dp, shape = R.lg, round = node.nodeType == NodeType.ARTIST,
                     fallback = if (node.nodeType == NodeType.ARTIST) Ic.user else Ic.disc)
@@ -112,11 +208,11 @@ fun NodeScreen(node: Node) {
                     node.nodeSummary?.takeIf { it.isNotBlank() }?.let { Txt(it, color = p.muted, style = T.body, maxLines = 3) }
                     Spacer(Modifier.height(4.dp))
                     Row2 {
-                        if (tracks.isNotEmpty()) {
-                            PrimaryButton("Слушать", { Player.playList(tracks, 0, context); BrainBus.wave() }, icon = Ic.play)
-                            Btn("Перемешать", { Player.shuffle.value = true; Player.playList(tracks.shuffled(), 0, context); BrainBus.wave() }, icon = Ic.shuffle)
-                            Btn("В очередь", { Player.enqueue(tracks) }, icon = Ic.plus)
-                            Btn("Сохранить на устройство", { saveToDevice(tracks) }, icon = Ic.download)
+                        if (filteredTracks.isNotEmpty()) {
+                            PrimaryButton("Слушать", { Player.playList(filteredTracks, 0, context); BrainBus.wave() }, icon = Ic.play)
+                            Btn("Перемешать", { Player.shuffle.value = true; Player.playList(filteredTracks.shuffled(), 0, context); BrainBus.wave() }, icon = Ic.shuffle)
+                            Btn("В очередь", { Player.enqueue(filteredTracks) }, icon = Ic.plus)
+                            Btn("Сохранить на устройство", { saveToDevice(filteredTracks) }, icon = Ic.download)
                         }
                         val likeable = runCatching { node.nodeParameters.isLikeable && service!!.murglar.nodeResolver.supportsLikes }.getOrDefault(false)
                         if (likeable) RoundButton(Ic.heart, {
@@ -127,22 +223,40 @@ fun NodeScreen(node: Node) {
                             }
                         }, size = 36.dp)
                     }
+                    if (tracks.isNotEmpty()) Row2 {
+                        SortPill(sort)
+                        if (collecting) Txt("собираю все треки…", Modifier.padding(start = 6.dp), p.muted, T.small)
+                    }
                     if (related.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         related.forEach { r -> Pill(r.name, icon = relIcon(r)) { Nav.go(Screen.OpenPath(r.path, r.name)) } }
                     }
                 }
             }
         }
-        if (dirs.isNotEmpty()) item {
+            }
+        if (filteredDirs.isEmpty() && filteredTracks.isEmpty() && content.loading) item(key = "skeleton") { SkeletonRows(10) }
+        if (filteredDirs.isNotEmpty()) item {
             FlowRow(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                dirs.forEachIndexed { i, d ->
+                filteredDirs.forEachIndexed { i, d ->
                     if (d.bestCoverUrl == null && d.nodeType == NodeType.NODE) Box(Modifier.width(300.dp)) { DirRow(d) { openNode(d) } }
                     else NodeCard(d, index = i) { openNode(d) }
                 }
             }
         }
-        itemsIndexed(tracks, key = { _, t -> t.nodePath.toString() }) { i, t ->
-            TrackRow(t, i, { Player.playList(tracks, i, context) }, Modifier.enter(i, t.nodePath), showCover = node.nodeType != NodeType.ALBUM)
+        itemsIndexed(filteredTracks, key = { _, t -> t.nodePath.toString() }) { i, t ->
+            TrackRow(t, i, { Player.playList(filteredTracks, i, context) }, Modifier.enter(i, t.nodePath), showCover = node.nodeType != NodeType.ALBUM, query = q)
+        }
+        // мало совпадений в списке — серверное дополнение из поиска этого сервиса
+        if (q.length >= 2 && (supplementOn || supplement.isNotEmpty())) {
+            item(key = "sup-h") {
+                Row2(Modifier.padding(top = 12.dp, bottom = 4.dp)) {
+                    Cap("Похоже, из поиска ${service?.name ?: ""}")
+                }
+            }
+            if (supplement.isEmpty()) item(key = "sup-l") { Txt("Ищу на ${service?.name ?: "сервисе"}…", Modifier.padding(8.dp), p.muted, T.small) }
+            itemsIndexed(supplement, key = { _, t -> "sup${t.mediaId}" }) { i, t ->
+                TrackRow(t, i, { Player.playList(supplement, i, "Поиск: $q") }, Modifier.enter(i, t.mediaId), query = q)
+            }
         }
         item { Footer(content) { scope.launch { content.more() } } }
     }
@@ -265,7 +379,7 @@ fun TrackScreen(track: BaseTrack) {
             itemsIndexed(shown, key = { _, t -> "${r.path}/${t.nodePath}" }) { i, t ->
                 TrackRow(t, i, { Player.playList(tracks, i, title) }, Modifier.enter(i, t.nodePath), showCover = !album)
             }
-            if (c.loading && c.items.isEmpty()) item(key = "l${r.path}") { Txt("Загружаю…", Modifier.padding(8.dp), p.muted, T.small) }
+            if (c.loading && c.items.isEmpty()) item(key = "l${r.path}") { SkeletonRows(5) }
             c.error?.let { e -> item(key = "e${r.path}") { Txt(e, Modifier.padding(8.dp), p.critical, T.small, maxLines = 3) } }
         }
     }
@@ -277,7 +391,7 @@ private val serviceNameIn = mapOf("Яндекс Музыка" to "Яндекс �
 private fun relIcon(r: NamedPath) = when (r.type) { NodeType.ARTIST -> Ic.user; NodeType.ALBUM -> Ic.disc; NodeType.RADIO -> Ic.wave; else -> Ic.link }
 
 @Composable
-fun Footer(content: NodeContent, onMore: () -> Unit) {
+fun Footer(content: NodeContent, onRetry: () -> Unit) {
     val p = pal
     Box(Modifier.fillMaxWidth().padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
         when {
@@ -287,9 +401,10 @@ fun Footer(content: NodeContent, onMore: () -> Unit) {
                 val s = Services.forNode(content.node)
                 if (s != null && !s.murglar.loginResolver.isLogged && s.murglar.loginResolver.credentialsLoginVariants.isNotEmpty())
                     Btn("Войти в ${s.name}", { Nav.loginFor = s.id; Nav.sheet = Sheet.SETTINGS })
+                Btn("Повторить", onRetry, icon = Ic.refresh)
             }
             content.items.isEmpty() && content.end -> Txt("Здесь пусто", color = p.muted, style = T.small)
-            !content.end -> Pill("Ещё", icon = Ic.plus, onClick = onMore)
+            // конец списка без пустоты — ничего лишнего: следующая страница подгружается сама
         }
     }
 }
@@ -318,10 +433,18 @@ fun PathScreen(s: Screen.OpenPath) {
 fun SnapScreen(title: String, hint: String, snaps: List<Snap>, onRemove: (Snap) -> Unit, onClear: (() -> Unit)? = null) {
     val p = pal
     val scope = rememberCoroutineScope()
+    // «дата добавления» — исходный порядок (новые сверху); остальное сортируем локально
+    val sort = rememberTrackSort("history:$title")
+    val sorted = remember(snaps.size, sort.value) {
+        if (sort.value.key == SortKey.SERVICE) snaps else snaps.sortedWith(snapComparator(sort.value))
+    }
+    var filter by remember(title) { mutableStateOf("") }
+    val q = filter.trim()
+    val shown = remember(sorted, q) { if (q.isEmpty()) sorted else sorted.filter { Library.matches(it, q) } }
     fun play(from: Int) = scope.launch {
-        val tracks = Library.resolve(snaps)
+        val tracks = Library.resolve(shown)
         if (tracks.isEmpty()) { Toasts.error("Сервисы этих треков сейчас недоступны"); return@launch }
-        val start = tracks.indexOfFirst { it.mediaId == snaps[from].mediaId }.coerceAtLeast(0)
+        val start = tracks.indexOfFirst { it.mediaId == shown[from].mediaId }.coerceAtLeast(0)
         Player.playList(tracks, start, title); BrainBus.wave()
     }
     ScrollList(Modifier.fillMaxSize()) {
@@ -334,15 +457,17 @@ fun SnapScreen(title: String, hint: String, snaps: List<Snap>, onRemove: (Snap) 
                     PrimaryButton("Слушать", { play(0) }, icon = Ic.play)
                     Btn("Перемешать", { Player.shuffle.value = true; play((snaps.indices).random()) }, icon = Ic.shuffle)
                     onClear?.let { Btn("Очистить", it, danger = true) }
+                    SortPill(sort)
                 }
+                if (snaps.isNotEmpty()) FilterField(filter, { filter = it }, Modifier.padding(top = 4.dp))
             }
         }
-        itemsIndexed(snaps, key = { _, s -> s.mediaId }) { i, s -> SnapRow(s, i, { play(i) }, { onRemove(s) }) }
+        itemsIndexed(shown, key = { _, s -> s.mediaId }) { i, s -> SnapRow(s, i, { play(i) }, { onRemove(s) }, query = q) }
     }
 }
 
 @Composable
-fun SnapRow(s: Snap, i: Int, onPlay: () -> Unit, onRemove: () -> Unit) {
+fun SnapRow(s: Snap, i: Int, onPlay: () -> Unit, onRemove: () -> Unit, query: String = "") {
     val p = pal
     val current by Player.current.collectAsState()
     val isCur = current?.mediaId == s.mediaId
@@ -350,8 +475,8 @@ fun SnapRow(s: Snap, i: Int, onPlay: () -> Unit, onRemove: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Cover(s.cover, 40.dp)
         Column(Modifier.weight(1f)) {
-            Txt(s.title, color = if (isCur) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
-            Txt(listOfNotNull(s.artists, Services.byId(s.service)?.name).joinToString(" · "), color = p.muted, style = T.small)
+            Txt(highlighted(s.title, query, p.acc), color = if (isCur) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
+            Txt(highlighted(listOfNotNull(s.artists, Services.byId(s.service)?.name).joinToString(" · "), query, p.acc), color = p.muted, style = T.small)
         }
         IconBtn(Ic.x, onRemove, size = 14.dp)
         Txt(if (s.durationMs > 0) fmt(s.durationMs) else "LIVE", color = p.muted, style = T.num)
@@ -434,7 +559,11 @@ fun LibraryScreen() {
     val shown = remember(rows, q2) {
         if (q2.length < 2) rows else rows.filter { Library.matches(it.snap, q2) }
     }
-    val visible = if (onlyDownloaded) shown.filter { it.track != null } else shown
+    val sort = rememberTrackSort("library")
+    val visible = remember(shown, onlyDownloaded, sort.value) {
+        val base = if (onlyDownloaded) shown.filter { it.track != null } else shown
+        if (sort.value.key == SortKey.SERVICE) base else base.sortedWith { x, y -> snapComparator(sort.value).compare(x.snap, y.snap) }
+    }
 
     Column(Modifier.fillMaxSize()) {
         ScrollList(Modifier.weight(1f)) {
@@ -450,7 +579,7 @@ fun LibraryScreen() {
                         Icon(Ic.wave, p.warn, size = 16.dp)
                         Txt("Нет сети — показаны скачанные", color = p.txt.copy(alpha = .9f), style = T.small)
                     }
-                    Input(query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Поиск по медиатеке", leading = Ic.search)
+                    FilterField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Поиск по названию, исполнителю, альбому")
                     Seg(listOf(false to "Все", true to "Скачано"), onlyDownloaded, { onlyDownloaded = it }, small = true)
                     Row2 {
                         val playable = visible.mapNotNull { it.track }
@@ -460,21 +589,22 @@ fun LibraryScreen() {
                         }
                         if (!offline && mix.isNotEmpty()) Btn("Сохранить на устройство", { saveToDevice(mix) }, icon = Ic.download)
                         if (!offline) Btn(if (loading) "Обновляю…" else "Обновить", { melos.library.ServiceLikes.refresh() }, icon = Ic.refresh)
+                        SortPill(sort)
                     }
                 }
             }
-            if (loading && mix.isEmpty() && !offline) item { Txt("Загружаю ваши лайки…", Modifier.padding(8.dp), p.muted) }
+            if (loading && mix.isEmpty() && !offline) item { SkeletonRows(8) }
             itemsIndexed(visible, key = { _, r -> r.snap.mediaId }) { i, r ->
                 if (r.track != null) TrackRow(r.track, i, {
                     val playable = visible.mapNotNull { it.track }
                     Player.playList(playable, playable.indexOfFirst { it.mediaId == r.track!!.mediaId }.coerceAtLeast(0), "Медиатека")
-                }, Modifier.enter(i, r.snap.mediaId))
+                }, Modifier.enter(i, r.snap.mediaId), query = q2)
                 else Row(Modifier.fillMaxWidth().enter(i, r.snap.mediaId).padding(horizontal = 8.dp, vertical = 6.dp).alpha(0.45f),
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Cover(r.snap.cover, 40.dp)
                     Column(Modifier.weight(1f)) {
-                        Txt(r.snap.title, style = T.body.copy(fontWeight = FontWeight.Medium))
-                        Txt(r.snap.artists, color = p.muted, style = T.small)
+                        Txt(highlighted(r.snap.title, q2, p.acc), style = T.body.copy(fontWeight = FontWeight.Medium))
+                        Txt(highlighted(r.snap.artists, q2, p.acc), color = p.muted, style = T.small)
                     }
                     Txt("не скачано", color = p.muted, style = T.small)
                 }

@@ -33,6 +33,7 @@ class BeatStructure {
     private var peak = 0.05f
     private val fast = OnePole(0.02f, 0.20f)
     private val bassFast = OnePole(0.02f, 0.20f)
+    private val hiFast = OnePole(0.02f, 0.20f)      // верха: удар дропа без баса (вокал/синты/гитары)
     private val slow = OnePole(1.8f, 1.8f)
     private val long = OnePole(3.0f, 40.0f)   // «обычный громкий уровень»; замораживается в провале
     private val hiSlow = OnePole(1.2f, 1.2f)
@@ -55,6 +56,7 @@ class BeatStructure {
 
         val f = fast.step(en, dt)
         val bf = bassFast.step(bn, dt)
+        val hf = hiFast.step(hn, dt)
         val sl = slow.step(en, dt)
         val hs = hiSlow.step(hn, dt)
         if ((phase == Phase.NORMAL || phase == Phase.DROP) && sl > 0.2f) long.step(en, dt)
@@ -82,7 +84,7 @@ class BeatStructure {
                 tension += (target - tension) * (1f - exp(-dt / 0.5f))
                 if (phase == Phase.BREAKDOWN && tension > 0.3f) phase = Phase.BUILD
                 else if (phase == Phase.BUILD && tension < 0.15f) phase = Phase.BREAKDOWN
-                val hit = tIn > 1.0f && cool == 0f && f > max(0.6f * lg, 2.0f * slowPrev) && bf > 0.45f
+                val hit = tIn > 1.0f && cool == 0f && f > max(0.6f * lg, 2.0f * slowPrev) && (bf > 0.45f || hf > 0.5f)
                 if (hit) {
                     dropEvent = true
                     dropStrength = clamp01((f - slowPrev) / lg)
@@ -103,7 +105,7 @@ class BeatStructure {
 
     fun reset() {
         phase = Phase.NORMAL; calm = 0f; tension = 0f; drop = 0f; inhale = 0f; dropEvent = false
-        peak = 0.05f; fast.v = 0f; bassFast.v = 0f; slow.v = 0f; long.v = 0f; hiSlow.v = 0f
+        peak = 0.05f; fast.v = 0f; bassFast.v = 0f; hiFast.v = 0f; slow.v = 0f; long.v = 0f; hiSlow.v = 0f
         hist.clear(); prevSlow = 0f; tIn = 0f; lowT = 0f; highT = 0f; cool = 0f
     }
 }

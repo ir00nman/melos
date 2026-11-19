@@ -13,6 +13,11 @@ plugins/*.jar
 # портативная сборка под Windows (packaging/windows/build.sh)
 dist/
 
+# снимки-бандлы исходников и резервные копии .git — не история проекта
+flayersrc/
+flayersrc.zip
+.git-broken/
+
 # сессионные данные ZCode и краш-логи JVM
 .zcode/
 hs_err_pid*.log

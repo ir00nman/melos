@@ -193,7 +193,7 @@ private fun MoreMenu(withSleep: Boolean) {
 // появляется ручка и подсказка со временем; клик и перетаскивание — перемотка.
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun Seek(modifier: Modifier = Modifier) {
+internal fun Seek(modifier: Modifier = Modifier) {
     val p = pal
     val time by Player.time.collectAsState()
     val length by Player.length.collectAsState()

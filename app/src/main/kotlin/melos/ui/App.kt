@@ -51,7 +51,7 @@ import melos.player.Player
 import melos.player.Status
 
 @Composable
-fun App(topInset: Int = 0) {
+fun App(topInset: Int = 0, onCompactChanged: (Boolean) -> Unit = {}) {
     MelosTheme {
         val p = pal
         val track by Player.current.collectAsState()
@@ -71,6 +71,9 @@ fun App(topInset: Int = 0) {
             Backdrop()
             CoverGlow(Look.coverColor)
             androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+            val compact = maxWidth < 600.dp || maxHeight < 300.dp
+            LaunchedEffect(compact) { onCompactChanged(compact) }
+            if (compact) MiniPlayer() else {
             val rail = maxWidth < 1180.dp
             Column(Modifier.fillMaxSize().padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = (8 + topInset).dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -81,6 +84,7 @@ fun App(topInset: Int = 0) {
                 PlayerBar()
             }
             }
+            if (!compact) {
             // «назад / вперёд» — слева сверху, как в браузере (на маке — сразу за кнопками окна)
             NavArrows(Modifier.align(Alignment.TopStart).padding(start = if (melos.core.Paths.isMac) 80.dp else 10.dp, top = 2.dp))
             ChromiumDownload(Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
@@ -94,6 +98,9 @@ fun App(topInset: Int = 0) {
                 Sheet.SETTINGS, Sheet.PLUGINS -> SettingsSheet()
                 Sheet.EQ -> EqSheet()
                 null -> {}
+            }
+            if (Nav.palette) PaletteOverlay()
+            }
             }
         }
     }

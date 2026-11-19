@@ -67,10 +67,14 @@ object Library {
     var offlineTrackBuilder: ((Snap) -> BaseTrack?)? = null
 
     /** Строка Медиатеки отвечает запросу: все слова — в названии, исполнителе или альбоме. */
-    fun matches(snap: Snap, query: String): Boolean {
+    fun matches(snap: Snap, query: String): Boolean =
+        wordsMatch(query, snap.title, snap.artists, snap.album.orEmpty())
+
+    /** Все слова запроса должны найтись в одном из полей. */
+    fun wordsMatch(query: String, vararg fields: String): Boolean {
         val words = query.trim().split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty()) return true
-        val hay = TrackMatch.norm("${snap.title} ${snap.artists} ${snap.album ?: ""}")
+        val hay = TrackMatch.norm(fields.joinToString(" "))
         return words.all { TrackMatch.norm(it) in hay }
     }
     val history = SnapList("history", 300)

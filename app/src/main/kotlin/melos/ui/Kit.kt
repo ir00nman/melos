@@ -82,6 +82,15 @@ fun Txt(
 )
 
 @Composable
+fun Txt(
+    text: androidx.compose.ui.text.AnnotatedString, modifier: Modifier = Modifier, color: Color = pal.txt, style: TextStyle = T.body,
+    maxLines: Int = 1, weight: FontWeight? = null,
+) = BasicText(
+    text, modifier, style.copy(color = color, fontWeight = weight ?: style.fontWeight),
+    overflow = TextOverflow.Ellipsis, maxLines = maxLines, softWrap = maxLines > 1,
+)
+
+@Composable
 fun Card(modifier: Modifier = Modifier, shape: Shape = R.lg, color: Color = pal.card, pad: Dp = 16.dp, content: @Composable ColumnScope.() -> Unit) =
     Column(modifier.clip(shape).background(color).border(1.dp, pal.bd, shape).padding(pad), content = content)
 

@@ -41,8 +41,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.badmanners.murglar.lib.core.model.node.Node
+import com.badmanners.murglar.lib.core.model.node.Node.Companion.bestCoverUrl
 import com.badmanners.murglar.lib.core.model.node.NodeType
 import com.badmanners.murglar.lib.core.model.track.BaseTrack
+import melos.host.Pins
 import melos.host.Service
 import melos.host.Services
 import melos.host.Toasts
@@ -54,12 +56,40 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+
+// «Продолжить» — последние ~50 треков истории (Главная и палитра ⌘K).
+private val ioScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+
+fun continueHistory() = ioScope.launch {
+    val tr = Library.resolve(Library.history.items.value.take(50))
+    if (tr.isNotEmpty()) { Player.playList(tr, 0, "История"); BrainBus.wave() } else Toasts.error("Слушанных треков ещё нет")
+}
+
+/** Случайный микс из медиатеки: лайки сервисов + избранное, перемешать и играть 50. */
+fun randomMix() = ioScope.launch {
+    val favs = Library.resolve(Library.favorites.items.value.take(150))
+    val mix = (melos.library.ServiceLikes.all.value.flatMap { it.tracks } + favs).distinctBy { it.mediaId }.shuffled().take(50)
+    if (mix.isEmpty()) Toasts.error("Медиатека пуста — добавьте треки в избранное")
+    else { Player.playList(mix, 0, "Случайный микс"); BrainBus.wave() }
+}
+
+private val strList = kotlinx.serialization.builtins.ListSerializer(kotlinx.serialization.serializer<String>())
+
+/** Последние поисковые запросы — чипы на Главной. */
+fun recentSearches(): List<String> = melos.core.Settings.store.string("search.recent")
+    ?.let { runCatching { melos.core.json.decodeFromString(strList, it) }.getOrNull() } ?: emptyList()
+
+fun rememberSearch(q: String) {
+    if (q.length < 2) return
+    melos.core.Settings.store.put("search.recent", melos.core.json.encodeToString(strList, (listOf(q) + recentSearches().filter { !it.equals(q, true) }).take(8)))
+}
+
 private class SearchSection(val service: Service, val root: Node, val content: NodeContent)
 
 private fun searchRoots(s: Service) = runCatching { s.murglar.nodeResolver.getRootNodes(true).filter { it.nodeParameters.isSearchable } }.getOrDefault(emptyList())
 
 /** Вкладка поиска сервиса — по тому, что ищет раздел, как на сайтах: Треки, Альбомы, Исполнители, Плейлисты. */
-private fun tabLabel(root: Node) = when (root.nodeParameters.contentNodeType) {
+internal fun tabLabel(root: Node) = when (root.nodeParameters.contentNodeType) {
     NodeType.TRACK -> "Треки"; NodeType.ALBUM -> "Альбомы"; NodeType.ARTIST -> "Исполнители"; NodeType.PLAYLIST -> "Плейлисты"
     NodeType.PODCAST -> "Подкасты"; NodeType.AUDIOBOOK -> "Аудиокниги"; else -> root.nodeName.substringBefore(':')
 }
@@ -116,6 +146,7 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
         sections = list
         refs = emptyList()
         extra = emptyList()
+        rememberSearch(q)
         coroutineScope {
             launch {
                 refs = melos.search.Reference.lookup(q)                          // эталон и подсказки «чья песня»
@@ -148,7 +179,6 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
         val gate = kotlinx.coroutines.sync.Semaphore(6)
         coroutineScope { toMeasure.forEach { t -> launch(kotlinx.coroutines.Dispatchers.IO) { gate.acquire(); try { vk.measure(t) } finally { gate.release() }; measured++ } } }
     }
-    var showAll by remember(query) { mutableStateOf(false) }
     // самого популярного трека из каталогов нет в выдаче — догружаем ещё страницу с каждой площадки, потом честно пишем
     val missing = if (!everywhere || refs.isEmpty()) null else remember(merged, refs) { melos.search.TrackMatch.missingOriginal(query, refs, merged) }
     var dug by remember(query) { mutableStateOf(false) }
@@ -158,7 +188,9 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
         coroutineScope { (trackSecs + extra).filter { !it.content.end }.map { async { it.content.more() } }.awaitAll() }
     }
 
-    ScrollList(Modifier.fillMaxSize()) {
+    ScrollList(Modifier.fillMaxSize(), onNearEnd = {
+        if (query.trim().length >= 2) scope.launch { (sections + extra).filter { it.content.canAutoLoad }.map { async { it.content.more() } }.awaitAll() }
+    }) {
         item {
             Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (scoped != null) Txt("Поиск · ${scoped.name}", style = T.h1)
@@ -195,9 +227,8 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
                     Txt("Оригинал «${missing.artists.joinToString(", ")} — ${missing.title}» (${fmt(missing.durationMs)}) на ваших площадках не нашёлся — ниже похожие версии",
                         Modifier.padding(start = 8.dp, bottom = 6.dp), p.warn, T.small, maxLines = 2)
             }
-            val shown = if (showAll) merged else merged.take(12)
             val queue = merged.map { it.best.track }
-            shown.forEachIndexed { i, g ->
+            merged.forEachIndexed { i, g ->
                 item(key = "m${g.best.track.mediaId}") {
                     TrackRow(g.best.track, i, { Player.playList(queue, i, "Поиск: $query") }, Modifier.enter(i, g.best.track.mediaId),
                         trailing = { MatchBadge(g) })
@@ -205,14 +236,14 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
             }
             item(key = "merged-f") {
                 when {
-                    merged.isEmpty() && trackSecs.any { it.content.loading } -> Txt("Ищу на всех площадках…", Modifier.padding(8.dp), p.muted, T.small)
+                    merged.isEmpty() && trackSecs.any { it.content.loading } -> SkeletonRows(6)
                     merged.isEmpty() -> Txt("Ничего не нашлось", Modifier.padding(8.dp), p.muted, T.small)
-                    !showAll && merged.size > 12 -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Pill("Ещё ${merged.size - 12}", icon = Ic.plus) { showAll = true }
-                    }
                 }
                 trackSecs.filter { it.content.error != null }.forEach { s ->
-                    Txt("${s.service.name}: ${s.content.error}", Modifier.padding(horizontal = 8.dp, vertical = 2.dp), p.critical, T.small, maxLines = 2)
+                    Row2(Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
+                        Txt("${s.service.name}: ${s.content.error}", Modifier.weight(1f), p.critical, T.small, maxLines = 2)
+                        Pill("Повторить", icon = Ic.refresh) { scope.launch { s.content.more() } }
+                    }
                 }
             }
         }
@@ -243,12 +274,13 @@ fun SearchScreen(initial: String, serviceId: String? = null) {
             }
             item(key = "f${sec.service.id}/${sec.root.nodeId}") {
                 when {
-                    sec.content.loading && sec.content.items.isEmpty() -> Txt("Ищу…", Modifier.padding(8.dp), p.muted, T.small)
-                    sec.content.error != null -> Txt(sec.content.error!!, Modifier.padding(8.dp), p.critical, T.small, maxLines = 3)
-                    sec.content.items.isEmpty() && sec.content.end -> Txt("Ничего не нашлось", Modifier.padding(8.dp), p.muted, T.small)
-                    filter != null && !sec.content.end -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Pill("Ещё", icon = Ic.plus) { scope.launch { sec.content.more() } }
+                    sec.content.loading && sec.content.items.isEmpty() -> SkeletonRows(4)
+                    sec.content.error != null -> Row2(Modifier.padding(8.dp)) {
+                        Txt(sec.content.error!!, Modifier.weight(1f), p.critical, T.small, maxLines = 3)
+                        Pill("Повторить", icon = Ic.refresh) { scope.launch { sec.content.more() } }
                     }
+                    sec.content.items.isEmpty() && sec.content.end -> Txt("Ничего не нашлось", Modifier.padding(8.dp), p.muted, T.small)
+                    // дальше — бесконечная прокрутка: следующая страница подгружается сама
                 }
             }
         }
@@ -325,12 +357,35 @@ fun SpectrumDots(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun QuickTile(label: String, logo: String? = null, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, cover: String? = null, onClick: () -> Unit) {
+    val p = pal
+    Column(Modifier.width(96.dp).clip(R.md).lux(onClick, R.md, bloom = false).padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.size(64.dp).clip(R.md).background(p.chip).border(1.dp, p.bd, R.md), contentAlignment = Alignment.Center) {
+            when {
+                cover != null -> Cover(cover, 64.dp, shape = R.md)
+                logo != null -> ServiceLogo(logo, 30.dp)
+                icon != null -> Icon(icon, p.txt.copy(alpha = .85f), size = 26.dp)
+            }
+        }
+        Txt(label, style = T.small.copy(textAlign = TextAlign.Center), maxLines = 2)
+    }
+}
+
+@Composable
 private fun IdleHome() {
     val p = pal
     val history by Library.history.items.collectAsState()
     val services by Services.all.collectAsState()
-    val scope = rememberCoroutineScope()
+    Services.revision.collectAsState().value
     var vlc by remember { mutableStateOf(Player.available) }
+    // «Моя волна» каждого сервиса — плиткой
+    val waves = remember(services) { services.mapNotNull { s ->
+        runCatching { s.murglar.nodeResolver.getRootNodes(false).firstOrNull { it.nodeType == NodeType.RADIO } }.getOrNull()?.let { s to it }
+    } }
+    val often = remember(history) { history.groupingBy { it.mediaId }.eachCount().entries.filter { it.value >= 2 }
+        .sortedByDescending { it.value }.take(5).mapNotNull { e -> history.firstOrNull { it.mediaId == e.key } } }
+    val searches = remember(history) { recentSearches() }
+    val pins = Pins.list
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val many = maxWidth > 900.dp
         Column(Modifier.fillMaxSize()) {
@@ -354,18 +409,43 @@ private fun IdleHome() {
                     }
                 }
             }
-            Txt("Меню сервисов — слева", color = p.txt.copy(alpha = .8f), style = T.h2.copy(textAlign = TextAlign.Center), maxLines = 2)
             Row2(gap = 8.dp) {
-                if (history.isNotEmpty()) PrimaryButton("Продолжить", {
-                    scope.launch { val tr = Library.resolve(history.take(50)); if (tr.isNotEmpty()) { Player.playList(tr, 0, "История"); BrainBus.wave() } }
-                }, icon = Ic.play)
+                if (history.isNotEmpty()) PrimaryButton("Продолжить", { continueHistory() }, icon = Ic.play)
+            }
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (waves.isNotEmpty() || often.size >= 2 || pins.isNotEmpty() || Pins.last != null) {
+                    Cap("Быстрый запуск")
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        waves.forEach { (s, radio) -> item(key = "w${s.id}") { QuickTile("Моя волна", logo = s.id) { openNode(radio) } } }
+                        item(key = "likes") { QuickTile("Мне нравится", icon = Ic.heart) { Nav.go(Screen.Favorites) } }
+                        item(key = "mix") { QuickTile("Случайный микс", icon = Ic.shuffle) { randomMix() } }
+                        if (often.size >= 2) item(key = "often") {
+                            QuickTile("Часто слушаете", icon = Ic.clock) {
+                                ioScope.launch { val tr = Library.resolve(often); if (tr.isNotEmpty()) { Player.playList(tr, 0, "Часто слушаете"); BrainBus.wave() } }
+                            }
+                        }
+                        Pins.last?.let { last -> item(key = "last") { QuickTile(last.nodeName, cover = last.bestCoverUrl) { openNode(last) } } }
+                    }
+                }
+                if (pins.isNotEmpty()) {
+                    Cap("Закреплённое", Modifier.padding(top = 4.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(pins, key = { it.nodePath.toString() }) { n -> QuickTile(n.nodeName, cover = n.bestCoverUrl) { openNode(n) } }
+                    }
+                }
+                if (searches.isNotEmpty()) {
+                    Cap("Поиск", Modifier.padding(top = 4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        searches.forEach { q -> Pill(q) { Nav.go(Screen.Search(q)) } }
+                    }
+                }
             }
             if (history.isNotEmpty()) {
                 Cap("Недавнее", Modifier.padding(top = 6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     history.take(if (many) 10 else 6).forEachIndexed { i, s ->
                         Column(Modifier.width(84.dp).enter(i, s.mediaId).lux({
-                            scope.launch { val tr = Library.resolve(listOf(s)); if (tr.isNotEmpty()) { Player.playList(tr); BrainBus.wave() } }
+                            ioScope.launch { val tr = Library.resolve(listOf(s)); if (tr.isNotEmpty()) { Player.playList(tr); BrainBus.wave() } }
                         }, R.md, bloom = false).padding(2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Cover(s.cover, 80.dp, shape = R.md)
                             Txt(s.title, style = T.small, color = p.txt.copy(alpha = .9f))

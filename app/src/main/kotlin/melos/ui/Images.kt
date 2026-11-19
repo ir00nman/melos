@@ -22,7 +22,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 
-// Загрузка обложек (http и file:) с памятью на последние ~200 картинок.
+// Загрузка обложек (http и file:): память (~200 картинок) + диск (лимит — общий с кэшем страниц, в PageCache.trim).
 object Images {
     private val http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(10)).build()
     private val cache = object : LinkedHashMap<String, ImageBitmap>(256, 0.75f, true) {
@@ -31,15 +31,25 @@ object Images {
     private val skia = object : LinkedHashMap<String, Image>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Image>?) = size > 20
     }
+    private val coversDir: File get() = File(melos.core.Paths.cache, "covers").apply { mkdirs() }
+    private var writes = 0
+
+    private fun diskFile(url: String) = File(coversDir, melos.core.PageCache.sha(url))
 
     fun cached(url: String) = synchronized(cache) { cache[url] }
 
     suspend fun load(url: String, size: Int = 160): ImageBitmap? = cached("$url@$size") ?: withContext(Dispatchers.IO) {
         runCatching {
+            val f = diskFile(url)
             val bytes = when {
                 url.startsWith("file:") -> File(URI(url)).readBytes()
+                f.isFile -> f.readBytes()                        // обложка уже на диске — сеть не тревожим
                 else -> http.send(HttpRequest.newBuilder(URI(url)).header("User-Agent", "Mozilla/5.0 Melos").timeout(Duration.ofSeconds(15)).build(),
                     HttpResponse.BodyHandlers.ofByteArray()).takeIf { it.statusCode() in 200..299 }?.body() ?: return@runCatching null
+            }
+            if (!url.startsWith("file:") && !f.isFile) runCatching {
+                f.writeBytes(bytes)
+                if (++writes % 40 == 0) melos.core.PageCache.trim()   // лимит проверяем изредка, не на каждой обложке
             }
             val img = Image.makeFromEncoded(bytes)
             synchronized(skia) { skia[url] = img }

@@ -26,7 +26,23 @@ object ServiceLikes {
     private val _ids = MutableStateFlow<Set<String>>(emptySet()); val ids = _ids.asStateFlow()
     private val _loading = MutableStateFlow(false); val loading = _loading.asStateFlow()
 
+    // ключ кэша с составом аккаунтов: другой вход не должен видеть чужие лайки
+    private fun accountKey() = Services.all.value
+        .joinToString("|") { s -> s.id + if (s.murglar.loginResolver.isLogged) Integer.toHexString(s.murglar.loginResolver.loginInfo.hashCode()) else "anon" }
+        .hashCode()
+
+    /** Кэш с прошлого запуска показываем сразу, свежие лайки приходят фоном. */
+    private fun loadCached() {
+        val saved = melos.core.PageCache.get<List<Pair<String, List<BaseTrack>>>>("likes:${accountKey()}") ?: return
+        val restored = saved.mapNotNull { (sid, tracks) -> Services.byId(sid)?.let { Liked(it, tracks) } }
+        if (restored.isEmpty()) return
+        _all.value = restored
+        _ids.value = restored.flatMap { it.tracks.map { t -> t.mediaId } }.toSet()
+        Log.i("Likes", "из кэша: ${restored.sumOf { it.tracks.size }} треков")
+    }
+
     fun start() {
+        loadCached()
         Services.revision.debounce(600).onEach { refresh() }.launchIn(scope)
     }
 
@@ -35,6 +51,7 @@ object ServiceLikes {
         val result = Services.all.value.mapNotNull { s -> runCatching { load(s) }.onFailure { Log.w("Likes", "${s.id}: ${it.message}") }.getOrNull() }
         _all.value = result
         _ids.value = result.flatMap { l -> l.tracks.map { it.mediaId } }.toSet()
+        if (result.any { it.tracks.isNotEmpty() }) melos.core.PageCache.put("likes:${accountKey()}", result.map { it.service.id to it.tracks })
         _loading.value = false
     }
 

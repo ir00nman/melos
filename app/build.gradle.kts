@@ -71,5 +71,7 @@ compose.desktop {
 tasks.test { useJUnitPlatform() }
 
 tasks.processResources {
+    // appVersion — вход задачи: иначе при смене -PappVersion ресурс остаётся старым из кэша
+    inputs.property("appVersion", appVersion)
     filesMatching("melos/version.txt") { expand("version" to appVersion) }
 }

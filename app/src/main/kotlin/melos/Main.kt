@@ -193,7 +193,7 @@ fun main() {
         ) {
             val mac = Paths.isMac
             LaunchedOnce {
-                window.minimumSize = Dimension(980, 640)
+                window.minimumSize = Dimension(260, 180)
                 if (!mac) runCatching {                                 // иконка окна и таскбара (на маке — из бандла)
                     val icon = java.awt.Toolkit.getDefaultToolkit().getImage(javaClass.getResource("/melos/icon.png"))
                     java.awt.Taskbar.getTaskbar().setIconImage(icon)     // таскбар Windows/Linux
@@ -207,7 +207,7 @@ fun main() {
             }
             Box(Modifier.fillMaxSize()) {
                 // сверху полоса со стрелками «назад / вперёд»; на маке она же — за кнопками окна, на Windows — под заголовком
-                App(topInset = 22)
+                App(topInset = 22) { compact -> window.isAlwaysOnTop = compact }
                 // за эту полосу окно таскается; слева — кнопки окна и стрелки, их не перекрываем
                 if (mac) WindowDraggableArea(Modifier.padding(start = 150.dp).fillMaxWidth().height(28.dp)) { Box(Modifier.fillMaxSize()) }
             }

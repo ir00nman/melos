@@ -48,6 +48,7 @@ data class TrackMap(
     val levels: String = "",            // громкость кадра 0..255 (Base64), тот же шаг
     val sections: List<Long> = emptyList(),      // начала частей песни (куплет, припев, проигрыш…), мс; первая — 0
     val sectionEnergy: List<Float> = emptyList(), // средняя энергия каждой части 0..1
+    val dropStrength: List<Float> = emptyList(),  // сила каждого дропа 0..1 (по DropDetector); пусто — старые карты
 ) {
     @kotlinx.serialization.Transient private val specBytes: ByteArray by lazy { java.util.Base64.getDecoder().decode(spectrum) }
     @kotlinx.serialization.Transient private val levelBytes: ByteArray by lazy { java.util.Base64.getDecoder().decode(levels) }
@@ -130,7 +131,7 @@ object TrackAnalysis {
         if (_map.value?.first == mediaId) return
         job?.cancel()
         job = scope.launch {
-            val cache = File(cacheDir, mediaId.hashCode().toUInt().toString() + ".v3.json")
+            val cache = File(cacheDir, mediaId.hashCode().toUInt().toString() + ".v4.json")
             val cached = runCatching { json.decodeFromString(TrackMap.serializer(), cache.readText()) }.getOrNull()
             if (cached != null) { _map.value = mediaId to cached; return@launch }
             val t0 = System.currentTimeMillis()
@@ -306,28 +307,16 @@ object TrackAnalysis {
         val p95 = energyRaw.sorted()[(samples * 0.95).toInt().coerceAtMost(samples - 1)].coerceAtLeast(1e-6f)
         val energy = energyRaw.map { (it / p95).coerceIn(0f, 1f) }
 
-        // дропы — по тактам: энергия следующих 4 тактов заметно выше предыдущих 4, и сама высокая
+        // дропы — DropDetector: не зависит от баса (многополосный контраст до/после, нарастание, «вдох», вокал, фаза фразы)
         val beatsMs = beatFrames.map { (it * HOP_MS).roundToInt().toLong() }
         val bars = beatsMs.indices.filter { downbeat[it] }.map { beatsMs[it] }
         fun eAt(ms: Long) = energy.getOrNull((ms / 100).toInt().coerceIn(0, energy.size - 1)) ?: 0f
         fun meanE(a: Long, b: Long): Float { var s = 0f; var n = 0; var m = a; while (m < b) { s += eAt(m); n++; m += 100 }; return if (n > 0) s / n else 0f }
-        val drops = ArrayList<Long>(); val dropEnds = ArrayList<Long>(); val builds = ArrayList<Long>()
-        var i = 4
-        while (i < bars.size - 4) {
-            val before = meanE(bars[i - 4], bars[i]); val after = meanE(bars[i], bars[i + 4])
-            if (after > 0.55f && after - before > 0.15f && (drops.isEmpty() || bars[i] - drops.last() > 20_000)) {
-                drops += bars[i]
-                // подводка: назад от дропа, пока энергия не ниже ~ее минимума перед дропом (до 8 тактов)
-                var b = i - 1; while (b > i - 8 && b > 0 && meanE(bars[b - 1], bars[b]) <= meanE(bars[b], bars[b + 1]) + 0.08f) b--
-                builds += bars[max(0, b)]
-                var e = i + 1; while (e < bars.size - 1 && meanE(bars[e], bars[e + 1]) > 0.55f) e++
-                dropEnds += bars[e]
-                i += 8
-            } else i++
-        }
+        val specBytes = spec.toByteArray()
+        val det = DropDetector.detect(bars, specBytes)
+        val drops = ArrayList(det.drops); val dropEnds = ArrayList(det.dropEnds); val builds = ArrayList(det.builds)
         // части песни: на какой границе такта звук «другой» — тембр (спектр) и энергия четырёх тактов до против четырёх после;
         // берём выраженные пики этой «новизны» не чаще чем раз в 8 тактов, дропы — всегда границы
-        val specBytes = spec.toByteArray()
         val specFrames = specBytes.size / SPEC_BANDS
         fun specMean(a: Long, b: Long): FloatArray {
             val v = FloatArray(SPEC_BANDS); var n = 0
@@ -354,13 +343,13 @@ object TrackAnalysis {
         bars.indices.filter { b -> novelty[b] > nMean + 0.8f * nStd && (max(0, b - 2)..min(bars.size - 1, b + 2)).all { novelty[it] <= novelty[b] } }
             .sortedByDescending { novelty[it] }
             .forEach { b -> if (cuts.none { kotlin.math.abs(it - b) < 8 }) cuts += b }
-        for (d in drops) bars.indexOf(d).takeIf { it > 0 }?.let { b -> cuts.removeIf { kotlin.math.abs(it - b) < 4 }; cuts += b }
+        for (d in drops) bars.indices.minByOrNull { kotlin.math.abs(bars[it] - d) }?.takeIf { it > 0 }?.let { b -> cuts.removeIf { kotlin.math.abs(it - b) < 4 }; cuts += b }
         val sections = listOf(0L) + cuts.map { bars[it] }
         val sectionEnergy = sections.indices.map { k -> meanE(sections[k], sections.getOrNull(k + 1) ?: (energy.size * 100L)) }
 
         val enc = java.util.Base64.getEncoder()
         return TrackMap((pcm.size * 1000L / SR), bpm, beatsMs, strengthN, downbeat, energy, drops, dropEnds, builds,
-            enc.encodeToString(specBytes), enc.encodeToString(lvl.toByteArray()), sections, sectionEnergy)
+            enc.encodeToString(specBytes), enc.encodeToString(lvl.toByteArray()), sections, sectionEnergy, det.strength)
     }
 
     private fun fft(re: FloatArray, im: FloatArray) {

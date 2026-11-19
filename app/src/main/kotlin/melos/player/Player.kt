@@ -77,6 +77,16 @@ object Player {
 // усиление в шкале VLC: «без изменений» = +12; при смене шкалы старое значение сбрасываем
     val eqPreamp = MutableStateFlow(store.double("eq.preamp")?.toFloat() ?: VLC_UNITY_PREAMP)
 
+// плавная смена: второй движок VLC подхватывает следующий трек заранее, кривые громкости — постоянная мощность
+    val xfOn = MutableStateFlow(store.bool("xf.on") ?: false)
+    val xfOutSec = MutableStateFlow((store.double("xf.out") ?: 4.0).toFloat())
+    val xfInSec = MutableStateFlow((store.double("xf.in") ?: 4.0).toFloat())
+    val xfNoSameAlbum = MutableStateFlow(store.bool("xf.sameAlbum") ?: true)
+
+    private var xfEngine: VlcEngine? = null
+    private var fadeJob: Job? = null
+    @Volatile private var fading = false
+
     private val _sleepAt = MutableStateFlow<Long?>(null); val sleepAt = _sleepAt.asStateFlow()
     private var sleepJob: Job? = null
 
@@ -107,9 +117,16 @@ object Player {
         combine(eqOn, eqPreset, eqAmps, eqPreamp) { on, p, a, pre -> EqState(on, p, a, pre) }.conflate().onEach { st ->
             store.put("eq.v2", true); store.put("eq.on", st.on); store.put("eq.preset", st.preset); store.put("eq.amps", st.amps.joinToString(",")); store.put("eq.preamp", st.preamp)
             applyEq(st)
+            xfEngine?.let { applyEq(st, it) }
 // применяем редко: каждый старт фильтров VLC при выводе самим VLC слышно с запаздыванием
             delay(if (engine?.tapping == true) 40 else 250)
         }.launchIn(scope)
+        xfOn.onEach { store.put("xf.on", it) }.launchIn(scope)
+        xfOutSec.onEach { store.put("xf.out", it.toDouble()) }.launchIn(scope)
+        xfInSec.onEach { store.put("xf.in", it.toDouble()) }.launchIn(scope)
+        xfNoSameAlbum.onEach { store.put("xf.sameAlbum", it) }.launchIn(scope)
+        rate.onEach { xfEngine?.setRate(it) }.launchIn(scope)
+        scope.launch { fadeWatcher() }
         combine(_queue, _index) { q, i -> q to i }.debounce(800).onEach { (q, i) -> saveQueue(q, i) }.launchIn(scope)
         scope.launch { restoreQueue() }
     }
@@ -132,7 +149,10 @@ object Player {
     // MELOS_SILENT=1 (отладка): весь тракт работает, но в устройство идёт тишина
     private val silent = System.getenv("MELOS_SILENT") == "1"
 
-    private fun newEngine(tap: Boolean): VlcEngine {
+    private fun newEngine(tap: Boolean): VlcEngine = newWiredEngine(tap)
+
+    /** Движок с полной обвязкой событий; в состояние плеера пишут только когда он — engine (гост кроссфейда молчит до подмены). */
+    private fun newWiredEngine(tap: Boolean): VlcEngine {
         var e = VlcEngine(tap || silent, silent)
         // вывод через Melos не поднялся (Java Sound не дал линию) — молчание недопустимо: играем напрямую через VLC
         if ((tap || silent) && !e.tapping) {
@@ -142,12 +162,12 @@ object Player {
             e = VlcEngine(false, silent)
         }
         return e.apply {
-        e.onFinished = { scope.launch { onTrackEnd(natural = true) } }
-        e.onError = { scope.launch { onEngineError() } }
-        e.status.onEach { if (System.getenv("MELOS_EQTEST") == "1") Log.i("Status", it.name); _status.value = it }.launchIn(scope)
-        e.time.onEach { _time.value = it; timeAt = System.currentTimeMillis() }.launchIn(scope)
-        e.length.onEach { if (it > 0) _length.value = it }.launchIn(scope)
-        e.nowPlaying.onEach { _nowPlaying.value = it }.launchIn(scope)
+        e.onFinished = { if (e === engine && !fading) scope.launch { onTrackEnd(natural = true) } }
+        e.onError = { if (e === engine) scope.launch { onEngineError() } }
+        e.status.onEach { if (e === engine) { if (System.getenv("MELOS_EQTEST") == "1") Log.i("Status", it.name); _status.value = it } }.launchIn(scope)
+        e.time.onEach { if (e === engine) { _time.value = it; timeAt = System.currentTimeMillis() } }.launchIn(scope)
+        e.length.onEach { if (e === engine && it > 0) _length.value = it }.launchIn(scope)
+        e.nowPlaying.onEach { if (e === engine) _nowPlaying.value = it }.launchIn(scope)
         e.setVolume(effectiveVolume())
         applyEq(EqState(eqOn.value, eqPreset.value, eqAmps.value, eqPreamp.value), e)
         }
@@ -155,6 +175,7 @@ object Player {
 
     /** Смена режима вывода звука пересоздаёт плеер — callback у libVLC ставится только до старта. */
     fun setTap(on: Boolean) {
+        cancelFade()
         tapAudio.value = on; store.put("tapAudio.v5", on)
         val resumeAt = _status.value.takeIf { it == Status.PLAYING || it == Status.PAUSED }
         val pos = _time.value
@@ -323,22 +344,40 @@ object Player {
 
 
     fun toggle() = when (_status.value) {
-        Status.PLAYING -> engine?.pause()
-        Status.PAUSED -> engine?.resume()
+        Status.PLAYING -> { engine?.pause(); xfEngine?.pause() }         // посреди кроссфейда замирают оба
+        Status.PAUSED -> when (engine?.status?.value) {
+            // интерфейс отстал от движка: играет — только синхроняем статус, перезапускать нельзя
+            Status.PLAYING -> _status.value = Status.PLAYING
+            Status.IDLE, Status.ENDED, Status.ERROR -> if (_index.value >= 0) playIndex(_index.value, startPosition()) else Unit
+            else -> { engine?.resume(); xfEngine?.resume() }
+        }
 // застряли в OPENING/BUFFERING с мёртвой загрузкой — «Плей» перезапускает трек с той же позиции
-        Status.OPENING, Status.BUFFERING -> if (loadJob?.isActive != true && _index.value >= 0) playIndex(_index.value, startPosition()) else Unit
+        Status.OPENING, Status.BUFFERING -> when (engine?.status?.value) {
+            Status.PLAYING, Status.PAUSED -> _status.value = engine!!.status.value   // рассинхрон — прав движок
+            else -> if (loadJob?.isActive != true && _index.value >= 0) playIndex(_index.value, startPosition()) else Unit
+        }
         // трек ещё не загружен — с позиции, куда перемотали (или где остановились до перезапуска)
         Status.IDLE, Status.ENDED, Status.ERROR -> if (_index.value >= 0) playIndex(_index.value, startPosition()) else Unit
     }
 
-    fun next() { scope.launch { onTrackEnd(natural = false) } }
+    fun next() {
+        val ni = nextPlayable() ?: run { scope.launch { onTrackEnd(natural = false) }; return }
+        // ручное переключение — короткий кроссфейд 0.4 с, если играет и «Плавная смена» включена
+        if (xfOn.value && _status.value == Status.PLAYING && !isLive(_current.value) && !fading) {
+            fadeJob = scope.launch { runFade(ni, 0.4f) }
+        } else scope.launch { onTrackEnd(natural = false) }
+    }
 
     fun prev() {
         if (_time.value > 3000) { seek(0); return }
-        neighbour(-1)?.let { playIndex(it) } ?: seek(0)
+        val pi = neighbour(-1)
+        if (xfOn.value && pi != null && _status.value == Status.PLAYING && !isLive(_current.value) && !fading) {
+            fadeJob = scope.launch { runFade(pi, 0.4f) }
+        } else pi?.let { playIndex(it) } ?: seek(0)
     }
 
     fun seek(ms: Long) {
+        if (fading) cancelFade()                                        // перемотка посреди смены — гасим кроссфейд
         if (_length.value <= 0) return
         val t = ms.coerceIn(0, _length.value)
         if (loaded) engine?.seek(t) else _time.value = t                // не загружен — запомним, «Плей» начнёт отсюда
@@ -352,7 +391,7 @@ object Player {
         return if (t in 1 until _length.value - 1000) t else 0          // доиграл до конца — сначала
     }
     fun seekBy(delta: Long) = seek(_time.value + delta)
-    fun stop() { engine?.stop(); _status.value = Status.IDLE }
+    fun stop() { cancelFade(); engine?.stop(); _status.value = Status.IDLE }
 
     fun jump(i: Int) { if (i in _queue.value.indices) { playIndex(i) } }
 
@@ -398,7 +437,191 @@ object Player {
         }.onFailure { Log.w("Player", "radio: ${it.message}") }
     }
 
+    /** Следующий в очереди без «Не нравится» (как при естественном переходе). */
+    private fun nextPlayable(): Int? {
+        var n = neighbour(+1)
+        var guard = _queue.value.size
+        while (n != null && guard-- > 0 && Library.isDisliked(_queue.value[n])) {
+            _index.value = n
+            n = neighbour(+1)
+        }
+        return n
+    }
+
+    // --- Плавная смена (кроссфейд) ---
+    // Второй движок VLC готовит следующий трек заранее; на подходе к концу оба движка играют,
+    // кривые громкости — постоянная мощность (cos вниз / sin вверх). В середине смены трек «мозга»,
+    // история и данные для ОС переходят на новый трек.
+
+    private fun sameAlbum(a: BaseTrack?, b: BaseTrack?) =
+        a?.albumId != null && b?.albumId != null && a.albumId == b.albumId
+
+    /** Наблюдает позицию и заводит кроссфейд незадолго до конца трека. */
+    private suspend fun CoroutineScope.fadeWatcher() {
+        while (true) {
+            delay(250)
+            if (!xfOn.value || fading || _status.value != Status.PLAYING || repeat.value == Repeat.ONE) continue
+            if (isLive(_current.value) || _length.value <= 0) continue
+            val ni = nextPlayable() ?: continue                        // последний трек очереди — доигрывает сам
+            val cur = _current.value ?: continue
+            val next = _queue.value.getOrNull(ni) ?: continue
+            if (xfNoSameAlbum.value && sameAlbum(cur, next)) continue
+            val outS = xfOutSec.value.coerceAtMost(_length.value / 3000f)   // не больше трети длины
+            if (outS < 0.5f) continue
+            val left = _length.value - positionMs()
+            if (left > outS * 1000 + 500) continue
+            if (xfNoSameAlbum.value && sameAlbum(cur, next)) { Log.i("XF", "тот же альбом — доигрывает без смены: «${cur.title}»"); continue }
+            Log.i("XF", "заводим смену: осталось ${left / 1000} с → «${next.title}»")
+            fadeJob = launch { runFade(ni, outS) }
+        }
+    }
+
+    /** Кроссфейд на трек ni; overlap — длина смены в секундах (у авто — «начинать за N с до конца»). */
+    private suspend fun runFade(ni: Int, overlapSec: Float) {
+        if (fading || engine == null) return
+        val main = engine!!
+        val next = _queue.value.getOrNull(ni) ?: return
+        val lenMs = _length.value
+        // manual — ручное переключение (0.4 с): фейд от нажатия по часам, к концу трека не привязан
+        val manual = overlapSec <= 1f
+        if (!manual && lenMs <= 0) return
+        fading = true
+        try {
+            val outS = if (manual) overlapSec.coerceIn(0.2f, 2f) else overlapSec.coerceIn(0.2f, maxOf(1f, lenMs / 3000f))
+            val inS = if (manual) outS
+            else if (overlapSec > 0.45f) xfInSec.value.coerceIn(0.2f, maxOf(0.5f, next.durationMs / 3000f)) else overlapSec
+            val xfVol = (volume.value * gainFactor(next).toDouble().pow(1.0 / 3).toFloat()).roundToInt().coerceIn(0, 150)
+            // второй движок: с той же обвязкой событий (после подмены он — engine и ведёт статус/время), стартует беззвучно
+            val xf = newWiredEngine(tapAudio.value)
+            xf.setVolume(0)
+            xf.setRate(rate.value)
+            Log.i("XF", "готовлю «${next.title}» — ${if (manual) "вручную" else "за ${((lenMs - positionMs()) / 1000)} с до конца"} (захват ${outS} с)")
+            xfEngine = xf
+            val mrl = try { resolve(next) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                Log.w("XF", "«${next.title}» не приготовился: ${e.message} — переключаюсь как обычно")
+                onTrackEnd(natural = false); return
+            }
+            val mainVol = effectiveVolume()
+            var swapped = false
+            if (manual) {
+                xf.play(mrl, 0)
+                // старый затихает от нажатия, новый нарастает с нуля; подмена — в середине смены
+                var fadeMs = 0L; var lastTick = System.currentTimeMillis()
+                while (fadeMs < inS * 1000 + 250) {
+                    if (_status.value != Status.PLAYING) {             // пауза — замораживаем и часы фейда
+                        xf.pause()
+                        while (_status.value != Status.PLAYING) {
+                            if (_status.value in setOf(Status.ENDED, Status.ERROR)) return
+                            delay(80)
+                        }
+                        lastTick = System.currentTimeMillis()
+                    }
+                    val now = System.currentTimeMillis()
+                    fadeMs += now - lastTick; lastTick = now
+                    val gOut = kotlin.math.cos((fadeMs / (outS * 1000f)).coerceIn(0f, 1f) * (Math.PI.toFloat() / 2))
+                    val gIn = kotlin.math.sin((fadeMs / (inS * 1000f)).coerceIn(0f, 1f) * (Math.PI.toFloat() / 2))
+                    if (main.tapping) { main.fadeK = gOut; xf.fadeK = gIn }
+                    else { main.setVolume((mainVol * gOut).roundToInt()); xf.setVolume((xfVol * gIn).roundToInt()) }
+                    if (!swapped && fadeMs >= maxOf(outS, inS) * 500) {
+                        Log.i("XF", "середина ручной смены → «${next.title}»")
+                        swapTo(ni, next, mrl, xf)
+                        swapped = true
+                    }
+                    delay(25)
+                }
+            } else {
+                while (positionMs() < lenMs - inS * 1000 - 120) {      // ждём места у конца; на паузе просто ждём
+                    if (_status.value == Status.ENDED || _status.value == Status.ERROR) return
+                    delay(40)
+                }
+                xf.play(mrl, 0)
+                while (true) {
+                    if (_status.value != Status.PLAYING) {             // пауза посреди смены — замирают оба
+                        xf.pause()
+                        while (_status.value != Status.PLAYING) {
+                            if (_status.value in setOf(Status.ENDED, Status.ERROR)) return
+                            delay(80)
+                        }
+                    }
+                    val tMain = main.time.value
+                    val tXf = xf.time.value
+                    val kOut = ((lenMs - tMain).toFloat() / (outS * 1000)).coerceIn(0f, 1f)
+                    val kIn = (tXf.toFloat() / (inS * 1000)).coerceIn(0f, 1f)
+                    // постоянная мощность: сумма квадратов кривых ≈ 1
+                    val gOut = kotlin.math.cos(kOut * Math.PI / 2).toFloat()
+                    val gIn = kotlin.math.sin(kIn * Math.PI / 2).toFloat()
+                    if (main.tapping) { main.fadeK = gOut; xf.fadeK = gIn }
+                    else { main.setVolume((mainVol * gOut).roundToInt()); xf.setVolume((xfVol * gIn).roundToInt()) }
+                    if (!swapped && positionMs() >= lenMs - maxOf(outS, inS) * 500) {
+                        Log.i("XF", "середина смены → «${next.title}» (старый остался с громкостью ${"%.2f".format(gOut)})")
+                        swapTo(ni, next, mrl, xf)
+                        swapped = true
+                    }
+                    if (tMain >= lenMs - 60 || (swapped && tXf >= inS * 1000 + 250)) break
+                    delay(25)
+                }
+            }
+            Log.i("XF", "смена завершена")
+            xfEngine = null
+            main.fadeK = 1f
+            main.stop()
+            main.release()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("XF", "смена не удалась: ${e.message} — переключаюсь как обычно")
+            onTrackEnd(natural = false)
+        } finally {
+            // недошедшая до конца смена — второй движок убираем, основному возвращаем громкость
+            if (xfEngine != null) {
+                val xf = xfEngine
+                xfEngine = null
+                xf?.fadeK = 0f
+                xf?.stop(); xf?.release()
+            }
+            engine?.fadeK = 1f
+            engine?.setVolume(effectiveVolume())
+            fading = false
+        }
+    }
+
+    /** Середина смены: новый движок становится основным, трек/история/«мозг»/ОС переключаются. */
+    private suspend fun swapTo(i: Int, track: BaseTrack, mrl: String, xf: VlcEngine) {
+        loadJob?.cancel()
+        val old = engine
+        engine = xf
+        reportEnd()
+        _index.value = i
+        _current.value = track
+        _length.value = track.durationMs
+        _time.value = 0
+        _nowPlaying.value = null
+        _status.value = Status.PLAYING
+        startedAt = System.currentTimeMillis()
+        failures = 0
+        Library.history.addFirst(track.snap())
+        reportStart(track)
+        if (!isLive(track)) TrackAnalysis.request(track.mediaId, mrl)
+        maybeExtendRadio()
+        xfEngine = old                                                    // прежний движок добьёт свой хвост и уйдёт
+    }
+
+    /** Сорвать кроссфейд: второй движок убирается, основному возвращается полная громкость. */
+    fun cancelFade() {
+        fadeJob?.cancel()
+        fadeJob = null
+        val xf = xfEngine ?: run { fading = false; return }
+        xfEngine = null
+        xf.fadeK = 0f
+        xf.stop(); xf.release()
+        engine?.fadeK = 1f
+        engine?.setVolume(effectiveVolume())
+        fading = false
+    }
+
     fun playIndex(i: Int, startMs: Long = 0) {
+        cancelFade()
         val track = _queue.value.getOrNull(i) ?: return
         if (engine == null) {            // VLC не установлен: не зависаем в OPENING, а объясняем что делать
             _status.value = Status.IDLE
@@ -570,7 +793,7 @@ object Player {
             // мягко уводим громкость за 8 секунд и ставим паузу
             val v = effectiveVolume()
             for (k in 1..16) { engine?.setVolume((v * (1 - k / 16f)).toInt()); delay(500) }
-            engine?.pause(); applyVolume(); _sleepAt.value = null
+            engine?.pause(); xfEngine?.pause(); applyVolume(); _sleepAt.value = null
             Toasts.shortNotify("Спокойной ночи — таймер сна остановил музыку")
         }
     }

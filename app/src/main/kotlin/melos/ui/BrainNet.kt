@@ -245,6 +245,7 @@ object Net {
     var lastDropAt = 0L; var dropKickAt = 0L                                 // дроп: момент последнего «взрыва»
     // поза под форму песни: поворот и наклон, к которым сеть плавно тянется (смена части, фраза, сильная доля)
     var yaw = 0f; var yawTo = 0f; var yawDir = 1f
+    var poseGoal = 0f; var poseLatched = false                           // цель доворота к позе паузы: фиксируется один раз, угол «развёрнут» (без прыжков на 2π)
     var tiltOff = 0f; var tiltTo = 0f
     var lastSectionAt = 0L; var lastPhraseAt = 0L; var lastDownAt = 0L
     var lastHatAt = 0L; var glitchAt = 0L                                   // глитч-срез на хэтах

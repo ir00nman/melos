@@ -93,6 +93,8 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
     var onError: () -> Unit = {}
 
     @Volatile private var gain = 1f
+    /** Кроссфейд: множитель 0..1 поверх громкости — кривую ведёт Player. */
+    @Volatile var fadeK = 1f
     private var line: SourceDataLine? = null
     /** Диагностика: сырой PCM из VLC и коэффициент громкости, который VLC сам передаёт в вывод. */
     @Volatile var probe: ((ShortArray, Int) -> Unit)? = null
@@ -193,7 +195,7 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
                 val buffered = (l.bufferSize - l.available()) / (CH * bytesPer) + LIMITER_DELAY
                 bufferedMs = buffered * 1000L / RATE
                 Analyzer.push(shorts, sampleCount, CH, buffered)
-                val g = gain
+                val g = gain * fadeK
                 for (i in 0 until n) floats[i] *= g
                 limiter.process(floats, sampleCount)
                 // TPDF-дизер в 1 младший разряд: тихие хвосты и низкая громкость без «зерна» квантования
@@ -231,7 +233,8 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
     }
 
     fun pause() = player.submit { player.controls().setPause(true) }
-    fun resume() = player.submit { if (_status.value == Status.PAUSED) player.controls().setPause(false) else player.controls().play() }
+    /** Снять паузу. На играющем плеере setPause(false) — нет-op: перезапускать медиа нельзя (секунда тишины). */
+    fun resume() = player.submit { player.controls().setPause(false) }
     fun stop() = player.submit { player.controls().stop() }
     fun seek(ms: Long) { _time.value = ms; player.submit { player.controls().setTime(ms) } }
     fun setVolume(v: Int) = player.submit { player.audio().setVolume(v.coerceIn(0, 150)) }   // >100 — только поправка выравнивания

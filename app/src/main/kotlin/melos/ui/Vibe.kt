@@ -264,7 +264,7 @@ object Pulse {
                     }
                     b++
                 }
-                for (d in map.drops) if (d in (mapPos + 1)..pos) { dropAt = now - (pos - d); dropPower = 1f }
+                for ((di, d) in map.drops.withIndex()) if (d in (mapPos + 1)..pos) { dropAt = now - (pos - d); dropPower = map.dropStrength.getOrElse(di) { 1f } }
             }
             val sec = map.sectionAt(pos)
             if (sec != section) {
@@ -355,7 +355,8 @@ object Pulse {
             calm[i] = bs.calm; tension[i] = bs.tension; dropV[i] = bs.drop; phase[i] = bs.phase.ordinal
             if (bs.dropEvent) drops += i
         }
-        return StTimeline(stepMs, n, calm, tension, dropV, phase, drops.toIntArray())
+        val mapDrops = map.drops.map { (it / stepMs).toInt() }.filter { it in 1 until n }.sorted()
+        return StTimeline(stepMs, n, calm, tension, dropV, phase, (if (mapDrops.isNotEmpty()) mapDrops else drops).toIntArray())
     }
 }
 

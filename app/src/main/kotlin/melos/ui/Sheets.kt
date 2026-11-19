@@ -181,6 +181,25 @@ fun SettingsSheet() {
             }
             Txt("Качество потока", Modifier.padding(top = 12.dp), style = T.body)
             Seg(Quality.entries.map { it to it.label }, quality, { Player.quality.value = it }, Modifier.padding(top = 6.dp))
+            Cap("Плавная смена", Modifier.padding(top = 14.dp))
+            SwitchRow("Кроссфейд между треками", Player.xfOn.collectAsState().value, { Player.xfOn.value = it },
+                hint = "Следующий трек нарастает под конец предыдущего; ручное переключение — короткая смена 0,4 с")
+            val xfOut by Player.xfOutSec.collectAsState()
+            val xfIn by Player.xfInSec.collectAsState()
+            fun step(cur: Float, d: Int) = (((cur * 2).roundToInt() + d).coerceIn(1, 30)) / 2f   // шаг 0,5 с, 0,5–15
+            Row2(Modifier.padding(top = 8.dp)) {
+                Txt("Начинать за", Modifier.weight(1f))
+                Btn("−0,5", { Player.xfOutSec.value = step(xfOut, -1) })
+                Txt("%.1f с".format(xfOut).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
+                Btn("+0,5", { Player.xfOutSec.value = step(xfOut, +1) })
+            }
+            Row2 {
+                Txt("Нарастание следующего за", Modifier.weight(1f))
+                Btn("−0,5", { Player.xfInSec.value = step(xfIn, -1) })
+                Txt("%.1f с".format(xfIn).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
+                Btn("+0,5", { Player.xfInSec.value = step(xfIn, +1) })
+            }
+            SwitchRow("Не смешивать треки одного альбома", Player.xfNoSameAlbum.collectAsState().value, { Player.xfNoSameAlbum.value = it })
         }
         SheetCard(n++) {
             Cap("Загрузки")
@@ -191,6 +210,18 @@ fun SettingsSheet() {
             }
             Txt("Без подпапок: «Исполнитель - Название», лучшее качество сервиса.",
                 Modifier.padding(top = 8.dp), pal.muted, T.small, maxLines = 3)
+        }
+        SheetCard(n++) {
+            Cap("Кэш")
+            var used by remember { mutableStateOf<Long?>(null) }
+            LaunchedEffect(Unit) { used = melos.core.PageCache.usedBytes }
+            var limit by remember { mutableStateOf(melos.core.PageCache.limitMb) }
+            Row2(Modifier.padding(top = 8.dp)) {
+                Txt("Списки и обложки: ${used?.let { "${it / 1_000_000} МБ" } ?: "…"}", Modifier.weight(1f), p.muted, T.small)
+                Btn("Очистить кэш", { melos.core.PageCache.clear(); used = 0L; Toasts.shortNotify("Кэш очищен") }, icon = Ic.x)
+            }
+            Seg(listOf(256L to "256 МБ", 500L to "500 МБ", 1024L to "1 ГБ", 2048L to "2 ГБ"), limit,
+                { melos.core.PageCache.limitMb = it; limit = it; melos.core.PageCache.trim() }, Modifier.padding(top = 10.dp))
         }
         // аккаунты сервисов — только в меню сервиса слева («Войти в аккаунт» / «Аккаунт»), здесь их нет
         SheetCard(n++) {
@@ -386,6 +417,7 @@ fun EqSheet() {
     fun edit(set: () -> Unit) { set(); Player.eqPreset.value = "custom" }
 
     Box(Modifier.fillMaxSize()) {
+        EqMeter.Driver()                      // живой уровень: считаем только пока панель открыта
         Column(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 12.dp).widthIn(max = 740.dp).fillMaxWidth()
             .enter(0, "eq").shadow(24.dp, R.lg).clip(R.lg).background(lerpC(p.bg, p.card2.copy(alpha = 1f), 0.9f)).border(1.dp, p.bd, R.lg)
             .clickable(remember { MutableInteractionSource() }, null) {}.padding(14.dp),
@@ -422,7 +454,7 @@ fun EqSheet() {
             @Composable fun bar(i: Int) {
                 val hz = bands.getOrNull(i - 1) ?: 0f
                 if (i == 0) EqBar("Усил.", preamp, reset = Player.VLC_UNITY_PREAMP) { v -> edit { Player.eqPreamp.value = v } }
-                else EqBar(if (hz >= 1000) "${(hz / 1000).roundToInt()} кГц" else "${hz.roundToInt()} Гц", amps[i - 1]) { nv ->
+                else EqBar(if (hz >= 1000) "${(hz / 1000).roundToInt()} кГц" else "${hz.roundToInt()} Гц", amps[i - 1], band = i - 1) { nv ->
                     edit { Player.eqAmps.value = Player.eqAmps.value.toMutableList().also { it[i - 1] = nv } }
                 }
             }
@@ -437,7 +469,7 @@ fun EqSheet() {
 }
 
 @Composable
-private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: Float = 0f, onChange: (Float) -> Unit) {
+private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: Float = 0f, band: Int = -1, onChange: (Float) -> Unit) {
     val p = pal
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     fun snap(v: Float) = v.roundToInt().toFloat().coerceIn(-20f, 20f)       // шаг 1 дБ, как в Murglar
@@ -446,6 +478,8 @@ private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: F
         val d = value - shownOffset
         val shown = (if (d > 0.05f) "+" else "") + (if (kotlin.math.abs(d - kotlin.math.round(d)) < 0.05f) d.roundToInt().toString() else "%.1f".format(d))
         Txt("$shown дБ", color = if (kotlin.math.abs(d) >= 0.25f) p.txt else p.txt.copy(alpha = .7f), style = T.num)
+        val liveLevel = if (band >= 0) EqMeter.level(band) else 0f
+        val livePeak = if (band >= 0) EqMeter.peak(band) else 0f
         Canvas(Modifier.weight(1f).width(44.dp).pointerHoverIcon(PointerIcon.Hand)
             .pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { change(reset) }) { change(snap((1 - it.y / size.height) * 40f - 20f)) }
@@ -455,6 +489,12 @@ private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: F
             val f = (value + 20f) / 40f
             val y = size.height * (1 - f)
             drawRoundRect(p.txt.copy(alpha = .12f), Offset(x, 0f), Size(w, size.height), r)
+            // живой уровень этой частоты — тонкий столбик за ползунком, вершина с медленным спадом
+            val lw = 6.dp.toPx(); val lx = size.width / 2 - lw / 2
+            val lv = liveLevel; if (lv > 0.005f) drawRoundRect(p.acc.copy(alpha = .28f),
+                Offset(lx, size.height * (1 - lv)), Size(lw, size.height * lv), androidx.compose.ui.geometry.CornerRadius(lw / 2))
+            val pk = livePeak; if (pk > 0.005f) drawRoundRect(p.acc.copy(alpha = .5f),
+                Offset(lx, size.height * (1 - pk) - 1.dp.toPx()), Size(lw, 2.dp.toPx()), androidx.compose.ui.geometry.CornerRadius(1.dp.toPx()))
             drawRoundRect(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(lerpC(p.acc, p.c2, .5f), p.acc), startY = y, endY = size.height),
                 Offset(x, y), Size(w, size.height - y), r)
             drawLine(p.txt.copy(alpha = .25f), Offset(x - 4.dp.toPx(), size.height / 2), Offset(x + w + 4.dp.toPx(), size.height / 2), 1.dp.toPx())   // 0 дБ

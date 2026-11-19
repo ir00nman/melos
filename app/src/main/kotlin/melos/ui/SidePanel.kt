@@ -151,16 +151,26 @@ private fun QueueView() {
     val queue by Player.queue.collectAsState()
     val index by Player.index.collectAsState()
     val state = rememberLazyListState()
-    LaunchedEffect(index) { if (index > 1) state.animateScrollToItem((index - 1).coerceAtLeast(0)) }
+    var filter by remember { mutableStateOf("") }
+    val q = filter.trim()
+    LaunchedEffect(index, q) { if (q.isEmpty() && index > 1) state.animateScrollToItem((index - 1).coerceAtLeast(0)) }
     if (queue.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Empty("Очередь пуста") }
     else {
         // drag будущих треков за ручку: плавный сдвиг элементов на место перетаскиваемого
         val density = androidx.compose.ui.platform.LocalDensity.current
         val rowHpx = with(density) { 52.dp.toPx() }
         var dragging by remember { mutableStateOf<Pair<Int, Offset>?>(null) }   // индекс → offset от исходной позиции
-        Box(Modifier.fillMaxSize()) {
+        // фильтр: показываем с исходными индексами очереди — jump/removeAt не ломаются; drag при фильтре выключен
+        val draggable = q.isEmpty()
+        val visible = remember(queue, q) {
+            val items = queue.withIndex().toList()
+            if (draggable) items else items.filter { trackMatches(it.value, q) }
+        }
+        Column(Modifier.fillMaxSize()) {
+            FilterField(filter, { filter = it }, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), placeholder = "Фильтр в очереди")
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(bottom = 8.dp)) {
-                itemsIndexed(queue, key = { i, t -> "$i/${t.mediaId}" }) { i, t ->
+                itemsIndexed(visible, key = { _, (i, t) -> "$i/${t.mediaId}" }) { vi, (i, t) ->
                     val past = i < index
                     val dragOffset = if (dragging?.first == i) dragging!!.second.y else 0f
                     val shift = if (dragging != null && dragging!!.first != i && !past) {
@@ -179,7 +189,8 @@ private fun QueueView() {
                         // ручка перетаскивания (только у будущих; у прошлых — пустое место для ровного ряда)
                         if (!past) {
                             Box(Modifier.width(18.dp).fillMaxHeight().clip(R.sm)
-                                .pointerInput(i) {
+                                .pointerInput(i, draggable) {
+                                    if (!draggable) return@pointerInput
                                     detectDragGestures(
                                         onDragStart = { dragging = i to Offset.Zero },
                                         onDragEnd = {
@@ -197,14 +208,15 @@ private fun QueueView() {
                                 Icon(Ic.queue, p.muted.copy(alpha = .5f), size = 13.dp)
                             }
                         } else Box(Modifier.width(18.dp))
-                        TrackRow(t, i, { Player.jump(i) }, Modifier.then(if (past) Modifier.background(p.card) else Modifier),
-                            dense = true, onRemove = { Player.removeAt(i) }, showLike = false)
+                        TrackRow(t, vi, { Player.jump(i) }, Modifier.then(if (past) Modifier.background(p.card) else Modifier),
+                            dense = true, onRemove = { Player.removeAt(i) }, showLike = false, query = q)
                     }
                 }
             }
             // низ списка растворяется в карточке — как у текста
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(20.dp)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, p.card))))
+            }
         }
     }
 }

@@ -64,23 +64,44 @@ object Nav {
 
     var sheet by mutableStateOf<Sheet?>(null)
     var loginFor by mutableStateOf<String?>(null)        // id сервиса, для которого открыт вход
+    var palette by mutableStateOf(false)                 // быстрая палитра команд ⌘K
 }
 
 
 /** Поля ввода, в которых сейчас фокус: пока печатаешь, пробел и стрелки — текст, а не управление плеером. */
 val typingFields = mutableSetOf<Any>()
 
+/** Активное поле фильтра списка: ⌘F фокусирует его, Esc очищает и возвращает фокус списку. */
+object ListFilter {
+    var text = ""
+    var focused = false
+    var clear: (() -> Unit)? = null
+    var stageFocus: androidx.compose.ui.focus.FocusRequester? = null     // фильтр экрана в сцене
+    var panelFocus: androidx.compose.ui.focus.FocusRequester? = null     // фильтр очереди в правой панели
+    val available get() = stageFocus != null || panelFocus != null
+    fun requestFocus() { (stageFocus ?: panelFocus)?.let { runCatching { it.requestFocus() } } }
+    fun reset() { text = ""; focused = false; clear = null; stageFocus = null; panelFocus = null }
+}
+
 fun globalKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
     if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return false
     val mod = e.isMetaPressed || e.isCtrlPressed
     val typing = typingFields.isNotEmpty()
     return when {
-        mod && e.key == Key.F -> { Nav.go(Screen.Search()); true }
+        mod && e.key == Key.K -> { Nav.palette = true; true }               // быстрая палитра команд
+        mod && e.key == Key.F -> { if (ListFilter.available) ListFilter.requestFocus() else Nav.go(Screen.Search()); true }
         mod && e.key == Key.LeftBracket -> { Nav.back(); true }             // ⌘[ / ⌘] — как в браузере
         mod && e.key == Key.RightBracket -> { Nav.forward(); true }
         mod && e.key == Key.DirectionRight -> { melos.player.Player.next(); true }
         mod && e.key == Key.DirectionLeft -> { melos.player.Player.prev(); true }
-        e.key == Key.Escape -> { if (Nav.sheet != null) Nav.sheet = null else Nav.back(); true }
+        e.key == Key.Escape -> {
+            when {
+                Nav.palette -> Nav.palette = false
+                Nav.sheet != null -> Nav.sheet = null
+                ListFilter.focused && ListFilter.text.isNotEmpty() -> ListFilter.clear?.invoke()
+                else -> Nav.back()
+            }; true
+        }
         typing -> false
         e.key == Key.Spacebar -> { melos.player.Player.toggle(); true }          // при любой открытой панели или меню
         e.key == Key.DirectionRight -> { melos.player.Player.seekBy(5000); true }

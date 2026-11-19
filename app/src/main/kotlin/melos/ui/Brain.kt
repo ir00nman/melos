@@ -48,7 +48,7 @@ import kotlin.math.sqrt
 
 // рендер «звёздной сети» (art-net.js): музыка вместо состояний агента
 @Composable
-fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Offset = Offset(0.5f, 0.46f), scaleK: Float = 1f, light: Float = 1f) {
+fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Offset = Offset(0.5f, 0.46f), scaleK: Float = 1f, light: Float = 1f, textBottomInset: Float = 0f, textScale: Float = 1f) {
     if (Net.debugSpin) androidx.compose.runtime.DisposableEffect(Unit) {
         Net.brainInstances++
         onDispose { Net.brainInstances-- }
@@ -87,7 +87,7 @@ fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Of
             awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == PointerEventType.Move) Net.wake() } }
         })) {
         frame.let { }
-        render(p, center, scaleK, light)
+        render(p, center, scaleK, light, textBottomInset, textScale)
     }
 }
 
@@ -113,7 +113,7 @@ private val cellHash = { x: Float, y: Float -> val v = sin(x * 127.1 + y * 311.7
 private fun smooth(t: Float): Float { val v = t.coerceIn(0f, 1f); return v * v * (3 - 2 * v) }
 private fun ease(t: Float): Float = 1 - (1 - t.coerceIn(0f, 1f)).pow(3)
 
-private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: Float) {
+private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: Float, textBottomInset: Float, textScale: Float) {
     val n = Net
     val now = System.currentTimeMillis()
     val dt = if (n.last == 0L) 0.016f else ((now - n.last) / 1000f).coerceIn(0f, 0.1f)
@@ -213,6 +213,13 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     }
     // поза догоняет цель мягко: поворот ~0,6 с, наклон ~1 с; тихая часть — ещё плавнее
     n.yaw += (n.yawTo - n.yaw) * min(1f, dt * (3.2f - 1.4f * calm))
+    // yaw/yawTo копят повороты всех секций/фраз/долей и раньше росли без предела (десятки рад после пачки треков).
+    // Сворачиваем оба на одно и то же целое число оборотов: картинка и разность yawTo−yaw не меняются.
+    run {
+        val twoPi = 2f * PI.toFloat()
+        val turns = floor(n.yaw / twoPi) * twoPi
+        if (turns != 0f) { n.yaw -= turns; n.yawTo -= turns; n.poseGoal -= turns }   // цель позы сдвигается вместе с углом
+    }
     n.tiltOff += (n.tiltTo - n.tiltOff) * min(1f, dt * 1.6f)
     val bangT = (now - n.dropKickAt) / 1000f
     val bang = if (n.dropKickAt > 0 && bangT in 0f..2.5f && motion) 0.75f * exp(-bangT * 3.2f) * cos(bangT * 10f) else 0f
@@ -314,7 +321,11 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
         val omega = Net.spin.step(dt, playing, bass, calm, tension) * frozen * (1f - 0.8f * n.sleep) * (1f - n.poseK) * (1f - 0.9f * inhale)
         n.lastGovernorOmega = omega
         n.angle += omega * dt + n.scrubDir * 3f * scrubK * scrubK * dt
-        if (abs(n.angle) > 2 * PI.toFloat()) n.angle %= (2 * PI.toFloat())      // угол не должен расти бесконечно
+        if (abs(n.angle) > 2 * PI.toFloat()) {                                    // угол не должен расти бесконечно
+            val wrapped = n.angle % (2 * PI.toFloat())
+            n.poseGoal -= n.angle - wrapped                                     // цель позы сдвигается вместе с углом, иначе скачок
+            n.angle = wrapped
+        }
     }
 
     val w = size.width; val h = size.height
@@ -342,9 +353,21 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     val time = (now % 10_000_000L) / 1000f
     val assemble = if (!motion) 1f else min(1f, (now - n.startAt) / Net.ASSEMBLE_MS)
 // на паузе — бленд к позе логотипа кратчайшим доворотом
+    // БАГ был здесь: доворот считался только от n.angle, а накопленный n.yaw (до десятков рад после пачки треков)
+    // плавно гасился множителем (1−poseK) — мозг «раскручивался» обратно на все накопленные обороты за пару секунд.
+    // Теперь: свободный угол = angle + yaw; цель позы выбирается ОДИН раз при входе в паузу кратчайшим путём (≤ π)
+    // от текущего свободного угла и дальше не пересчитывается, поэтому вращение непрерывно и не превышает пол-оборота.
     val poseK = n.poseK
-    val poseDelta = ((Net.POSE_YAW - n.angle + PI.toFloat()) % (2 * PI.toFloat()) + 2 * PI.toFloat()) % (2 * PI.toFloat()) - PI.toFloat()
-    val yaw = n.angle + poseDelta * poseK + n.yaw * (1 - poseK)
+    val twoPi = 2f * PI.toFloat()
+    val yawFree = n.angle + n.yaw
+    if (poseTarget > 0.5f) {
+        if (!n.poseLatched) {
+            val d = ((Net.POSE_YAW - yawFree + PI.toFloat()) % twoPi + twoPi) % twoPi - PI.toFloat()
+            n.poseGoal = yawFree + d
+            n.poseLatched = true
+        }
+    } else if (poseK <= 0f) n.poseLatched = false
+    val yaw = if (n.poseLatched) yawFree + (n.poseGoal - yawFree) * poseK else yawFree
     val tiltFree = 0.32f + sin(time * 0.21f) * 0.08f * live + flip + n.tiltOff
     val tilt = tiltFree * (1 - poseK) + Net.POSE_TILT * poseK
     val roll = Net.POSE_ROLL * poseK
@@ -599,7 +622,7 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     val dot = max(1f, (cell * 0.72f).roundToInt().toFloat()); val dotHot = max(dot + 1, (dot * 1.35f).roundToInt().toFloat())
     val glitch = if (motion) (1 - (now - n.glitchAt) / 110f).coerceIn(0f, 1f) else 0f
     val off = floor((cell - dot) / 2) + dot / 2; val offHot = floor((cell - dotHot) / 2) + dotHot / 2
-    n.pendingSay?.let { text -> n.pendingSay = null; if (motion) n.say = layoutSay(text, w, h, cell, cx, cy, R) }
+    n.pendingSay?.let { text -> n.pendingSay = null; if (motion) n.say = layoutSay(text, w, h - textBottomInset * density, cell * textScale, cx, cy, R) }
 
 // свет — лёгкий слой: в NORMAL почти невидим, заметнее на BUILD/DROP, на подэкранах выключен
     if (light > 0f && motion) {

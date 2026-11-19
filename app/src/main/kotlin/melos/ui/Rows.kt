@@ -53,6 +53,7 @@ fun TrackRow(
     track: BaseTrack, index: Int, onPlay: () -> Unit, modifier: Modifier = Modifier,
     showCover: Boolean = true, onRemove: (() -> Unit)? = null, dense: Boolean = false, showLike: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,                    // перед длительностью: например, качество и площадки
+    query: String = "",                                            // фильтр списка: совпадения подсвечиваются
 ) {
     val p = pal
     val current by Player.current.collectAsState()
@@ -104,8 +105,9 @@ fun TrackRow(
                 if (isCurrent) Bars(status == Status.PLAYING, p.acc) else Txt("${index + 1}", color = p.muted, style = T.num)
             }
             Column(Modifier.weight(1f)) {
-                Txt(track.fullTitle, color = if (isCurrent) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
-                Txt(listOfNotNull(track.artists.ifEmpty { null }, track.albumName?.takeIf { !dense }).joinToString(" · "), color = p.muted, style = T.small)
+                Txt(highlighted(track.fullTitle, query, p.acc), color = if (isCurrent) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
+                Txt(highlighted(listOfNotNull(track.artists.ifEmpty { null }, track.albumName?.takeIf { !dense }).joinToString(" · "), query, p.acc),
+                    color = p.muted, style = T.small)
             }
             if (hovered || (liked && showLike)) Row2(gap = 0.dp) {
                 if (hovered) {
@@ -114,13 +116,18 @@ fun TrackRow(
                     if (onRemove != null) IconBtn(Ic.x, onRemove, size = 14.dp)
                 }
                 if (showLike) IconBtn(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(track); if (!liked) BrainBus.heart() }, size = 15.dp, active = liked, modifier = Modifier.shake(Player.likeFailedAt))
-            }
+            } else if (onRemove != null) Box(Modifier.width(40.dp))    // строка без сердца — колонка всё равно держит ширину
             trailing?.invoke()
-            when (val d = downloads[track.mediaId]) {
-                is Downloads.State.Running -> Txt("${(d.progress * 100).toInt()}%", color = p.acc, style = T.num)
-                else -> if (melos.download.DownloadIndex.has(track.mediaId)) Icon(Ic.check, p.ok, size = 13.dp)  // индекс переживает перезапуск
+            // колонка «скачано» постоянной ширины: сердечки и длительности не сдвигаются между строками
+            Box(Modifier.width(20.dp), contentAlignment = Alignment.CenterEnd) {
+                when (val d = downloads[track.mediaId]) {
+                    is Downloads.State.Running -> Txt("${(d.progress * 100).toInt()}%", color = p.acc, style = T.num)
+                    else -> if (melos.download.DownloadIndex.has(track.mediaId)) Icon(Ic.check, p.ok, size = 13.dp)  // индекс переживает перезапуск
+                }
             }
-            Txt(if (track.durationMs > 0) fmt(track.durationMs) else "LIVE", color = if (track.durationMs > 0) p.muted else p.critical, style = T.num)
+            Box(Modifier.width(44.dp), contentAlignment = Alignment.CenterEnd) {
+                Txt(if (track.durationMs > 0) fmt(track.durationMs) else "LIVE", color = if (track.durationMs > 0) p.muted else p.critical, style = T.num)
+            }
         }
     }
 }
@@ -198,5 +205,6 @@ fun openNode(node: Node) {
     if (node.nodeType == NodeType.RADIO && node is com.badmanners.murglar.lib.core.model.radio.BaseRadio) {
         Player.playRadio(node); BrainBus.wave(1.2f); return
     }
+    melos.host.Pins.rememberLast(node)
     Nav.go(Screen.Open(node))
 }

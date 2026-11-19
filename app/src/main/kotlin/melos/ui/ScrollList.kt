@@ -16,6 +16,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -24,10 +28,20 @@ import androidx.compose.ui.unit.dp
 
 // Список экранов: LazyColumn + вертикальный скроллбар + нижний fade (десктоп; на Android своя версия без него).
 @Composable
-fun ScrollList(modifier: Modifier = Modifier, content: LazyListScope.() -> Unit) {
+fun ScrollList(modifier: Modifier = Modifier, onNearEnd: (() -> Unit)? = null, nearEndItems: Int = 6, content: LazyListScope.() -> Unit) {
     val state = rememberLazyListState()
     Box(modifier) {
         LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
+        // бесконечная прокрутка: когда до конца списка остаётся ~1.5 экрана — просим следующую страницу
+        if (onNearEnd != null) {
+            val nearEnd by remember(nearEndItems) {
+                derivedStateOf {
+                    val info = state.layoutInfo
+                    (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - nearEndItems
+                }
+            }
+            LaunchedEffect(nearEnd) { if (nearEnd) onNearEnd() }
+        }
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(20.dp)
             .background(Brush.verticalGradient(listOf(Color.Transparent, pal.card))))
         VerticalScrollbar(rememberScrollbarAdapter(state), Modifier.align(Alignment.CenterEnd).padding(vertical = 12.dp, horizontal = 2.dp))
