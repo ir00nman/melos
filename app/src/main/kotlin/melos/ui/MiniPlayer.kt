@@ -25,7 +25,7 @@ fun MiniPlayer() {
     val visualHeight = (maxHeight - 72.dp).coerceAtLeast(100.dp)
     val centerY = (30.dp + (visualHeight - 30.dp) * .38f) / maxHeight
     Brain(Modifier.fillMaxSize(), interactive = false, center = Offset(.5f, centerY),
-        scaleK = (visualHeight / maxHeight) * .95f, textBottomInset = 70f, textScale = .65f)
+        scaleK = (visualHeight / maxHeight) * .95f, textBottomInset = 70f, textScale = .65f, saySide = true)
     Column(Modifier.fillMaxSize().padding(top = 30.dp, start = 8.dp, end = 8.dp, bottom = 4.dp)) {
         Spacer(Modifier.weight(1f))
         Seek(Modifier.fillMaxWidth())

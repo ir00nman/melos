@@ -74,7 +74,8 @@ object Net {
     class Node(val x: Float, val y: Float, val z: Float, val size: Float, val beat: Float) {
         var appear = 0f; var order = 0f; var r = 0f; var idx = 0; var fireAt = 0L; var band = 0; var bandOn = false; var sparkedAt = 0L
     }
-    class Edge(val a: Int, val b: Int, val dotted: Boolean, val phase: Float) { var out = true }
+    /** idx — номер в edges; cls — 0 икосаэдр, 1 додекаэдр, 2 спицы между слоями, 3 спицы к ядру (см. BrainChoreo). */
+    class Edge(val a: Int, val b: Int, val dotted: Boolean, val phase: Float) { var out = true; var idx = 0; var cls = 0 }
     class Pt(val x: Float, val y: Float, val z: Float, val w: Float, val edge: Edge? = null, val t: Float = 0f,
              val core: Boolean = false, val j: Float = 0f) { var r = 0f; var appear = 0f; var at = 0f }
     class Adj(val to: Int, val e: Edge, val len: Float)
@@ -147,6 +148,7 @@ object Net {
         for (d in 12 until 32) (0 until 12).sortedBy { dist(nodes[d], nodes[it]) }.take(3).forEach { link(d, it, true) }   // спицы к ближайшей грани
         for (d in 12 until 32) link(hub, d, true)
         edges = map.values.toList()
+        edges.forEachIndexed { k, e -> e.idx = k; e.cls = if (e.b == hub) 3 else if (e.b < 12) 0 else if (e.a >= 12) 1 else 2 }
 
         for (e in edges) {
             val A = nodes[e.a]; val B = nodes[e.b]; val len = dist(A, B); val steps = max(10, (len * 80).roundToInt())
@@ -245,7 +247,9 @@ object Net {
     var lastDropAt = 0L; var dropKickAt = 0L                                 // дроп: момент последнего «взрыва»
     // поза под форму песни: поворот и наклон, к которым сеть плавно тянется (смена части, фраза, сильная доля)
     var yaw = 0f; var yawTo = 0f; var yawDir = 1f
-    var poseGoal = 0f; var poseLatched = false                           // цель доворота к позе паузы: фиксируется один раз, угол «развёрнут» (без прыжков на 2π)
+    // пауза/пуск: restP — прогресс «покоя» 0..1 по времени (ease in-out считается в Brain): лёгкое сжатие и затухание
+    var restP = 0f
+    var sayShift = 0f   // мини-окно: 0..1 — мозг уехал влево, освободив место тексту справа (ease в Brain)
     var tiltOff = 0f; var tiltTo = 0f
     var lastSectionAt = 0L; var lastPhraseAt = 0L; var lastDownAt = 0L
     var lastHatAt = 0L; var glitchAt = 0L                                   // глитч-срез на хэтах

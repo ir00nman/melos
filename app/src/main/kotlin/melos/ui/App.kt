@@ -166,7 +166,7 @@ private fun NavArrows(modifier: Modifier) {
     fun Arrow(icon: androidx.compose.ui.graphics.vector.ImageVector, hint: String, on: Boolean, go: () -> Unit) {
         @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
         androidx.compose.foundation.TooltipArea(tooltip = {
-            Box(Modifier.clip(R.sm).background(p.card2).border(1.dp, p.bd, R.sm).padding(horizontal = 10.dp, vertical = 6.dp)) { Txt(hint, color = p.txt, style = T.small) }
+            Box(Modifier.clip(R.sm).background(p.card2).padding(horizontal = 10.dp, vertical = 6.dp)) { Txt(hint, color = p.txt, style = T.small) }
         }, delayMillis = 500) {
             Box(Modifier.size(26.dp).clip(CircleShape).then(if (on) Modifier.lux(go, CircleShape, bloom = false) else Modifier),
                 contentAlignment = Alignment.Center) {

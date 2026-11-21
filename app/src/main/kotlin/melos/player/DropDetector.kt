@@ -2,71 +2,95 @@ package melos.player
 
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 /**
- * Офлайн-поиск дропов по карте спектра трека (SPEC_BANDS полос, кадр SPEC_MS). От баса не зависит:
- * дроп — это граница такта, где разом меняются плотность, ширина спектра и тембр, обычно после нарастания
- * и короткого «вдоха». Работает и там, где баса нет (вокальные, гитарные, акустические треки).
+ * Офлайн-поиск дропов. Работает по карте «features» — 24 полосы в децибелах (0..255 = −30…+54 дБ по средней амплитуде бина FFT),
+ * а НЕ по «spectrum»: тот сжат ln(1+6·x)/3.2 с обрезкой в 255 и предназначен для визуализатора — любой реальный бас (амплитуда > ~0.02)
+ * уже упирается в 255, и рост баса в нём не виден вовсе.
  *
- * Для каждого такта-кандидата считаем семь признаков (все 0..1) на контрасте «4 такта до / 4 после»:
- *   contrast — рост энергии в низу/середине/верху (веса ровные, бас — лишь треть);
+ * Для каждого такта-кандидата считаем признаки (все 0..1) на контрасте «N тактов до / N после» (N = 2 и 4, берём лучшее):
+ *   bass     — вход/рост баса и бочки: прирост низа в дБ и рост бочковых атак (самый весомый, W_BASS);
+ *   contrast — прирост в низу/середине/верху в дБ (низ — половина веса);
  *   vocal    — вернулся/усилился вокальный диапазон (~300–3400 Гц);
- *   density  — выросла «изрезанность» спектра (спектральный flux ≈ плотность атак);
- *   fill     — спектр стал шире (больше активных полос);
- *   timbre   — косинусное расстояние средних спектров до/после (новизна по Футу, но на уровне тактов);
+ *   density  — выросла «изрезанность» спектра (flux ≈ плотность атак);
+ *   fill     — спектр стал шире (полос в пределах 25 дБ от максимума кадра);
+ *   timbre   — средний сдвиг полос в дБ между окнами (новизна по Футу на уровне тактов);
  *   build    — нарастание в тактах ДО: растут центроид, верха, flux, энергия;
  *   gap      — «вдох»: провал энергии в последней четверти такта перед ударом.
- * Сумма умножается на ворота по абсолютной громкости (после дропа громче типичного для трека) и на фазу фразы
- * (выбирается смещение 0..7 тактов, на котором лучше всего ложатся кандидаты; дропы любят 8/16-тактовые границы).
+ * Сумма умножается на резкость границы (скачок ровно на этом такте: такт ПОСЛЕ дропа тоже видит большой контраст и подвыигрывал
+ * «нарастанием» самого дропа — без этого множителя дроп уезжал на такт-два вперёд), на ворота по громкости (после удара не тише p90 трека
+ * минус 9 дБ) и на фазу фразы (смещение 0..7 тактов
+ * выбирается по лучшей укладке кандидатов; дропы любят 8/16-тактовые границы). Порог адаптивный: в треке с невысоким максимумом
+ * берутся и кандидаты ≥ 60% от лучшего (но не ниже MIN_THRESHOLD).
+ * Если есть синхронный текст (LyricLine), он даёт «приор» по тактам: вокал смолк надолго, вернулся после паузы, началась
+ * повторяющаяся часть. Приор лишь добавляется к счёту по звуку.
  */
 object DropDetector {
-    class Result(val drops: List<Long>, val dropEnds: List<Long>, val builds: List<Long>, val strength: List<Float>)
+    class Result(val drops: List<Long>, val dropEnds: List<Long>, val builds: List<Long>, val strength: List<Float>, val report: String = "")
 
     private val EMPTY = Result(emptyList(), emptyList(), emptyList(), emptyList())
 
-    /** Порог итогового счёта кандидата. Ниже — дропа нет. */
+    /** Базовый порог итогового счёта; адаптивно снижается до 60% от лучшего кандидата, но не ниже MIN_THRESHOLD. */
     const val THRESHOLD = 0.34
-    /** true — принимать только дропы с подготовкой (нарастание или «вдох»); false — ещё и мощные вступления вроде припева. */
+    const val MIN_THRESHOLD = 0.20
+    /** true — принимать только дропы с подготовкой (нарастание или «вдох»); false — ещё и мощные вступления без подготовки. */
     const val REQUIRE_PREP = false
-    /** Минимальное расстояние между дропами, мс. */
+
+    // веса признаков (сумма 1.0)
+    private const val W_BASS = 0.26
+    private const val W_CONTRAST = 0.22
+    private const val W_VOCAL = 0.06
+    private const val W_DENSITY = 0.10
+    private const val W_FILL = 0.06
+    private const val W_TIMBRE = 0.10
+    private const val W_BUILD = 0.12
+    private const val W_GAP = 0.08
+    /** Ворота по громкости, дБ относительно p90 по тактам: закрыты при −9, открыты полностью при −4. */
+    private const val GATE_DB = 9.0
+    private const val GATE_W = 5.0
     private const val MIN_GAP_MS = 16_000L
 
-    // границы групп полос (24 лог-полосы, ~40 Гц … верх): низ ≈ до 140 Гц, середина ≈ до 1.6 кГц; вокал ≈ 300–3400 Гц
-    private const val LOW_END = 6
-    private const val MID_END = 16
-    private const val VOC_LO = 9
+    private const val DB_RANGE = 84.0       // байт 0..255 = 0..84 дБ над −30 дБ (см. TrackAnalysis)
+    private const val DB_FLOOR = 30.0
+    private const val LOW_END = 6           // полосы 0..5 ≈ до 140 Гц
+    private const val MID_END = 16          // 6..15 ≈ до 1.6 кГц; 16..23 — верх
+    private const val VOC_LO = 9            // ≈ 300–3400 Гц
     private const val VOC_HI = 19
 
-    private class Feat(spec: ByteArray) {
-        val n = spec.size / SPEC_BANDS
+    private class Feat(feat: ByteArray) {
+        val n = feat.size / SPEC_BANDS
         val all = DoubleArray(n + 1); val low = DoubleArray(n + 1); val mid = DoubleArray(n + 1); val high = DoubleArray(n + 1)
-        val voc = DoubleArray(n + 1); val cent = DoubleArray(n + 1); val flux = DoubleArray(n + 1); val fill = DoubleArray(n + 1)
+        val voc = DoubleArray(n + 1); val cent = DoubleArray(n + 1); val flux = DoubleArray(n + 1); val width = DoubleArray(n + 1)
+        val lflux = DoubleArray(n + 1)      // поток (атаки) только в низких полосах — удары бочки, дБ
         val band = Array(SPEC_BANDS) { DoubleArray(n + 1) }
 
         init {
             val cur = DoubleArray(SPEC_BANDS); val prev = DoubleArray(SPEC_BANDS)
             for (f in 0 until n) {
                 var sAll = 0.0; var sLow = 0.0; var sMid = 0.0; var sHigh = 0.0; var sVoc = 0.0
-                var w = 0.0; var wb = 0.0; var fl = 0.0; var fi = 0
+                var w = 0.0; var wb = 0.0; var fl = 0.0; var fll = 0.0; var mx = 0.0
                 for (b in 0 until SPEC_BANDS) {
-                    val x = (spec[f * SPEC_BANDS + b].toInt() and 0xff) / 255.0
+                    val x = (feat[f * SPEC_BANDS + b].toInt() and 0xff) / 255.0 * DB_RANGE
                     cur[b] = x
                     sAll += x
                     if (b < LOW_END) sLow += x else if (b < MID_END) sMid += x else sHigh += x
                     if (b in VOC_LO..VOC_HI) sVoc += x
-                    w += x; wb += x * b
-                    if (f > 0) { val d = x - prev[b]; if (d > 0) fl += d }
-                    if (x > 0.25) fi++
+                    val lin = Math.pow(10.0, (x - DB_FLOOR) / 20.0)      // амплитуда — для центроида
+                    w += lin; wb += lin * b
+                    if (x > mx) mx = x
+                    if (f > 0) { val d = x - prev[b]; if (d > 0) { fl += d; if (b < LOW_END) fll += d } }
                 }
+                var wide = 0
+                for (b in 0 until SPEC_BANDS) if (cur[b] > mx - 25.0) wide++
                 all[f + 1] = all[f] + sAll / SPEC_BANDS
                 low[f + 1] = low[f] + sLow / LOW_END
                 mid[f + 1] = mid[f] + sMid / (MID_END - LOW_END)
                 high[f + 1] = high[f] + sHigh / (SPEC_BANDS - MID_END)
                 voc[f + 1] = voc[f] + sVoc / (VOC_HI - VOC_LO + 1)
-                cent[f + 1] = cent[f] + (if (w > 1e-6) wb / w / (SPEC_BANDS - 1) else 0.0)
+                cent[f + 1] = cent[f] + (if (w > 1e-9) wb / w / (SPEC_BANDS - 1) else 0.0)
                 flux[f + 1] = flux[f] + fl / SPEC_BANDS
-                fill[f + 1] = fill[f] + fi.toDouble() / SPEC_BANDS
+                lflux[f + 1] = lflux[f] + fll / LOW_END
+                width[f + 1] = width[f] + wide.toDouble() / SPEC_BANDS
                 for (b in 0 until SPEC_BANDS) band[b][f + 1] = band[b][f] + cur[b]
                 cur.copyInto(prev)
             }
@@ -81,54 +105,116 @@ object DropDetector {
 
     private fun clip01(x: Double) = if (x < 0.0) 0.0 else if (x > 1.0) 1.0 else x
     private fun pos(x: Double) = if (x > 0.0) x else 0.0
+    private fun p90(a: DoubleArray): Double = a.sortedArray()[((a.size - 1) * 0.9).toInt().coerceIn(0, a.size - 1)]
+    private fun mmss(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
 
-    /** bars — моменты сильных долей (начала тактов), мс; spec — карта спектра из TrackMap. */
-    fun detect(bars: List<Long>, spec: ByteArray): Result {
+    private val spaces = Regex("""\s+""")
+    private fun norm(t: String) = t.lowercase().filter { it.isLetterOrDigit() || it == ' ' }.trim().replace(spaces, " ")
+
+    /**
+     * Приор «здесь вероятен дроп» по тактам из синхронного текста:
+     *  — вокал смолк надолго (≥ 6 с до следующей строки): инструментальная часть/дроп начинается ~с конца строки, вес растёт до 12 с паузы;
+     *  — вокал вернулся после такой паузы;
+     *  — первая строка повторяющегося блока (припев): строка из ≥ 8 символов, встречающаяся в тексте 2+ раза.
+     * Время пения строки неизвестно — оцениваем по длине (70 мс на символ, 1.5–6 с); соседние такты получают половину веса.
+     */
+    fun lyricPrior(bars: List<Long>, lines: List<LyricLine>): DoubleArray {
         val nb = bars.size
-        if (nb < 12 || spec.size < SPEC_BANDS * 16) return EMPTY
-        val f = Feat(spec)
-
-        val barAll = DoubleArray(nb - 1) { f.mean(f.all, bars[it], bars[it + 1]) }
-        val p90 = barAll.sortedArray()[((nb - 1) * 0.9).toInt().coerceAtMost(nb - 2)].coerceAtLeast(1e-6)
-
-        val raw = DoubleArray(nb); val prep = DoubleArray(nb)
-        val va = DoubleArray(SPEC_BANDS); val vb = DoubleArray(SPEC_BANDS)
-        for (i in 2 until nb - 3) {
-            val k = min(4, nb - 1 - i); val k2 = min(4, i)
-            val a0 = bars[i]; val a1 = bars[i + k]; val b0 = bars[i - k2]; val b1 = bars[i]
-            val dLow = f.mean(f.low, a0, a1) - f.mean(f.low, b0, b1)
-            val dMid = f.mean(f.mid, a0, a1) - f.mean(f.mid, b0, b1)
-            val dHigh = f.mean(f.high, a0, a1) - f.mean(f.high, b0, b1)
-            val contrast = clip01((0.3 * pos(dLow) + 0.35 * pos(dMid) + 0.35 * pos(dHigh)) / 0.12)
-            val vocal = clip01(pos(f.mean(f.voc, a0, a1) - f.mean(f.voc, b0, b1)) / 0.12)
-            val fB = f.mean(f.flux, b0, b1)
-            val density = clip01(pos(f.mean(f.flux, a0, a1) - fB) / (fB + 0.01))
-            val fill = clip01(pos(f.mean(f.fill, a0, a1) - f.mean(f.fill, b0, b1)) / 0.25)
-
-            var dot = 0.0; var na = 0.0; var nbm = 0.0
-            for (b in 0 until SPEC_BANDS) {
-                va[b] = f.mean(f.band[b], a0, a1); vb[b] = f.mean(f.band[b], b0, b1)
-                dot += va[b] * vb[b]; na += va[b] * va[b]; nbm += vb[b] * vb[b]
-            }
-            val timbre = if (na > 0.0 && nbm > 0.0) clip01((1.0 - dot / sqrt(na * nbm)) / 0.05) else 0.0
-
-            val mid = (b0 + b1) / 2
-            val rc = clip01(pos(f.mean(f.cent, mid, b1) - f.mean(f.cent, b0, mid)) / 0.04)
-            val rh = clip01(pos(f.mean(f.high, mid, b1) - f.mean(f.high, b0, mid)) / 0.08)
-            val f1 = f.mean(f.flux, b0, mid)
-            val rf = clip01(pos(f.mean(f.flux, mid, b1) - f1) / (f1 + 0.01))
-            val re = clip01(pos(f.mean(f.all, mid, b1) - f.mean(f.all, b0, mid)) / 0.08)
-            val build = (rc + rh + rf + re) / 4
-
-            val beat = (bars[i + 1] - bars[i]) / 4
-            val ref = f.mean(f.all, mid, b1)
-            val lastQ = f.mean(f.all, bars[i] - beat, bars[i])
-            val gap = clip01((ref - lastQ) / (ref + 0.05) / 0.4)
-
-            val gate = clip01((f.mean(f.all, a0, a1) / p90 - 0.7) / 0.2)
-            raw[i] = gate * (0.28 * contrast + 0.12 * vocal + 0.12 * density + 0.10 * fill + 0.12 * timbre + 0.16 * build + 0.10 * gap)
-            prep[i] = build + gap
+        val pr = DoubleArray(nb)
+        val ls = lines.filter { norm(it.text).length >= 2 }.sortedBy { it.ms }
+        if (ls.size < 4 || nb < 4) return pr
+        fun put(ms: Long, v: Double) {
+            var bi = 0; var bd = Long.MAX_VALUE
+            for (j in 0 until nb) { val d = kotlin.math.abs(bars[j] - ms); if (d < bd) { bd = d; bi = j } }
+            for (d in -1..1) { val j = bi + d; if (j in 0 until nb) pr[j] = max(pr[j], if (d == 0) v else v * 0.5) }
         }
+        val keys = ls.map { norm(it.text) }
+        val count = keys.groupingBy { it }.eachCount()
+        val rep = keys.map { (count[it] ?: 0) >= 2 && it.length >= 8 }
+        for (i in ls.indices) {
+            val next = ls.getOrNull(i + 1)
+            if (next != null) {
+                val sing = (keys[i].length * 70L).coerceIn(1500L, 6000L)
+                val gapStart = ls[i].ms + sing
+                val gap = next.ms - gapStart
+                if (gap >= 6000) {
+                    put(gapStart, 0.55 * min(1.0, gap / 12000.0))
+                    put(next.ms, 0.35)
+                }
+            }
+            if (rep[i] && (i == 0 || !rep[i - 1])) put(ls[i].ms, 0.45)
+        }
+        return pr
+    }
+
+    /** bars — моменты сильных долей (начала тактов), мс; feat — карта «features» (дБ-полосы) из TrackMap. */
+    fun detect(bars: List<Long>, feat: ByteArray, lyrics: List<LyricLine>? = null): Result {
+        val nb = bars.size
+        if (nb < 12 || feat.size < SPEC_BANDS * 16) return EMPTY
+        val f = Feat(feat)
+
+        val p90All = p90(DoubleArray(nb - 1) { f.mean(f.all, bars[it], bars[it + 1]) })
+        val p90Low = p90(DoubleArray(nb - 1) { f.mean(f.low, bars[it], bars[it + 1]) })
+
+        val raw = DoubleArray(nb); val prep = DoubleArray(nb); val afterRel = DoubleArray(nb)
+        val parts = Array(nb) { DoubleArray(10) }     // bass, contrast, vocal, density, fill, timbre, build, gap, gate, резкость — победившего окна
+        for (i in 2 until nb - 3) {
+            for (win in intArrayOf(2, 4)) {
+                val k = min(win, nb - 1 - i); val k2 = min(win, i)
+                if (k < 2 || k2 < 2) continue
+                val a0 = bars[i]; val a1 = bars[i + k]; val b0 = bars[i - k2]; val b1 = bars[i]
+                val lowA = f.mean(f.low, a0, a1); val lowB = f.mean(f.low, b0, b1)
+                val dLow = lowA - lowB
+                val dMid = f.mean(f.mid, a0, a1) - f.mean(f.mid, b0, b1)
+                val dHigh = f.mean(f.high, a0, a1) - f.mean(f.high, b0, b1)
+                val contrast = clip01((0.5 * pos(dLow) + 0.25 * pos(dMid) + 0.25 * pos(dHigh)) / 5.0)
+                // бас: прирост низа в дБ и рост бочковых атак; нужен сам бас (низ не глубже p90 трека на 15 дБ)
+                val lfB = f.mean(f.lflux, b0, b1)
+                val kick = clip01(pos(f.mean(f.lflux, a0, a1) - lfB) / (lfB + 0.3))
+                val lowPresence = clip01((lowA - (p90Low - 15.0)) / 8.0)
+                val bass = lowPresence * (0.65 * clip01(pos(dLow) / 6.0) + 0.35 * kick)
+                val vocal = clip01(pos(f.mean(f.voc, a0, a1) - f.mean(f.voc, b0, b1)) / 5.0)
+                val fB = f.mean(f.flux, b0, b1)
+                val density = clip01(pos(f.mean(f.flux, a0, a1) - fB) / (fB + 0.3))
+                val fill = clip01(pos(f.mean(f.width, a0, a1) - f.mean(f.width, b0, b1)) / 0.25)
+
+                var diff = 0.0
+                for (b in 0 until SPEC_BANDS) diff += kotlin.math.abs(f.mean(f.band[b], a0, a1) - f.mean(f.band[b], b0, b1))
+                val timbre = clip01(diff / SPEC_BANDS / 6.0)
+
+                val mid = (b0 + b1) / 2
+                val rc = clip01(pos(f.mean(f.cent, mid, b1) - f.mean(f.cent, b0, mid)) / 0.04)
+                val rh = clip01(pos(f.mean(f.high, mid, b1) - f.mean(f.high, b0, mid)) / 3.0)
+                val f1 = f.mean(f.flux, b0, mid)
+                val rf = clip01(pos(f.mean(f.flux, mid, b1) - f1) / (f1 + 0.3))
+                val re = clip01(pos(f.mean(f.all, mid, b1) - f.mean(f.all, b0, mid)) / 2.5)
+                val build = (rc + rh + rf + re) / 4
+
+                val beat = (bars[i + 1] - bars[i]) / 4
+                val ref = f.mean(f.all, mid, b1)
+                val lastQ = f.mean(f.all, bars[i] - beat, bars[i])
+                val gap = clip01((ref - lastQ) / 8.0)
+
+                val rel = f.mean(f.all, a0, a1) - p90All                 // дБ относительно типичного (p90) такта трека
+                val gate = clip01((rel + GATE_DB) / GATE_W)
+                // резкость: скачок между тактом ДО и тактом ПОСЛЕ границы (в дБ по трём диапазонам, низ весомее)
+                val sLow = pos(f.mean(f.low, bars[i], bars[i + 1]) - f.mean(f.low, bars[i - 1], bars[i]))
+                val sMid = pos(f.mean(f.mid, bars[i], bars[i + 1]) - f.mean(f.mid, bars[i - 1], bars[i]))
+                val sHigh = pos(f.mean(f.high, bars[i], bars[i + 1]) - f.mean(f.high, bars[i - 1], bars[i]))
+                val sharp = 0.4 + 0.6 * clip01((0.4 * sLow + 0.3 * sMid + 0.3 * sHigh) / 4.0)
+                val r = gate * sharp * (W_BASS * bass + W_CONTRAST * contrast + W_VOCAL * vocal + W_DENSITY * density + W_FILL * fill +
+                    W_TIMBRE * timbre + W_BUILD * build + W_GAP * gap)
+                if (r > raw[i]) {
+                    raw[i] = r; prep[i] = build + gap; afterRel[i] = rel
+                    val pt = parts[i]; pt[0] = bass; pt[1] = contrast; pt[2] = vocal; pt[3] = density; pt[4] = fill; pt[5] = timbre; pt[6] = build; pt[7] = gap; pt[8] = gate; pt[9] = sharp
+                }
+            }
+        }
+
+        // текст песни: приор по тактам (0..1), добавляется к звуковому счёту; тихие места он не поднимает
+        val lyricW = 0.35
+        val prior = if (lyrics != null) lyricPrior(bars, lyrics) else DoubleArray(nb)
+        for (i in 0 until nb) if (prior[i] > 0.0) raw[i] += lyricW * prior[i] * clip01((afterRel[i] + 12.0) / 6.0)
 
         // фаза фразы: смещение 0..7, на котором лучше всего лежат кандидаты
         var off = -1
@@ -140,46 +226,55 @@ object DropDetector {
             raw[i] * if (off < 0) 0.9 else { val r = ((i - off) % 8 + 8) % 8; if (r == 0) 1.0 else if (r == 4) 0.88 else 0.72 }
         }
 
+        // порог адаптивный: у трека с «тихим» максимумом берём и кандидатов ≥ 60% от лучшего
+        val top = sc.max()
+        val thr = min(THRESHOLD, max(MIN_THRESHOLD, 0.6 * top))
         val peaks = (2 until nb - 3).filter { i ->
-            sc[i] >= THRESHOLD && (!REQUIRE_PREP || prep[i] >= 0.25) && (max(0, i - 3)..min(nb - 1, i + 3)).all { sc[it] <= sc[i] }
+            sc[i] >= thr && (!REQUIRE_PREP || prep[i] >= 0.25) && (max(0, i - 3)..min(nb - 1, i + 3)).all { sc[it] <= sc[i] }
         }.sortedByDescending { sc[it] }
         val accepted = ArrayList<Int>()
         for (i in peaks) if (accepted.none { kotlin.math.abs(bars[i] - bars[it]) < MIN_GAP_MS }) accepted += i
         accepted.sort()
 
         val drops = ArrayList<Long>(); val ends = ArrayList<Long>(); val builds = ArrayList<Long>(); val strength = ArrayList<Float>()
-        for (candidate in accepted) {
-            // Фаза фразы отбирает событие, но не должна сдвигать удар на соседний такт:
-            // из соседних тактов берём тот, где скачок энергии резче всего (момент удара — ниже).
-            var i = candidate; var bestF = -1; var bestRise = 0.05
-            for (c in max(2, candidate - 3)..min(nb - 4, candidate + 3)) {
-                val beat = (bars[c + 1] - bars[c]) / 4
-                val g0 = ((bars[c] - beat * 3 / 2) / SPEC_MS).toInt().coerceAtLeast(3)
-                val g1 = ((bars[c] + beat * 3 / 2) / SPEC_MS).toInt().coerceAtMost(f.n - 4)
-                for (fr in g0..g1) {
-                    val r = (f.all[fr + 3] - f.all[fr]) / 3 - (f.all[fr] - f.all[fr - 3]) / 3
-                    if (r > bestRise) { bestRise = r; bestF = fr; i = c }
-                }
+        for (i in accepted) {
+            // момент удара — самый резкий скачок энергии (дБ) в ±1.5 доли от сетки: страхует от смещённой фазы такта
+            val beat = (bars[i + 1] - bars[i]) / 4
+            val g0 = ((bars[i] - beat * 3 / 2) / SPEC_MS).toInt().coerceAtLeast(3)
+            val g1 = ((bars[i] + beat * 3 / 2) / SPEC_MS).toInt().coerceAtMost(f.n - 4)
+            var bestF = -1; var bestRise = 1.5
+            for (fr in g0..g1) {
+                val r = (f.all[fr + 3] - f.all[fr]) / 3 - (f.all[fr] - f.all[fr - 3]) / 3
+                if (r > bestRise) { bestRise = r; bestF = fr }
             }
             val at = if (bestF >= 0) (bestF * SPEC_MS).toLong() else bars[i]
             if (drops.isNotEmpty() && at <= drops.last()) continue
 
-            // подводка: назад по тактам, пока верха/центроид/flux строго растут (до 8 тактов)
-            fun rise(j: Int) = 0.5 * f.mean(f.cent, bars[j], bars[j + 1]) + 0.3 * f.mean(f.high, bars[j], bars[j + 1]) + 0.4 * f.mean(f.flux, bars[j], bars[j + 1])
+            // подводка: назад по тактам, пока центроид/верха/flux строго растут (до 8 тактов)
+            fun rise(j: Int) = 10.0 * f.mean(f.cent, bars[j], bars[j + 1]) + 0.25 * f.mean(f.high, bars[j], bars[j + 1]) + 0.5 * f.mean(f.flux, bars[j], bars[j + 1])
             var s = i - 1
             val lim = max(0, i - 8)
-            while (s - 1 >= lim && rise(s - 1) < rise(s) - 0.01) s--
+            while (s - 1 >= lim && rise(s - 1) < rise(s) - 0.3) s--
             var b = bars[s]
             if (ends.isNotEmpty()) b = max(b, ends.last())
             b = min(b, at - 1)
 
-            // конец дропа: пока энергия такта не просела ниже ~78% от уровня первых двух тактов (до 32 тактов)
+            // конец дропа: пока энергия такта не просела больше чем на 3 дБ от уровня первых двух тактов (до 32 тактов)
             val lvl = f.mean(f.all, bars[i], bars[min(nb - 1, i + 2)])
             var e = min(nb - 1, i + 2)
-            while (e < nb - 1 && e < i + 32 && f.mean(f.all, bars[e], bars[e + 1]) > 0.78 * lvl) e++
+            while (e < nb - 1 && e < i + 32 && f.mean(f.all, bars[e], bars[e + 1]) > lvl - 3.0) e++
 
             drops += at; builds += b; ends += max(bars[e], at + 1); strength += clip01(sc[i] * 1.1).toFloat()
         }
-        return Result(drops, ends, builds, strength)
+
+        // отчёт для лога: лучшие кандидаты с составом счёта — по нему видно, что именно не сработало
+        val rep = StringBuilder("такты=$nb фаза=$off p90энергии=${"%.1f".format(p90All)}дБ порог=${"%.2f".format(thr)} (макс ${"%.2f".format(top)}); дропы: " +
+            (if (drops.isEmpty()) "нет" else drops.joinToString { mmss(it) }) + "\n")
+        for (i in (2 until nb - 3).sortedByDescending { sc[it] }.take(8)) {
+            val p = parts[i]
+            rep.append("  %s такт %d счёт %.2f | бас %.2f контраст %.2f вокал %.2f плотн %.2f шир %.2f тембр %.2f нараст %.2f вдох %.2f ворота %.2f резк %.2f | громк %+.1f дБ%s\n"
+                .format(mmss(bars[i]), i, sc[i], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], afterRel[i], if (i in accepted) " ←" else ""))
+        }
+        return Result(drops, ends, builds, strength, rep.toString())
     }
 }

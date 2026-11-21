@@ -84,6 +84,7 @@ object Pulse {
                              val drop: FloatArray, val phase: IntArray, val dropIdx: IntArray)
     private var stMap: StTimeline? = null
     private var stMapFor: String? = null
+    private var stMapSrc: melos.player.TrackMap? = null      // карта, по которой собран таймлайн: сменилась (текст/пересчёт) — пересобираем
     private var stLastIdx = -1
     private var stLoggedPhase = BeatStructure.Phase.NORMAL
 
@@ -164,7 +165,7 @@ object Pulse {
         val track = Player.current.value?.mediaId
         if (track != lastTrack) {
             lastTrack = track; kicks.clear(); bpm = 0f; drop = 0f; maxLowEnergy = 0f; mapPos = -1L; calib.clear(); mapOffset = baseOffset(); section = -1; antic = 0f
-            structure.reset(); stMap = null; stMapFor = null; stLastIdx = -1
+            structure.reset(); stMap = null; stMapFor = null; stMapSrc = null; stLastIdx = -1
             stPhase = BeatStructure.Phase.NORMAL; stCalm = 0f; stTension = 0f; stDrop = 0f; stInhale = 0f; stDropEvent = false
         }
         if (calib.isEmpty()) mapOffset = baseOffset()
@@ -309,7 +310,12 @@ object Pulse {
             if (structure.dropEvent) { stDropEvent = true; stDropStrength = structure.dropStrength }
         } else if (fromMap && map != null) {
             val len = Player.length.value
-            if (stMapFor != track && len > 0) { stMapFor = track; stMap = buildStTimeline(map, len); stLastIdx = -1 }
+            if ((stMapFor != track || stMapSrc !== map) && len > 0) {
+                val sameTrack = stMapFor == track
+                stMapFor = track; stMapSrc = map; stMap = buildStTimeline(map, len)
+                // карта пересчитана на ходу: уже прошедшие дропы событиями не «выстреливают»
+                stLastIdx = if (sameTrack) stMap?.let { ((Player.positionMs() - mapOffset) / it.stepMs).toInt().coerceIn(0, it.n - 1) } ?: -1 else -1
+            }
             val tl = stMap
             if (tl != null) {
                 val pos = Player.positionMs() - mapOffset                  // тот же сдвиг синхронизации, что у карты

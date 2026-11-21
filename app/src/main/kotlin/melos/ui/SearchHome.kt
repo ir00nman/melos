@@ -360,7 +360,7 @@ fun SpectrumDots(modifier: Modifier = Modifier) {
 private fun QuickTile(label: String, logo: String? = null, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, cover: String? = null, onClick: () -> Unit) {
     val p = pal
     Column(Modifier.width(96.dp).clip(R.md).lux(onClick, R.md, bloom = false).padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.size(64.dp).clip(R.md).background(p.chip).border(1.dp, p.bd, R.md), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(64.dp).clip(R.md).background(p.chip), contentAlignment = Alignment.Center) {
             when {
                 cover != null -> Cover(cover, 64.dp, shape = R.md)
                 logo != null -> ServiceLogo(logo, 30.dp)

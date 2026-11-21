@@ -90,6 +90,14 @@ object Chromium {
 
     fun shutdown() { process?.let { p -> p.descendants().forEach { it.destroy() }; p.destroy() } }
 
+    /** Стереть профиль окна входа (сохранённые сайтом куки и сессии) — следующий вход начнётся с чистого листа. */
+    fun forgetLogin() {
+        shutdown()
+        process?.let { p -> runCatching { p.waitFor(3, TimeUnit.SECONDS) } }
+        profile.deleteRecursively()
+        Log.i("WebLogin", "сохранённый вход стёрт")
+    }
+
     /** Окна входа, оставшиеся от прошлого запуска Melos (упал или закрыт по ⌘Q), — закрываем; при выходе — тоже. */
     fun cleanup() {
         val mark = "--user-data-dir=${profile.path}"

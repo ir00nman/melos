@@ -61,7 +61,9 @@ import androidx.compose.ui.zIndex
 import com.badmanners.murglar.lib.core.model.tag.Lyrics
 import com.badmanners.murglar.lib.core.model.track.BaseTrack
 import melos.lyrics.LyricsService
+import melos.player.LyricLine
 import melos.player.Player
+import melos.player.TrackAnalysis
 import kotlin.math.roundToInt
 
 /** Текст играющего трека, уже найденный (или ищется): один на панель, чтобы переключение вкладок не искало заново. */
@@ -73,7 +75,10 @@ private fun rememberLyrics(track: BaseTrack?): LyricsState {
     var loading by remember(track?.mediaId) { mutableStateOf(track != null) }
     LaunchedEffect(track?.mediaId) {
         val t = track ?: return@LaunchedEffect
-        lyrics = LyricsService.find(t); loading = false
+        val found = LyricsService.find(t)
+        lyrics = found; loading = false
+        // синхронный текст уточняет дропы трека (детектор использует его как приор), PCM для этого не нужен
+        found?.synced?.let { s -> TrackAnalysis.applyLyrics(t.mediaId, s.lines.map { LyricLine(it.startMillis, it.text ?: "") }) }
     }
     return LyricsState(lyrics, loading)
 }
@@ -87,7 +92,7 @@ fun SidePanel(modifier: Modifier = Modifier) {
     val queue by Player.queue.collectAsState()
     val ls = rememberLyrics(track)
 
-    Column(modifier.clip(R.lg).background(p.card).border(1.dp, p.bd, R.lg).padding(10.dp)) {
+    Column(modifier.clip(R.lg).background(p.card).padding(10.dp)) {
         SideToggle(side, { Nav.showSide(it) }, Modifier.fillMaxWidth(), queueCount = queue.size.takeIf { it > 0 })
         Spacer(Modifier.height(8.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -239,7 +244,15 @@ private fun LyricsView(ls: LyricsState, time: Long) {
                 LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(vertical = 40.dp, horizontal = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     itemsIndexed(lines) { i, line ->
                         val on = i == cur
-                        val color by animateColorAsState(when { on -> p.acc; i < cur -> p.muted.copy(alpha = .6f); else -> p.txt.copy(alpha = .85f) }, tween(380, easing = EaseLux))
+                        // текущая строка — на переднем плане (акцент), остальные серые и тускнеют с расстоянием от неё;
+                        // перетекание строчки в строчку — плавным цветовым tween
+                        val d = cur - i
+                        val target = when {
+                            on -> p.acc
+                            d > 0 -> p.muted.copy(alpha = (0.45f - 0.06f * (d - 1)).coerceAtLeast(0.2f))
+                            else -> p.muted.copy(alpha = (0.52f - 0.07f * (-d - 1)).coerceAtLeast(0.22f))
+                        }
+                        val color by animateColorAsState(target, tween(450, easing = EaseLux))
                         // одна высота строки для всех: акцент — цветом и весом, без скачков; без ripple-подложки
                         val src = remember { MutableInteractionSource() }
                         Txt(line.text?.ifBlank { "♪" } ?: "♪", Modifier.fillMaxWidth().clip(R.sm)

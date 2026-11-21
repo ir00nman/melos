@@ -95,7 +95,7 @@ fun SheetHost(title: String, onClose: () -> Unit, width: Int = 640, content: @Co
         Column(Modifier.widthIn(max = width.dp).fillMaxWidth().fillMaxHeight(0.9f)
             .graphicsLayer { translationY = (1 - a.value) * 16.dp.toPx(); scaleX = .985f + .015f * a.value; scaleY = scaleX; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f) }
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(p.bg)
-            .border(1.dp, p.bd, androidx.compose.foundation.shape.RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+            
             .clickable(remember { MutableInteractionSource() }, null) {}.padding(10.dp)) {
             Row2(Modifier.padding(4.dp)) {
                 RoundButton(Ic.left, onClose)
@@ -119,7 +119,6 @@ private fun SheetCard(n: Int, content: @Composable ColumnScope.() -> Unit) {
 fun SettingsSheet() {
     val p = pal
     val services by Services.all.collectAsState()
-    val errors by Services.errors.collectAsState()
     Services.revision.collectAsState().value
     val quality by Player.quality.collectAsState()
     val tap by Player.tapAudio.collectAsState()
@@ -153,25 +152,17 @@ fun SettingsSheet() {
         }
         SheetCard(n++) {
             Cap("Звук")
-            // на виду: чем реально играет Melos; без VLC плеер молчит — отсюда же можно его найти
             var vlc by remember { mutableStateOf(Player.available) }
-            Row2(Modifier.padding(top = 6.dp)) {
-                if (vlc) {
-                    Icon(Ic.check, p.ok, size = 15.dp)
-                    Txt("VLC ${remember { runCatching { melos.player.VlcEngine.version() }.getOrDefault("?") }} — звук через него",
-                        Modifier.padding(start = 6.dp), p.muted, T.small)
-                } else {
-                    Icon(Ic.shield, p.critical, size = 15.dp)
-                    Txt("VLC не найден — плеер молчит", Modifier.weight(1f).padding(start = 6.dp), p.critical, T.small)
-                    Btn("Найти", { vlc = Player.recheckVlc() })
-                    Btn("Установить", {
-                        melos.core.Browse.url(melos.core.Paths.vlcDownloadUrl)
-                    })
-                }
+            if (!vlc) Row2(Modifier.padding(top = 6.dp)) {
+                Icon(Ic.shield, p.critical, size = 15.dp)
+                Txt("VLC не найден — плеер молчит", Modifier.weight(1f).padding(start = 6.dp), p.critical, T.small)
+                Btn("Найти", { vlc = Player.recheckVlc() })
+                Btn("Установить", {
+                    melos.core.Browse.url(melos.core.Paths.vlcDownloadUrl)
+                })
             }
             SwitchRow("Выравнивать громкость", Player.normalize.collectAsState().value, { Player.normalize.value = it })
-            SwitchRow("Офлайн-режим", melos.host.NetStatus.manualOffline, { melos.host.NetStatus.manualOffline = it },
-                hint = "Играть только скачанное и локальные файлы, без сети")
+            SwitchRow("Офлайн-режим", melos.host.NetStatus.manualOffline, { melos.host.NetStatus.manualOffline = it })
             SwitchRow("Звук через Melos", tap, { Player.setTap(it) })
             Row2(Modifier.padding(top = 12.dp)) {
                 Txt("Сдвиг анимаций", Modifier.weight(1f))
@@ -182,24 +173,33 @@ fun SettingsSheet() {
             Txt("Качество потока", Modifier.padding(top = 12.dp), style = T.body)
             Seg(Quality.entries.map { it to it.label }, quality, { Player.quality.value = it }, Modifier.padding(top = 6.dp))
             Cap("Плавная смена", Modifier.padding(top = 14.dp))
-            SwitchRow("Кроссфейд между треками", Player.xfOn.collectAsState().value, { Player.xfOn.value = it },
-                hint = "Следующий трек нарастает под конец предыдущего; ручное переключение — короткая смена 0,4 с")
+            val xfOn by Player.xfOn.collectAsState()
+            SwitchRow("Кроссфейд между треками", xfOn, { Player.xfOn.value = it })
             val xfOut by Player.xfOutSec.collectAsState()
             val xfIn by Player.xfInSec.collectAsState()
             fun step(cur: Float, d: Int) = (((cur * 2).roundToInt() + d).coerceIn(1, 30)) / 2f   // шаг 0,5 с, 0,5–15
-            Row2(Modifier.padding(top = 8.dp)) {
-                Txt("Начинать за", Modifier.weight(1f))
-                Btn("−0,5", { Player.xfOutSec.value = step(xfOut, -1) })
-                Txt("%.1f с".format(xfOut).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
-                Btn("+0,5", { Player.xfOutSec.value = step(xfOut, +1) })
+            // подчинённые кроссфейду настройки выпадают только при нём: с отступом, ровным шагом 8 dp между строками
+            val xfSettings: @Composable () -> Unit = {
+                Column(Modifier.padding(start = 14.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row2 {
+                        Txt("Начинать за", Modifier.weight(1f))
+                        Btn("−0,5", { Player.xfOutSec.value = step(xfOut, -1) })
+                        Txt("%.1f с".format(xfOut).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
+                        Btn("+0,5", { Player.xfOutSec.value = step(xfOut, +1) })
+                    }
+                    Row2 {
+                        Txt("Нарастание следующего за", Modifier.weight(1f))
+                        Btn("−0,5", { Player.xfInSec.value = step(xfIn, -1) })
+                        Txt("%.1f с".format(xfIn).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
+                        Btn("+0,5", { Player.xfInSec.value = step(xfIn, +1) })
+                    }
+                    SwitchRow("Не смешивать треки одного альбома", Player.xfNoSameAlbum.collectAsState().value, { Player.xfNoSameAlbum.value = it })
+                }
             }
-            Row2 {
-                Txt("Нарастание следующего за", Modifier.weight(1f))
-                Btn("−0,5", { Player.xfInSec.value = step(xfIn, -1) })
-                Txt("%.1f с".format(xfIn).replace('.', ','), Modifier.width(60.dp), style = T.num.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
-                Btn("+0,5", { Player.xfInSec.value = step(xfIn, +1) })
-            }
-            SwitchRow("Не смешивать треки одного альбома", Player.xfNoSameAlbum.collectAsState().value, { Player.xfNoSameAlbum.value = it })
+            if (Look.motion) androidx.compose.animation.AnimatedVisibility(xfOn,
+                enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+                exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) { xfSettings() }
+            else if (xfOn) xfSettings()
         }
         SheetCard(n++) {
             Cap("Загрузки")
@@ -208,8 +208,6 @@ fun SettingsSheet() {
                 Input(folder, { folder = it; Downloads.folder = java.io.File(it) }, Modifier.weight(1f))
                 Btn("Выбрать…", { melos.core.Browse.pickDir(java.io.File(folder)) { folder = it.path; Downloads.folder = it } })
             }
-            Txt("Без подпапок: «Исполнитель - Название», лучшее качество сервиса.",
-                Modifier.padding(top = 8.dp), pal.muted, T.small, maxLines = 3)
         }
         SheetCard(n++) {
             Cap("Кэш")
@@ -239,22 +237,10 @@ fun SettingsSheet() {
                 }
             }
         }
-        SheetCard(n++) {
-            Cap("Плагины Murglar")
-            Txt(Paths.plugins.path, Modifier.padding(top = 6.dp), p.muted, T.num)
-            Row2(Modifier.padding(top = 10.dp)) {
-                Btn("Открыть папку", { melos.core.Browse.dir(Paths.plugins) }, icon = Ic.folder)
-                Btn("Перезагрузить", { Services.load(); Toasts.shortNotify("Плагины перезагружены") }, icon = Ic.refresh)
-            }
-            val plugins = services.filter { it.origin is Origin.Plugin }
-            plugins.forEach { s -> Txt("• ${s.name} — ${(s.origin as Origin.Plugin).file.name}, v${(s.origin as Origin.Plugin).version}", Modifier.padding(top = 6.dp), style = T.small) }
-            errors.forEach { e -> Txt("✕ ${e.file.name}: ${e.message}", Modifier.padding(top = 6.dp), p.critical, T.small, maxLines = 3) }
-        }
         Spacer(Modifier.height(20.dp))
     }
 }
 
-private val unofficial = setOf("ynd", "sc", "vk")
 private val tokenHelp = mapOf("ynd" to "https://ym.marshal.dev/token/")
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -278,14 +264,6 @@ private fun ServiceCard(s: Service) {
     }
     if (login.isLogged) Txt(login.loginInfo, Modifier.padding(top = 4.dp), p.muted, T.small, maxLines = 1)
     // встроенные сервисы ходят в неофициальные API — честно предупреждаем
-    if (s.origin == Origin.Builtin && s.id in unofficial) {
-        Row(Modifier.padding(top = 8.dp).clip(R.md).background(p.warn.copy(alpha = .1f)).border(1.dp, p.warn.copy(alpha = .45f), R.md).padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(Ic.shield, p.warn, size = 18.dp)
-            Txt("Неофициальный API — используете на свой страх и риск",
-                color = p.txt.copy(alpha = .9f), style = T.small, maxLines = 4)
-        }
-    }
     tokenHelp[s.id]?.let { url ->
         if (!login.isLogged) Row2(Modifier.padding(top = 8.dp)) {
             Btn("Как получить токен", { melos.core.Browse.url(url) }, icon = Ic.link)
@@ -321,6 +299,13 @@ private fun ServiceCard(s: Service) {
                     }
                 }, icon = Ic.user)
             }
+        }
+        // окно входа держит профиль Chromium: сайт мог запомнить аккаунт и не показывает форму — вход можно сбросить
+        if (web.isNotEmpty()) HoverTip("Если окно входа сразу открывается уже вошедшим — стереть сохранённый сайтом вход и открыть чистое окно", Modifier.padding(top = 8.dp)) {
+            Txt("Забыть сохранённый вход", Modifier.clip(R.sm).clickable {
+                melos.host.Chromium.forgetLogin(); melos.host.EmbeddedWebView.clearCookies()
+                Toasts.shortNotify("Сохранённый вход стёрт — в следующий раз окно попросит логин заново")
+            }.padding(horizontal = 4.dp, vertical = 2.dp), p.muted, T.small)
         }
         if (variants.isNotEmpty()) {
             if (web.isNotEmpty()) Txt("или", Modifier.padding(top = 12.dp), p.muted, T.small)
@@ -419,19 +404,19 @@ fun EqSheet() {
     Box(Modifier.fillMaxSize()) {
         EqMeter.Driver()                      // живой уровень: считаем только пока панель открыта
         Column(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 12.dp).widthIn(max = 740.dp).fillMaxWidth()
-            .enter(0, "eq").shadow(24.dp, R.lg).clip(R.lg).background(lerpC(p.bg, p.card2.copy(alpha = 1f), 0.9f)).border(1.dp, p.bd, R.lg)
+            .enter(0, "eq").shadow(24.dp, R.lg).clip(R.lg).background(lerpC(p.bg, p.card2.copy(alpha = 1f), 0.9f))
             .clickable(remember { MutableInteractionSource() }, null) {}.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.weight(1f)) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(R.md).background(p.card).border(1.dp, p.bd, R.md)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(R.md).background(p.card)
                         .lux({ menu = !menu }, R.md, bloom = true).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Txt(label(preset), Modifier.weight(1f), style = T.title)
                         Icon(Ic.right, p.muted, Modifier.graphicsLayer { rotationZ = if (menu) -90f else 90f }, 18.dp)
                     }
                     if (menu) androidx.compose.ui.window.Popup(alignment = Alignment.BottomStart, offset = androidx.compose.ui.unit.IntOffset(0, -56),
                         onDismissRequest = { menu = false }, properties = androidx.compose.ui.window.PopupProperties(focusable = true)) {
-                        Column(Modifier.width(300.dp).heightIn(max = 420.dp).clip(R.md).background(p.card2.copy(alpha = 1f)).border(1.dp, p.bd, R.md)
+                        Column(Modifier.width(300.dp).heightIn(max = 420.dp).clip(R.md).background(p.card2.copy(alpha = 1f))
                             .verticalScroll(rememberScrollState()).padding(6.dp)) {
                             if (Player.hasMurglarEq) MenuItem("Как в Murglar", on = false) {
                                 if (!Player.importMurglarEq()) Toasts.shortNotify("Не удалось прочитать настройки Murglar")

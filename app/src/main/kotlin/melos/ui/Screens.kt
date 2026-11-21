@@ -3,6 +3,8 @@ package melos.ui
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,7 +36,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.badmanners.murglar.lib.core.model.node.NamedPath
@@ -52,7 +58,6 @@ import melos.library.Snap
 import melos.library.snap
 import melos.player.Player
 import melos.player.Status
-import androidx.compose.ui.window.Popup
 import kotlinx.coroutines.launch
 
 // Постраничная загрузка содержимого узла, как в Murglar: страницы до пустой, следующая — сама, когда докрутили.
@@ -290,13 +295,35 @@ fun TrackScreen(track: BaseTrack) {
         item {
             Row(Modifier.fillMaxWidth().padding(bottom = 8.dp).enter(0, track.mediaId), horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.Top) {
                 Cover(track.bigCoverUrl ?: track.smallCoverUrl, 240.dp, shape = R.lg)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row2 { Cap("Трек"); service?.let { ServiceLogo(it.id, 14.dp); Txt(it.name, color = p.muted, style = T.small) } }
-                    Txt(track.fullTitle, style = T.h1.copy(fontSize = 24.sp, lineHeight = 28.sp), maxLines = 2)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val svcUrl = track.serviceUrl?.takeIf { it.startsWith("http") }
+                    Row2 { Cap("Трек"); service?.let { s ->
+                        // бейдж сервиса кликабелен — это и есть «открыть в сервисе», отдельной кнопки не нужно
+                        HoverTip(if (svcUrl != null) "Открыть в ${serviceNameIn[s.name] ?: s.name}" else s.name) {
+                            Row2(Modifier.clip(R.sm).clickable(svcUrl != null) { svcUrl?.let { u -> melos.core.Browse.url(u) } }.padding(horizontal = 4.dp, vertical = 2.dp), gap = 4.dp) {
+                                ServiceLogo(s.id, 14.dp); Txt(s.name, color = p.muted, style = T.small)
+                            }
+                        }
+                    } }
+                    Txt(track.fullTitle, Modifier.marqueeLine(), style = T.h1.copy(fontSize = 24.sp, lineHeight = 28.sp), maxLines = 2)
                     val meta = listOfNotNull(track.artists.ifEmpty { null }, track.albumName, track.albumReleaseDate?.year?.toString()).joinToString(" · ")
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val albumName = track.albumName
+                        val albumRel = related.firstOrNull { it.type == NodeType.ALBUM }
                         HoverTip(meta) {
-                            Txt(meta, Modifier.widthIn(max = 520.dp), color = p.muted, maxLines = 1)
+                            if (albumRel != null && !albumName.isNullOrBlank()) {
+                                // альбом в подзаголовке кликабелен — отдельной кнопки перехода не нужно
+                                val line = buildAnnotatedString {
+                                    track.artists.takeIf { it.isNotEmpty() }?.let { append("$it · ") }
+                                    pushStringAnnotation("album", "go")
+                                    withStyle(SpanStyle(color = p.txt)) { append(albumName) }
+                                    pop()
+                                    track.albumReleaseDate?.year?.let { append(" · $it") }
+                                }
+                                ClickableText(line, Modifier.widthIn(max = 520.dp).marqueeLine(), style = T.small.copy(color = p.muted), maxLines = 1, overflow = TextOverflow.Ellipsis) { off ->
+                                    line.getStringAnnotations("album", off, off).firstOrNull()?.let { Nav.go(Screen.OpenPath(albumRel.path, albumRel.name)) }
+                                }
+                            } else Txt(meta, Modifier.widthIn(max = 520.dp).marqueeLine(), color = p.muted, maxLines = 1)
                         }
                         track.genre?.takeIf { it.isNotBlank() }?.let { g ->
                             Box(Modifier.clip(R.sm).background(p.chip).border(1.dp, p.bd, R.sm).padding(horizontal = 8.dp, vertical = 3.dp)) { Txt(g, color = p.muted, style = T.small, maxLines = 2) }
@@ -306,61 +333,26 @@ fun TrackScreen(track: BaseTrack) {
                         }
                     }
                     track.subtitle?.takeIf { it.isNotBlank() }?.let { Txt(it, color = p.warn, style = T.small) }
-                    // дублей с плеером нет: у играющего трека — только метка и «⋯», лайк/дизлайк/очередь — там
+                    // дублей с плеером нет: у играющего трека — только метка, лайк/очередь — в плеере; всё — одной строкой, без потолка высоты (клапан обрезал пилюли)
                     val st by Player.status.collectAsState()
                     val playingNow = current?.mediaId == track.mediaId && st == Status.PLAYING
-                    Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (playingNow) {
-                                Box(Modifier.heightIn(min = 44.dp).clip(R.pill).background(p.acc.copy(alpha = .14f)).border(1.dp, p.acc.copy(alpha = .5f), R.pill)
-                                    .padding(horizontal = 16.dp, vertical = 11.dp), contentAlignment = Alignment.Center) {
-                                    Row2(gap = 8.dp) { Bars(true, p.acc); Txt("Играет", color = p.acc, style = T.body.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp)) }
-                                }
-                                var more by remember { mutableStateOf(false) }
-                                Box {
-                                    IconBtn(Ic.more, { more = true })
-                                    if (more) Popup(alignment = Alignment.BottomStart, onDismissRequest = { more = false },
-                                        properties = androidx.compose.ui.window.PopupProperties(focusable = true)) {
-                                        val disliked = Library.dislikes.items.collectAsState().value.let { Library.isDisliked(track) }
-                                        Card(Modifier.widthIn(min = 200.dp), color = p.card2, pad = 6.dp) {
-                                            MenuItem(if (disliked) "Убрать из «Не нравится»" else "Не нравится", on = disliked) {
-                                                Player.toggleDislike(track); more = false
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                PrimaryButton("Слушать", { Player.playList(listOf(track) + similar.filter { it.mediaId != track.mediaId }, 0, track.title); BrainBus.wave() }, icon = Ic.play)
-                                HoverTip("Следующим") { IconBtn(Ic.playNext, { Player.playNext(track) }) }
-                                HoverTip("В очередь") { IconBtn(Ic.plus, { Player.enqueue(listOf(track)) }) }
-                                RoundButton(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(track); if (!liked) BrainBus.heart() }, size = 44.dp, active = liked)
-                                // дизлайк — в «⋯», чтобы не дублировать плеер
-                                var more by remember { mutableStateOf(false) }
-                                Box {
-                                    IconBtn(Ic.more, { more = true })
-                                    if (more) Popup(alignment = Alignment.BottomStart, onDismissRequest = { more = false },
-                                        properties = androidx.compose.ui.window.PopupProperties(focusable = true)) {
-                                        val disliked = Library.dislikes.items.collectAsState().value.let { Library.isDisliked(track) }
-                                        Card(Modifier.widthIn(min = 200.dp), color = p.card2, pad = 6.dp) {
-                                            MenuItem(if (disliked) "Убрать из «Не нравится»" else "Не нравится", on = disliked) {
-                                                Player.toggleDislike(track); more = false
-                                            }
-                                        }
-                                    }
-                                }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (playingNow) {
+                            Box(Modifier.heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+                                Row2(gap = 8.dp) { Bars(true, p.acc); Txt("Играет", color = p.acc, style = T.body.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp)) }
                             }
+                        } else {
+                            PrimaryButton("Слушать", { Player.playList(listOf(track) + similar.filter { it.mediaId != track.mediaId }, 0, track.title); BrainBus.wave() }, icon = Ic.play)
+                            HoverTip("Следующим") { IconBtn(Ic.playNext, { Player.playNext(track) }) }
+                            HoverTip("В очередь") { IconBtn(Ic.plus, { Player.enqueue(listOf(track)) }) }
+                            RoundButton(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(track); if (!liked) BrainBus.heart() }, size = 44.dp, active = liked)
                         }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Btn("Сохранить на устройство", { saveToDevice(listOf(track)) }, icon = Ic.download, wrap = true)
-                            track.serviceUrl?.takeIf { it.startsWith("http") }?.let { url ->
-                                Btn("Открыть в ${service?.let { svc -> serviceNameIn[svc.name] ?: svc.name } ?: "сервисе"}", { melos.core.Browse.url(url) }, icon = Ic.link, wrap = true)
-                            }
-                        }
-                        val links = related.filter { it.type != NodeType.TRACK }
+                        Btn("Сохранить на устройство", { saveToDevice(listOf(track)) }, icon = Ic.download, wrap = true)
+                    }
+                        val links = related.filter { it.type != NodeType.TRACK && it.type != NodeType.ALBUM }   // альбом — секцией ниже, без второй кнопки
                         if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             links.forEach { r -> Pill(r.name, icon = relIcon(r)) { Nav.go(Screen.OpenPath(r.path, r.name)) } }
                         }
-                    }
                 }
             }
         }

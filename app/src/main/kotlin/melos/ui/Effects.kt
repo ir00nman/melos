@@ -114,7 +114,7 @@ fun ToastLayer(modifier: Modifier = Modifier) {
         items.forEach { t ->
             key(t.id) {
                 Box(Modifier.enter(0, t.id).widthIn(max = 520.dp).clip(R.md).background(p.card2)
-                    .border(1.dp, if (t.error) p.critical.copy(alpha = .7f) else p.bd, R.md).padding(horizontal = 14.dp, vertical = 9.dp)) {
+                    .padding(horizontal = 14.dp, vertical = 9.dp).then(if (t.error) Modifier.border(1.dp, p.critical.copy(alpha = .7f), R.md) else Modifier)) {
                     Txt(t.text, color = if (t.error) p.critical else p.txt, style = T.body, maxLines = 4)
                 }
             }

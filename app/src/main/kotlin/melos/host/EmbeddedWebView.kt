@@ -33,6 +33,9 @@ object EmbeddedWebView : WebViewProvider {
         c.name == name && (domain == d || domain.endsWith(".$d") || d.endsWith(".$domain"))
     }?.value?.takeIf { it.isNotBlank() }
 
+    /** Куки запасного окна (WebKit) — стереть вместе с профилем Chromium при сбросе сохранённого входа. */
+    fun clearCookies() { webCookies.cookieStore.removeAll() }
+
     /** Для сайтов-одностраничников: окно закрывается, как только условие выполнилось (например, появилась кука входа). */
     @Volatile var finishWhen: (() -> Boolean)? = null
 

@@ -61,7 +61,7 @@ fun Stage(modifier: Modifier) {
     val screen = Nav.current
     val home = screen == Screen.Home
     val artAlpha by androidx.compose.animation.core.animateFloatAsState(if (home) 1f else .5f, tween(400))
-    Box(modifier.clip(R.lg).background(p.card).border(1.dp, p.bd, R.lg)) {
+    Box(modifier.clip(R.lg).background(p.card)) {
         if (Look.brain && !home) {
             Brain(Modifier.fillMaxSize().alpha(artAlpha), interactive = false, light = 0f)
             // scrim: контент важнее фона — под текстом и кнопками «мозг» почти не просвечивает
@@ -93,7 +93,7 @@ fun Sidebar(modifier: Modifier, rail: Boolean) {
     Services.revision.collectAsState().value
     val sel = Nav.section.takeIf { id -> id == MELOS_SECTION || services.any { it.id == id && id !in HIDDEN_BUILTINS } } ?: MELOS_SECTION
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(Modifier.width(60.dp).fillMaxHeight().clip(R.lg).background(p.card).border(1.dp, p.bd, R.lg).padding(vertical = 8.dp),
+        Column(Modifier.width(60.dp).fillMaxHeight().clip(R.lg).background(p.card).padding(vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             RailButton("Melos", sel == MELOS_SECTION, { on -> Icon(Ic.home, if (on) p.acc else p.txt.copy(alpha = .86f), size = 22.dp) }) { Nav.selectSection(MELOS_SECTION) }
             Box(Modifier.padding(vertical = 2.dp).width(28.dp).height(1.dp).background(p.bd))
@@ -104,12 +104,11 @@ fun Sidebar(modifier: Modifier, rail: Boolean) {
                     val canLogin = s.murglar.loginResolver.credentialsLoginVariants.isNotEmpty() || s.murglar.loginResolver.webLoginVariants.isNotEmpty()
                     RailButton(s.name, sel == s.id, { on -> ServiceMark(s, on) }, dot = if (canLogin && logged) p.ok else null) { Nav.selectSection(s.id) }
                 }
-                RailButton("Добавить плагин", false, { Icon(Ic.plus, p.txt.copy(alpha = .7f), size = 22.dp) }) { Nav.sheet = Sheet.PLUGINS }
             }
             RailButton("Настройки", Nav.sheet == Sheet.SETTINGS, { on -> Icon(Ic.gear, if (on) p.acc else p.txt.copy(alpha = .86f), size = 22.dp) }) { Nav.sheet = Sheet.SETTINGS }
         }
         val scroll = rememberScrollState()
-        Box(Modifier.width(if (rail) 184.dp else 216.dp).fillMaxHeight().clip(R.lg).background(p.card).border(1.dp, p.bd, R.lg)) {
+        Box(Modifier.width(if (rail) 184.dp else 216.dp).fillMaxHeight().clip(R.lg).background(p.card)) {
             androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().verticalScroll(scroll).heightIn(min = maxHeight)
                     .padding(horizontal = 8.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -128,7 +127,7 @@ private fun RailButton(name: String, on: Boolean, icon: @Composable (Boolean) ->
     val p = pal
     val bg by animateColorAsState(if (on) p.acc.copy(alpha = .14f) else Color.Transparent, tween(240, easing = EaseLux))
     androidx.compose.foundation.TooltipArea(tooltip = {
-        Box(Modifier.clip(R.sm).background(p.card2).border(1.dp, p.bd, R.sm).padding(horizontal = 10.dp, vertical = 6.dp)) { Txt(name, color = p.txt, style = T.small) }
+        Box(Modifier.clip(R.sm).background(p.card2).padding(horizontal = 10.dp, vertical = 6.dp)) { Txt(name, color = p.txt, style = T.small) }
     }, delayMillis = 350, tooltipPlacement = androidx.compose.foundation.TooltipPlacement.CursorPoint(offset = androidx.compose.ui.unit.DpOffset(16.dp, 8.dp))) {
         // выбранная — круглая подложка; от логотипа остаются линия и круглые скругления, без многоугольных обводок
         Box(modifier.size(44.dp).clip(CircleShape).background(bg).lux(onClick, CircleShape, bloom = false), contentAlignment = Alignment.Center) {

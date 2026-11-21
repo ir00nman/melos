@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -92,7 +93,10 @@ fun Txt(
 
 @Composable
 fun Card(modifier: Modifier = Modifier, shape: Shape = R.lg, color: Color = pal.card, pad: Dp = 16.dp, content: @Composable ColumnScope.() -> Unit) =
-    Column(modifier.clip(shape).background(color).border(1.dp, pal.bd, shape).padding(pad), content = content)
+    Column(modifier.clip(shape).background(color).padding(pad), content = content)
+
+/** Строка, не влезающая в ширину, плавно прокручивается туда-обратно; влезающая — стоит на месте. */
+fun Modifier.marqueeLine(): Modifier = basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 900, repeatDelayMillis = 2400)
 
 @Composable
 fun Cap(text: String, modifier: Modifier = Modifier) = Txt(text.uppercase(), modifier, pal.muted, T.cap)
@@ -131,7 +135,7 @@ fun RoundButton(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Mod
     val bg = filled ?: if (active) lerpC(p.card, p.acc, 0.16f) else p.card
     Box(
         modifier.size(size).clip(CircleShape).background(bg).border(1.dp, if (filled != null) Color.Transparent else p.bd, CircleShape)
-            .lux(onClick, CircleShape),
+            .lux(onClick, CircleShape, bloom = false),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, tint ?: if (active) p.acc else p.txt, size = iconSize) }
 }
@@ -361,7 +365,7 @@ fun HoverTip(text: String, modifier: Modifier = Modifier, content: @Composable (
             val dy = with(androidx.compose.ui.platform.LocalDensity.current) { 30.dp.roundToPx() }
             androidx.compose.ui.window.Popup(offset = androidx.compose.ui.unit.IntOffset(0, dy),
                 properties = androidx.compose.ui.window.PopupProperties(focusable = false)) {
-                Box(Modifier.clip(R.sm).background(p.card2).border(1.dp, p.bd, R.sm).padding(horizontal = 10.dp, vertical = 6.dp)) {
+                Box(Modifier.clip(R.sm).background(p.card2).padding(horizontal = 10.dp, vertical = 6.dp)) {
                     Txt(text, color = p.txt, style = T.small, maxLines = 4)
                 }
             }

@@ -48,7 +48,7 @@ import kotlin.math.sqrt
 
 // рендер «звёздной сети» (art-net.js): музыка вместо состояний агента
 @Composable
-fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Offset = Offset(0.5f, 0.46f), scaleK: Float = 1f, light: Float = 1f, textBottomInset: Float = 0f, textScale: Float = 1f) {
+fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Offset = Offset(0.5f, 0.46f), scaleK: Float = 1f, light: Float = 1f, textBottomInset: Float = 0f, textScale: Float = 1f, saySide: Boolean = false) {
     if (Net.debugSpin) androidx.compose.runtime.DisposableEffect(Unit) {
         Net.brainInstances++
         onDispose { Net.brainInstances-- }
@@ -87,7 +87,7 @@ fun Brain(modifier: Modifier = Modifier, interactive: Boolean = true, center: Of
             awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == PointerEventType.Move) Net.wake() } }
         })) {
         frame.let { }
-        render(p, center, scaleK, light, textBottomInset, textScale)
+        render(p, center, scaleK, light, textBottomInset, textScale, saySide)
     }
 }
 
@@ -112,8 +112,9 @@ private fun bucket(size: Int, mix: Float, alpha: Float): Bucket {
 private val cellHash = { x: Float, y: Float -> val v = sin(x * 127.1 + y * 311.7) * 43758.5453; (v - floor(v)).toFloat() }
 private fun smooth(t: Float): Float { val v = t.coerceIn(0f, 1f); return v * v * (3 - 2 * v) }
 private fun ease(t: Float): Float = 1 - (1 - t.coerceIn(0f, 1f)).pow(3)
+private fun easeInOut(t: Float): Float { val v = t.coerceIn(0f, 1f); return if (v < 0.5f) 4f * v * v * v else 1f - (-2f * v + 2f).pow(3) / 2f }
 
-private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: Float, textBottomInset: Float, textScale: Float) {
+private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: Float, textBottomInset: Float, textScale: Float, saySide: Boolean = false) {
     val n = Net
     val now = System.currentTimeMillis()
     val dt = if (n.last == 0L) 0.016f else ((now - n.last) / 1000f).coerceIn(0f, 0.1f)
@@ -143,8 +144,9 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     val loading = status == Status.OPENING || status == Status.BUFFERING
     if (status != n.lastStatus) {
         if (status == Status.ERROR) { n.errorAt = now; n.react("error", p) }
-        if (status == Status.PAUSED && n.lastStatus == Status.PLAYING && motion) n.shrink(0.06f, 900f, 650f)   // пауза — сжимается и замирает
-        if (status == Status.PLAYING && n.lastStatus == Status.PAUSED && motion) { n.wave(1f); n.poke() }    // продолжили — волна
+        // пауза — только лёгкое сжатие и затухание (restK, ease in-out), вращение плавно гаснет там, где было; никаких доворотов и возвратов.
+        // пуск — волна, сжатие и яркость возвращаются
+        if (status == Status.PLAYING && n.lastStatus == Status.PAUSED && motion) { n.wave(1f); n.poke() }
         n.lastStatus = status
     }
     val trackId = Player.current.value?.mediaId
@@ -162,20 +164,28 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     }
     if (tNow != n.lastTime || !playing) { n.lastTime = tNow; n.lastTimeAt = now }
     n.wasPlaying = playing
+    // покой: прогресс 0..1 по времени, ease считается разом; он же гасит аудио-вклады в масштаб (ниже по fade)
+    val restTarget = if (!playing && !loading && n.grab == null && n.absorb == null && status != Status.ERROR && now - n.errorAt > 1500) 1f else 0f
+    val restDur = if (restTarget > n.restP) 1.1f else 0.8f
+    n.restP += (restTarget - n.restP).coerceIn(-dt / restDur, dt / restDur)
+    val restK = easeInOut(n.restP)
+    // на паузе значения Pulse замирают (Vibe держит их до смены трека) — гасим их тем же ease покоя, а не обнуляем за кадр:
+    // иначе вклады в масштаб (дроп, tension, тихая часть, финал) исчезают мгновенно и мозг дёргается к исходному размеру
+    val fade = 1f - restK
     val bands = Pulse.bands
     val bass = if (playing) Pulse.bass else 0f
     val level = if (playing) Pulse.level else 0f
     // фазы структуры трека (BeatStructure): дроп — наибольший из карты и трекера
     val stD = if (playing && motion) Pulse.stDrop else 0f
-    val drop = if (playing && motion) max(Pulse.drop, stD) else 0f
+    val drop = if (motion) max(Pulse.drop, stD) * fade else 0f
     val treble = if (playing) Pulse.treble else 0f
 // бочка — панч сети, малый/хэт — хроматический сдвиг и глитч, бас разбухает ядро, дроп — взрыв и тряска
-    val punch = if (playing && motion) Pulse.punch(now) * (1 + 0.8f * drop) else 0f
+    val punch = if (motion) Pulse.punch(now) * (1 + 0.8f * drop) * fade else 0f
     val kickT = (now - Pulse.kickAt) / 1000f
     val kickFront = kickT / 0.32f * 1.4f
     val energy = if (playing) Pulse.energy.coerceIn(0f, 1f) else 0f
-    val tension = max(if (playing && motion) Pulse.tension else 0f, if (playing && motion) Pulse.stTension else 0f)
-    val inhale = if (playing && motion) Pulse.stInhale else 0f
+    val tension = if (motion) max(Pulse.tension, Pulse.stTension) * fade else 0f
+    val inhale = if (motion) Pulse.stInhale * fade else 0f
     val kickAmp = if (playing && motion && kickT in 0f..0.45f) Pulse.kickPower * (0.04f + 0.08f * energy + 0.15f * drop) * (1 - kickT / 0.45f) else 0f
 // дроп — взрыв, толчок через губернатор и однократный кувырок наклона
     val dropHit = Pulse.stDropEvent || (Pulse.dropAt != n.lastDropAt && now - Pulse.dropAt < 400)
@@ -189,11 +199,11 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
                 ((Math.random() - 0.5) * 500).toFloat(), ((Math.random() - 0.5) * 500).toFloat(), now, 0.5f + (Math.random() * 0.4f).toFloat())
         }
     }
-    val secE = if (playing) Pulse.sectionEnergy else 0.6f
+    val secE = Pulse.sectionEnergy               // на паузе замирает — вклад тихой части не исчезает скачком
     // BREAKDOWN: провал и по карте (тихая часть), и по трекеру структуры — берём сильнейший
-    val calm = max(((0.5f - secE) / 0.3f).coerceIn(0f, 1f), if (playing) Pulse.stCalm else 0f)
-    val antic = if (playing && motion) Pulse.antic else 0f
-    val outro = if (playing && motion) Pulse.outro else 0f
+    val calm = max(((0.5f - secE) / 0.3f).coerceIn(0f, 1f), Pulse.stCalm * fade)
+    val antic = if (motion) Pulse.antic * fade else 0f
+    val outro = if (motion) Pulse.outro * fade else 0f
     if (playing && motion && Pulse.sectionAt != n.lastSectionAt && now - Pulse.sectionAt < 600) {
         n.lastSectionAt = Pulse.sectionAt
         n.yawDir = if (Math.random() < 0.5) -1f else 1f
@@ -212,15 +222,16 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
         n.yawTo += n.yawDir * 0.05f * (0.3f + energy + drop) * (1 - calm * 0.7f)
     }
     // поза догоняет цель мягко: поворот ~0,6 с, наклон ~1 с; тихая часть — ещё плавнее
-    n.yaw += (n.yawTo - n.yaw) * min(1f, dt * (3.2f - 1.4f * calm))
+    // покой: на паузе доворот к цели затухает вместе с вращением, мозг замирает, а не «доезжает» остаток
+    n.yaw += (n.yawTo - n.yaw) * min(1f, dt * (3.2f - 1.4f * calm) * (1f - restK))
     // yaw/yawTo копят повороты всех секций/фраз/долей и раньше росли без предела (десятки рад после пачки треков).
     // Сворачиваем оба на одно и то же целое число оборотов: картинка и разность yawTo−yaw не меняются.
     run {
         val twoPi = 2f * PI.toFloat()
         val turns = floor(n.yaw / twoPi) * twoPi
-        if (turns != 0f) { n.yaw -= turns; n.yawTo -= turns; n.poseGoal -= turns }   // цель позы сдвигается вместе с углом
+        if (turns != 0f) { n.yaw -= turns; n.yawTo -= turns }
     }
-    n.tiltOff += (n.tiltTo - n.tiltOff) * min(1f, dt * 1.6f)
+    n.tiltOff += (n.tiltTo - n.tiltOff) * min(1f, dt * 1.6f * (1f - restK))      // на паузе наклон не доезжает к цели — замирает
     val bangT = (now - n.dropKickAt) / 1000f
     val bang = if (n.dropKickAt > 0 && bangT in 0f..2.5f && motion) 0.75f * exp(-bangT * 3.2f) * cos(bangT * 10f) else 0f
     val bangFlash = if (n.dropKickAt > 0 && bangT in 0f..1f && motion) exp(-bangT * 4f) else 0f
@@ -299,7 +310,7 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
 
     val asleep = !playing && !loading && n.absorb == null && now - n.activeAt > Net.SLEEP_AFTER
     n.sleep += ((if (asleep) 1f else 0f) - n.sleep) * min(1f, dt * (if (asleep) 0.35f else 4f))
-    val dimTarget = (if (n.absorb != null) 0.9f else 1f) * (1 - 0.5f * n.sleep)
+    val dimTarget = (if (n.absorb != null) 0.9f else 1f) * (1 - 0.5f * n.sleep) * (1f - 0.3f * restK)     // пауза — слегка тухнет
     n.dim += (dimTarget - n.dim) * min(1f, dt * 2.5f)
     val aliveT = (now - n.startAt - (Net.ASSEMBLE_MS - Net.ALIVE_LEAD_MS)) / 1000f
     val live = if (!motion) 1f else smooth(aliveT / Net.ALIVE_S)
@@ -312,21 +323,16 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     val frozen = if (sq != null && sq[3] > 0 && sqAge < sq[3]) 0f else 1f
     val scrubK = (1 - (now - n.scrubAt) / 700f).coerceIn(0f, 1f)
     val rewireK = (1 - (now - n.rewireAt) / 900f).coerceIn(0f, 1f)
-    val poseTarget = if (!playing && !loading && n.grab == null && n.absorb == null && status != Status.ERROR && now - n.errorAt > 1500) 1f else 0f
-    // доворот к позе ограничен по скорости (~0.9 рад/с): после долгой игры дельта до π — экспонента давала пол-оборота за 0.7 с
-    val poseStep = 0.28f * dt
-    n.poseK += (poseTarget - n.poseK).coerceIn(-poseStep, poseStep)
 // вращение — только через губернатор: потолок 0.35 рад/с, толчки через kick(), «вдох» замирает
     if (motion) {
-        val omega = Net.spin.step(dt, playing, bass, calm, tension) * frozen * (1f - 0.8f * n.sleep) * (1f - n.poseK) * (1f - 0.9f * inhale)
+        val omega = Net.spin.step(dt, playing, bass, calm, tension) * frozen * (1f - 0.8f * n.sleep) * (1f - restK) * (1f - 0.9f * inhale)
         n.lastGovernorOmega = omega
         n.angle += omega * dt + n.scrubDir * 3f * scrubK * scrubK * dt
-        if (abs(n.angle) > 2 * PI.toFloat()) {                                    // угол не должен расти бесконечно
-            val wrapped = n.angle % (2 * PI.toFloat())
-            n.poseGoal -= n.angle - wrapped                                     // цель позы сдвигается вместе с углом, иначе скачок
-            n.angle = wrapped
-        }
+        if (abs(n.angle) > 2 * PI.toFloat()) n.angle %= (2 * PI.toFloat())      // угол не должен расти бесконечно
     }
+
+    // хореография граней/рёбер (BrainChoreo.kt): грани и скан-линия, затишье перед дропом — пачки рёбер расходятся, на дропе защёлкиваются
+    Choreo.update(now, dt, playing && motion, energy, tension, calm, outro, bass, n.dropKickAt, secE)
 
     val w = size.width; val h = size.height
     val cell = max(2f, (Net.CELL * density).roundToInt().toFloat())
@@ -343,34 +349,21 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     n.leanY += ((if (leanOn) (g!!.y - baseCy) * 0.06f else 0f) - n.leanY) * 0.12f
     // тряска — только при взрыве дропа и плавная (синусы), без случайных рывков каждый кадр
     val shake = bangFlash * 12f * density
-    val cx = baseCx + n.leanX + sin(now * 0.07f) * shake; val cy = baseCy + n.leanY + cos(now * 0.09f) * shake
+    // мини-окно: пока жив текст смены трека — мозг объезжает влево, освобождая правую половину; подобрал — возвращается
+    val sayOn = n.say != null || n.pendingSay != null
+    n.sayShift += ((if (sayOn && saySide) 1f else 0f) - n.sayShift) * min(1f, dt * 3.5f)
+    val cx = baseCx - smooth(n.sayShift) * min(baseCx, w - baseCx) * 0.52f + n.leanX + sin(now * 0.07f) * shake; val cy = baseCy + n.leanY + cos(now * 0.09f) * shake
     n.lastCx = cx; n.lastCy = cy
     // масштаб: пульс бита ≤3%, дроп — пружина 1.0→1.06→1.0, BREAKDOWN до 95%, «вдох» −4%
-    val R = min(w, h * 0.92f) * 0.36f * scaleK * zoom * (1 - shrinkK) * (1 + punch * (0.02f + 0.01f * energy) + drop * 0.06f + max(0f, bang) * 0.08f - tension * 0.12f
+    val R = min(w, h * 0.92f) * 0.36f * scaleK * zoom * (1 - shrinkK) * (1f - 0.05f * restK) * (1 + punch * (0.02f + 0.01f * energy) + drop * 0.06f + max(0f, bang) * 0.08f - tension * 0.12f
         - antic * 0.06f - outro * 0.1f - 0.05f * calm - 0.04f * inhale)
     while (n.waves.isNotEmpty() && now - n.waves.first().first > Net.WAVE_MS) n.waves.removeFirst()
     val fronts = n.waves.map { (at, s) -> floatArrayOf(max(0f, (now - at).toFloat()) / Net.WAVE_MS * 1.35f, s * (1f - 0.5f * calm)) }
     val time = (now % 10_000_000L) / 1000f
     val assemble = if (!motion) 1f else min(1f, (now - n.startAt) / Net.ASSEMBLE_MS)
-// на паузе — бленд к позе логотипа кратчайшим доворотом
-    // БАГ был здесь: доворот считался только от n.angle, а накопленный n.yaw (до десятков рад после пачки треков)
-    // плавно гасился множителем (1−poseK) — мозг «раскручивался» обратно на все накопленные обороты за пару секунд.
-    // Теперь: свободный угол = angle + yaw; цель позы выбирается ОДИН раз при входе в паузу кратчайшим путём (≤ π)
-    // от текущего свободного угла и дальше не пересчитывается, поэтому вращение непрерывно и не превышает пол-оборота.
-    val poseK = n.poseK
-    val twoPi = 2f * PI.toFloat()
-    val yawFree = n.angle + n.yaw
-    if (poseTarget > 0.5f) {
-        if (!n.poseLatched) {
-            val d = ((Net.POSE_YAW - yawFree + PI.toFloat()) % twoPi + twoPi) % twoPi - PI.toFloat()
-            n.poseGoal = yawFree + d
-            n.poseLatched = true
-        }
-    } else if (poseK <= 0f) n.poseLatched = false
-    val yaw = if (n.poseLatched) yawFree + (n.poseGoal - yawFree) * poseK else yawFree
-    val tiltFree = 0.32f + sin(time * 0.21f) * 0.08f * live + flip + n.tiltOff
-    val tilt = tiltFree * (1 - poseK) + Net.POSE_TILT * poseK
-    val roll = Net.POSE_ROLL * poseK
+    val yaw = n.angle + n.yaw
+    val tilt = 0.32f + sin(time * 0.21f) * 0.08f * live + flip + n.tiltOff
+    val roll = 0f
     val ca = cos(yaw); val sa = sin(yaw)
     val ct = cos(tilt); val stt = sin(tilt)
     val cr = cos(roll); val sr = sin(roll)
@@ -385,7 +378,7 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
                 "трек=${(trackId ?: "-").takeLast(8)} pos=${pos / 1000}с dt=${"%.3f".format(dt)} omega=${"%.3f".format(n.lastGovernorOmega)} " +
                     "реал=${"%.2f".format(dYaw)} yaw=${"%.2f".format(n.yaw)} flip=${"%.2f".format(flip)} tilt=${"%.2f".format(n.tiltOff)} " +
                     "bass=${"%.2f".format(bass)} level=${"%.2f".format(level)} calm=${"%.2f".format(calm)} tens=${"%.2f".format(tension)} " +
-                    "фаза=${Pulse.stPhase} poseK=${"%.2f".format(poseK)} стат=${melos.player.Player.status.value} мозга=${Net.brainInstances} пульс=${Net.pulseDrivers}")
+                    "фаза=${Pulse.stPhase} restK=${"%.2f".format(restK)} стат=${melos.player.Player.status.value} мозга=${Net.brainInstances} пульс=${Net.pulseDrivers}")
         }
     }
 
@@ -419,16 +412,22 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
 
     val rwFront = if (n.rewireAt > 0 && now - n.rewireAt < 900) (now - n.rewireAt) / 900f * 1.05f else -1f
     val prevFront = n.rewireFront; if (rwFront >= 0) n.rewireFront = rwFront
+    val chDisp = Choreo.disp; val chUx = Choreo.ux; val chUy = Choreo.uy; val chUz = Choreo.uz
     for (pt in n.pts) {
         val age = assemble - pt.appear
         if (age < 0) continue
-        var x = pt.x; var y = pt.y
+        var x = pt.x; var y = pt.y; var z = pt.z
         if (pt.core) {
             val jit = 0.012f * live * (1 + bass * 1.5f + drop * 2f)          // облако ядра колышется басом
             val swell = 1 + bass * 0.22f + punch * 0.12f                      // и разбухает
             x = x * swell + sin(time * 1.3f + pt.j) * jit; y = y * swell + cos(time * 1.1f + pt.j) * jit
         }
-        project(x, y, pt.z)
+        val ed = pt.edge
+        if (ed != null) {                                                    // отсоединение рёбер: смещение «наружу» от середины ребра
+            val rad = chDisp[ed.idx]
+            if (rad != 0f) { x += chUx[ed.idx] * rad; y += chUy[ed.idx] * rad; z += chUz[ed.idx] * rad }
+        }
+        project(x, y, z)
         var v = pt.w * min(1f, 0.35f + age * 22)
         if (age < 0.018f) v = 1.6f                                           // головка пера — яркая
         val e = pt.edge
@@ -444,6 +443,7 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
                 if (d >= -0.03f && d < 0.04f) { v = 1.75f; if (d > -0.005f && d < 0.012f) halos += floatArrayOf(qx, qy, cell * 4.2f, 1f) }
                 else if (d >= 0.04f && d < 0.22f) v = max(v, 1.0f + 0.3f * (1 - (d - 0.04f) / 0.18f))
             }
+            v = Choreo.pointBoost(e, pt, v)
         }
         val ab = n.absorb
         if (pt.core && ab != null) { val f = (now - ab.start) / Net.ABSORB_MS; if (f > Net.GROW_F && f < Net.PULL_F) v *= 1.25f }
@@ -459,6 +459,20 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
         put(floor(qx / cell).toInt(), floor(qy / cell).toInt(), v, qd)
     }
 
+    // подсвеченные грани: редкие мерцающие точки внутри — грань читается яркой плоскостью, а не только рёбрами
+    for (fx in Choreo.faceFx) {
+        val env = fx.env
+        if (env < 0.05f || assemble < 1f) continue
+        val fl = fx.f.fill
+        var j = 0
+        while (j + 2 < fl.size) {
+            project(fl[j], fl[j + 1], fl[j + 2])
+            val tw = 0.6f + 0.4f * sin(time * 9f + j * 0.37f)
+            put(floor(qx / cell).toInt(), floor(qy / cell).toInt(), 0.5f + 1.0f * env * tw, qd)
+            j += 3
+        }
+    }
+
     // узлы-сгустки: набираются по пикселю, дышат своей полосой спектра, синапс — вспышка с ореолом
     for (nd in n.nodes) {
         project(nd.x, nd.y, nd.z)
@@ -468,7 +482,7 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
         val px = qx; val py = qy; val pd = qd; val pkk = qk
         val fr = if (nd.fireAt > 0) (now - nd.fireAt) / 320f else 9f
         val band = if (playing) bands[nd.band] else 0f
-        val r = (nd.size * 0.62f + sin(time * 1.6f + nd.beat) * 0.2f + (if (fr in 0f..1f) 0.5f * (1 - fr) else 0f) + band * (0.3f + 0.7f * drop)) * pkk
+        val r = (nd.size * 0.62f + sin(time * 1.6f + nd.beat) * 0.2f + (if (fr in 0f..1f) 0.5f * (1 - fr) else 0f) + band * (0.3f + 0.7f * drop) + Choreo.nodeGlow[nd.idx] * 0.45f) * pkk
         val g0x = floor(px / cell).toInt(); val g0y = floor(py / cell).toInt(); val ri = ceil(r).toInt()
         var nodeV = 1.05f
         if (rwFront >= 0) { if (nd.appear > rwFront) nodeV = 0.6f; if (nd.appear in prevFront..rwFront) nd.fireAt = now }
@@ -477,6 +491,8 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
             nodeV = max(nodeV, if (fr < 0.45f) 1.75f else 1.75f - 0.6f * (fr - 0.45f) / 0.55f)
             halos += floatArrayOf(px, py, cell * (5 + nd.size * 2) * pkk, 1.2f * (1 - fr))
         }
+        val cg = Choreo.nodeGlow[nd.idx]
+        if (cg > 0.05f) { nodeV = max(nodeV, 1.05f + 0.7f * cg); if (cg > 0.3f) halos += floatArrayOf(px, py, cell * (4 + nd.size * 2) * pkk, 0.9f * cg) }
         val pkn = (now - n.pokeAt) / 350f
         if (pkn in 0f..1f && cellHash(nd.idx * 3.1f, n.pokeSeed.toFloat()) < 0.3f) nodeV = max(nodeV, 1.65f - 0.5f * pkn)
         for (f in fronts) if (abs(nd.r - f[0]) < 0.09f) { nodeV = max(nodeV, 1.75f); halos += floatArrayOf(px, py, cell * (4 + nd.size * 2) * pkk, f[1]) }
@@ -622,7 +638,9 @@ private fun DrawScope.render(p: Palette, center: Offset, scaleK: Float, light: F
     val dot = max(1f, (cell * 0.72f).roundToInt().toFloat()); val dotHot = max(dot + 1, (dot * 1.35f).roundToInt().toFloat())
     val glitch = if (motion) (1 - (now - n.glitchAt) / 110f).coerceIn(0f, 1f) else 0f
     val off = floor((cell - dot) / 2) + dot / 2; val offHot = floor((cell - dotHot) / 2) + dotHot / 2
-    n.pendingSay?.let { text -> n.pendingSay = null; if (motion) n.say = layoutSay(text, w, h - textBottomInset * density, cell * textScale, cx, cy, R) }
+    // раскладка — от полностью смещённого влево положения: текст сразу занимает правую половину
+    val sayCx = if (saySide) baseCx - min(baseCx, w - baseCx) * 0.52f else cx
+    n.pendingSay?.let { text -> n.pendingSay = null; if (motion) n.say = layoutSay(text, w, h - textBottomInset * density, cell * textScale, sayCx, cy, R, saySide) }
 
 // свет — лёгкий слой: в NORMAL почти невидим, заметнее на BUILD/DROP, на подэкранах выключен
     if (light > 0f && motion) {
@@ -734,12 +752,15 @@ private const val DOT_GAP = 1
 private const val DOT_SPACE = 3
 private const val DOT_LINE = 11
 
-// Раскладка фразы матричным шрифтом под ядром (sayText из art-net.js), длинное — не больше двух строк.
-private fun layoutSay(text: String, w: Float, h: Float, cell: Float, cx: Float, cy: Float, R: Float): Net.Say? {
+// Раскладка фразы матричным шрифтом: под ядром (обычный режим) или в правой половине (мини-окно, мозг уехал влево).
+private fun layoutSay(text: String, w: Float, h: Float, cell: Float, cx: Float, cy: Float, R: Float, side: Boolean = false): Net.Say? {
     fun glyph(ch: Char) = DOT_FONT[ch] ?: DOT_FONT[ch.uppercaseChar()]
     fun width(word: String) = word.foldIndexed(0) { i, acc, ch -> acc + (glyph(ch)?.first ?: DOT_SPACE) + if (i > 0) DOT_GAP else 0 }
-    // ширина — не больше самой сети и не шире холста; центр — под ядром
-    val half = min(min(cx, w - cx) - 16, R * 1.25f)
+    // ширина — не больше самой сети и не шире холста; центр — под ядром; в мини — свободная правая половина
+    val cxt: Float; val half: Float
+    if (side) {
+        val x0 = cx + R * 1.08f; cxt = (x0 + w - 12f) / 2f; half = (w - 12f - x0) / 2f
+    } else { cxt = cx; half = min(min(cx, w - cx) - 16, R * 1.25f) }
     val maxW = max(10, (half * 2 / cell).toInt())
     val lines = mutableListOf<String>()
     for (word in text.replace("…", "...").split(Regex("\\s+")).filter { it.isNotEmpty() }) {
@@ -751,11 +772,12 @@ private fun layoutSay(text: String, w: Float, h: Float, cell: Float, cx: Float, 
     for (i in shown.indices) while (width(shown[i]) > maxW && shown[i].length > 4) shown[i] = shown[i].dropLast(4) + "..."
     if (shown.isEmpty()) return null
     val bh = (shown.size - 1) * DOT_LINE + 7
-    val oy = min(cy + R * 1.02f + 14 * cell / 2.5f, h - bh * cell - 10)
+    // по вертикали: обычно — под ядром, в мини — по центру слева-освобождённой правой половины
+    val oy = if (side) (cy - bh * cell / 2f).coerceIn(6f, h - bh * cell - 6f) else min(cy + R * 1.02f + 14 * cell / 2.5f, h - bh * cell - 10)
     val dots = mutableListOf<FloatArray>()
     var order = 0
     shown.forEachIndexed { lineIdx, line ->
-        var gx = ((cx / cell) - width(line) / 2f).roundToInt()
+        var gx = ((cxt / cell) - width(line) / 2f).roundToInt()
         for (ch in line) {
             val gl = glyph(ch)
             gl?.second?.forEach { xy ->

@@ -68,7 +68,7 @@ fun PlayerBar(modifier: Modifier = Modifier) {
     val serviceLikes by melos.library.ServiceLikes.ids.collectAsState()
     val liked = track?.let { t -> t.mediaId in serviceLikes || favs.any { it.mediaId == t.mediaId } } == true
 
-    BoxWithConstraints(modifier.fillMaxWidth().clip(R.lg).background(p.card).border(1.dp, p.bd, R.lg)) {
+    BoxWithConstraints(modifier.fillMaxWidth().clip(R.lg).background(p.card)) {
         val compact = maxWidth < 1200.dp
         Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp)) {
         // полоса перемотки во всю ширину; вкладки правой панели переключаются в самой панели
@@ -85,9 +85,9 @@ fun PlayerBar(modifier: Modifier = Modifier) {
                     }
                 }
                 Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Txt(track?.fullTitle ?: "Ничего не играет", style = T.title, modifier = Modifier.enter(0, track?.mediaId))
+                    Txt(track?.fullTitle ?: "Ничего не играет", style = T.title, modifier = Modifier.enter(0, track?.mediaId).marqueeLine())
                     Txt(nowPlaying?.let { "♪ $it" } ?: track?.let { t -> listOfNotNull(t.artists, Services.forTrack(t)?.name).joinToString(" · ") } ?: "Выберите трек или волну",
-                        color = if (nowPlaying != null) p.acc else p.muted, style = T.small, modifier = Modifier.enter(1, track?.mediaId))
+                        color = if (nowPlaying != null) p.acc else p.muted, style = T.small, modifier = Modifier.enter(1, track?.mediaId).marqueeLine())
                 }
                 track?.let { t -> IconBtn(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(t); if (!liked) { BrainBus.heart(); Bursts.fire() } }, active = liked, modifier = Modifier.shake(Player.likeFailedAt)) }
                 track?.let { t ->
@@ -233,14 +233,14 @@ internal fun Seek(modifier: Modifier = Modifier) {
             }
             hover?.takeIf { !live && length > 0 }?.let { hv ->
                 Popup(offset = IntOffset(0, -38)) {
-                    Box(Modifier.clip(R.sm).background(p.card2).border(1.dp, p.bd, R.sm).padding(horizontal = 8.dp, vertical = 3.dp)) {
+                    Box(Modifier.clip(R.sm).background(p.card2).padding(horizontal = 8.dp, vertical = 3.dp)) {
                         Txt(fmt((hv * length).toLong()), style = T.num)
                     }
                 }
             }
             scrubAt?.takeIf { length > 0 }?.let { at ->
                 Popup(alignment = Alignment.TopCenter, offset = IntOffset(0, -104)) {
-                    Box(Modifier.clip(R.lg).background(p.card2).border(1.dp, p.acc, R.lg).padding(horizontal = 16.dp, vertical = 7.dp)) {
+                    Box(Modifier.clip(R.lg).background(p.card2).padding(horizontal = 16.dp, vertical = 7.dp)) {
                         Txt(fmt(at), color = p.acc, style = T.h2.copy(fontFeatureSettings = "tnum"))
                     }
                 }
@@ -269,7 +269,7 @@ private fun Volume() {
             val dy = with(androidx.compose.ui.platform.LocalDensity.current) { -(48.dp).roundToPx() }
             Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, dy), onDismissRequest = { open = false },
                 properties = androidx.compose.ui.window.PopupProperties(focusable = true), onPreviewKeyEvent = popupKey({ open = false })) {
-                Column(Modifier.width(56.dp).clip(R.md).background(p.card2).border(1.dp, p.bd, R.md).then(wheel)
+                Column(Modifier.width(56.dp).clip(R.md).background(p.card2).then(wheel)
                     .padding(top = 12.dp, bottom = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     // проценты: фиксированная высота — цифры не прыгают

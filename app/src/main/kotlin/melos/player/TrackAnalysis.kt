@@ -49,10 +49,20 @@ data class TrackMap(
     val sections: List<Long> = emptyList(),      // начала частей песни (куплет, припев, проигрыш…), мс; первая — 0
     val sectionEnergy: List<Float> = emptyList(), // средняя энергия каждой части 0..1
     val dropStrength: List<Float> = emptyList(),  // сила каждого дропа 0..1 (по DropDetector); пусто — старые карты
+    val features: String = "",          // полосы в дБ для анализа (не сжаты, без обрезки): байт 0..255 = −30…+54 дБ; кадры как у spectrum (Base64)
 ) {
+    @kotlinx.serialization.Transient private val featBytes: ByteArray by lazy { java.util.Base64.getDecoder().decode(features) }
     @kotlinx.serialization.Transient private val specBytes: ByteArray by lazy { java.util.Base64.getDecoder().decode(spectrum) }
     @kotlinx.serialization.Transient private val levelBytes: ByteArray by lazy { java.util.Base64.getDecoder().decode(levels) }
     val hasSpectrum get() = spectrum.isNotEmpty()
+
+    /** Пересчёт дропов с учётом синхронного текста (карта, спектр и доли те же; PCM не нужен). null — без текста. */
+    fun withLyrics(lines: List<LyricLine>?): TrackMap {
+        if (features.isEmpty() || beats.isEmpty()) return this
+        val bars = beats.indices.filter { downbeat[it] }.map { beats[it] }
+        val det = DropDetector.detect(bars, featBytes, lines)
+        return copy(drops = det.drops, dropEnds = det.dropEnds, builds = det.builds, dropStrength = det.strength)
+    }
 
     /** Полосы спектра в момент ms (линейная интерполяция между кадрами) — в out[0 until SPEC_BANDS]. */
     fun spectrumAt(ms: Long, out: FloatArray) {
@@ -126,20 +136,32 @@ object TrackAnalysis {
 
     fun mapFor(mediaId: String?): TrackMap? = _map.value?.takeIf { it.first == mediaId }?.second
 
+    private var lyricsFor: Pair<String, List<LyricLine>>? = null
+    private fun withPendingLyrics(mediaId: String, map: TrackMap): TrackMap =
+        lyricsFor?.takeIf { it.first == mediaId }?.let { map.withLyrics(it.second) } ?: map
+
+    /** Синхронный текст трека: вызвать, когда текст загружен (до или после разбора — порядок не важен). Дропы пересчитываются. */
+    fun applyLyrics(mediaId: String, lines: List<LyricLine>) {
+        lyricsFor = mediaId to lines
+        val cur = _map.value
+        if (cur != null && cur.first == mediaId) _map.value = mediaId to cur.second.withLyrics(lines)
+    }
+    fun applyLyricsLrc(mediaId: String, lrc: String) = applyLyrics(mediaId, Lyrics.parseLrc(lrc))
+
     /** Разобрать трек (из кэша или заново) — вызывается, когда поток уже открыт для воспроизведения. */
     fun request(mediaId: String, mrl: String) {
         if (_map.value?.first == mediaId) return
         job?.cancel()
         job = scope.launch {
-            val cache = File(cacheDir, mediaId.hashCode().toUInt().toString() + ".v4.json")
+            val cache = File(cacheDir, mediaId.hashCode().toUInt().toString() + ".v6.json")
             val cached = runCatching { json.decodeFromString(TrackMap.serializer(), cache.readText()) }.getOrNull()
-            if (cached != null) { _map.value = mediaId to cached; return@launch }
+            if (cached != null) { _map.value = mediaId to withPendingLyrics(mediaId, cached); return@launch }
             val t0 = System.currentTimeMillis()
             val pcm = decode(mrl) ?: run { Log.w("Analysis", "decode failed"); return@launch }
             val map = analyze(pcm)
             Log.i("Analysis", "map ready in ${System.currentTimeMillis() - t0} ms: bpm=${"%.1f".format(map.bpm)} beats=${map.beats.size} drops=${map.drops.map { it / 1000 }} " +
                 "sections=${map.sections.zip(map.sectionEnergy).map { (t, e) -> "${t / 1000}s/${"%.2f".format(e)}" }}")
-            _map.value = mediaId to map
+            _map.value = mediaId to withPendingLyrics(mediaId, map)
             runCatching { cache.writeText(json.encodeToString(TrackMap.serializer(), map)) }
         }
     }
@@ -190,6 +212,7 @@ object TrackAnalysis {
         val prev = FloatArray(N / 2)
         val magBuf = FloatArray(N / 2)
         val spec = java.io.ByteArrayOutputStream(); val lvl = java.io.ByteArrayOutputStream()
+        val feat = java.io.ByteArrayOutputStream()     // те же полосы в дБ: spec сжат и обрезан на 255 (любой реальный бас в потолке), для детектора дропов нужен без обрезки
         val onset = FloatArray(frames)            // поток по всему спектру
         val low = FloatArray(frames)              // поток по низу (~40–170 Гц)
         val rms = FloatArray(frames)
@@ -218,6 +241,7 @@ object TrackAnalysis {
                     val hi = min(N / 2, max(lo + 1, (N / 2 * Math.pow(2.0, ((b + 1.0) / SPEC_BANDS) * 8.4 - 8.4)).toInt()))
                     var sum = 0f; for (k in lo until hi) sum += magBuf[k]
                     spec.write(((ln(1 + sum / (hi - lo) * 6f) / 3.2f).coerceIn(0f, 1f) * 255).toInt())
+                    feat.write((((20.0 * kotlin.math.log10(sum.toDouble() / (hi - lo) + 0.03) + 30.0) / 84.0).coerceIn(0.0, 1.0) * 255).toInt())
                 }
                 lvl.write(((rms[f] * 3f).coerceIn(0f, 1f) * 255).toInt())
             }
@@ -235,7 +259,6 @@ object TrackAnalysis {
         }
         val env = detrend(onset); val lowEnv = detrend(low)
         // бит — это прежде всего бочка: бас в «драйве» весомее общего онсета (вокал/синты сбивают)
-        val drive = FloatArray(frames) { env[it] * 0.3f + lowEnv[it] * 0.7f }
 
         // темп: автокорреляция огибающей на лагах 70–180 BPM, вес — лог-нормаль вокруг 120 BPM.
         // Октавная дизамбигуация: у электронщины (Linkin Park и т.п.) ACF часто сильнее на кратном
@@ -243,17 +266,27 @@ object TrackAnalysis {
         // это бочка, поэтому кандидатов сравниваем по автокорреляции НИЗА, а общего онсета — лишь слегка.
         val minLag = (60_000 / 180 / HOP_MS).toInt(); val maxLag = (60_000 / 70 / HOP_MS).toInt()
         var bestLag = minLag; var bestScore = -1f
-        val acf = FloatArray(maxLag + 2); val acfLow = FloatArray(maxLag + 2)
+        val acf = FloatArray(maxLag + 2); val acfLow = FloatArray(maxLag + 2); val acfEnv = FloatArray(maxLag + 2)
         for (lag in minLag..maxLag + 1) {
-            var s = 0f; var sl = 0f; var i = lag
-            while (i < frames) { s += drive[i] * drive[i - lag]; sl += lowEnv[i] * lowEnv[i - lag]; i++ }
-            acf[lag] = s / (frames - lag)
+            var se = 0f; var sl = 0f; var i = lag
+            while (i < frames) { se += env[i] * env[i - lag]; sl += lowEnv[i] * lowEnv[i - lag]; i++ }
+            acfEnv[lag] = se / (frames - lag)
             acfLow[lag] = sl / (frames - lag)
         }
+        // у вокальных/гитарных треков баса нет: «низ» тогда шум, а не бит. Смотрим, насколько ритмичен низ по сравнению с общим
+        // онсетом (пик АКФ к среднему): ритмичный низ — вес низа повышен (0.8), шумный — вес уходит к общему онсету, но не ниже 0.4
+        fun peakiness(a: FloatArray): Float {
+            var mx = 0f; var sum = 0f; var cnt = 0
+            for (l in minLag..maxLag) { mx = max(mx, a[l]); sum += a[l]; cnt++ }
+            val mean = sum / max(1, cnt)
+            return if (mean > 1e-9f) mx / mean else 1f
+        }
+        val lowW = (0.8f * (peakiness(acfLow) / max(peakiness(acfEnv), 1e-6f)).coerceIn(0.5f, 1f)).coerceIn(0.4f, 0.8f)
+        for (lag in minLag..maxLag + 1) acf[lag] = acfEnv[lag] * (1f - lowW) + acfLow[lag] * lowW
         for (lag in minLag..maxLag) {
             val bpm = 60_000 / (lag * HOP_MS)
             val w = exp(-0.5 * (ln(bpm / 120.0) / ln(2.0) / 0.9).let { it * it }).toFloat()
-            val score = (acf[lag] * 0.35f + acfLow[lag] * 0.65f) * w
+            val score = acf[lag] * w
             if (score > bestScore) { bestScore = score; bestLag = lag }
         }
         // уточнение лага параболой
@@ -276,7 +309,7 @@ object TrackAnalysis {
                 val v = score[pIdx] - alpha * r * r
                 if (arg < 0 || v > best) { best = v; arg = pIdx }
             }
-            score[t] = lowEnv[t] * 1.4f + env[t] * 0.6f + (if (arg >= 0) max(0f, best) else 0f)
+            score[t] = lowEnv[t] * (2f * lowW) + env[t] * (2f * (1f - lowW)) + (if (arg >= 0) max(0f, best) else 0f)
             back[t] = if (arg >= 0 && best > 0f) arg else -1
         }
         var end = frames - 1
@@ -288,7 +321,7 @@ object TrackAnalysis {
         beatFrames.reverse()
 
         // сила доли — бас вокруг доли; сильная доля — фаза такта (4 доли) с самым сильным басом
-        val strength = beatFrames.map { b -> var m = 0f; for (k in max(0, b - 2)..min(frames - 1, b + 2)) m = max(m, lowEnv[k]); m }
+        val strength = beatFrames.map { b -> var m = 0f; for (k in max(0, b - 2)..min(frames - 1, b + 2)) m = max(m, lowEnv[k] * lowW + env[k] * (1f - lowW)); m }
         val maxS = strength.maxOrNull()?.coerceAtLeast(1e-6f) ?: 1f
         val strengthN = strength.map { (it / maxS).coerceIn(0.2f, 1f) }
         var phase = 0; var phaseBest = -1f
@@ -313,7 +346,9 @@ object TrackAnalysis {
         fun eAt(ms: Long) = energy.getOrNull((ms / 100).toInt().coerceIn(0, energy.size - 1)) ?: 0f
         fun meanE(a: Long, b: Long): Float { var s = 0f; var n = 0; var m = a; while (m < b) { s += eAt(m); n++; m += 100 }; return if (n > 0) s / n else 0f }
         val specBytes = spec.toByteArray()
-        val det = DropDetector.detect(bars, specBytes)
+        val featBytes = feat.toByteArray()
+        val det = DropDetector.detect(bars, featBytes)
+        Log.i("Drops", det.report)
         val drops = ArrayList(det.drops); val dropEnds = ArrayList(det.dropEnds); val builds = ArrayList(det.builds)
         // части песни: на какой границе такта звук «другой» — тембр (спектр) и энергия четырёх тактов до против четырёх после;
         // берём выраженные пики этой «новизны» не чаще чем раз в 8 тактов, дропы — всегда границы
@@ -349,7 +384,7 @@ object TrackAnalysis {
 
         val enc = java.util.Base64.getEncoder()
         return TrackMap((pcm.size * 1000L / SR), bpm, beatsMs, strengthN, downbeat, energy, drops, dropEnds, builds,
-            enc.encodeToString(specBytes), enc.encodeToString(lvl.toByteArray()), sections, sectionEnergy, det.strength)
+            enc.encodeToString(specBytes), enc.encodeToString(lvl.toByteArray()), sections, sectionEnergy, det.strength, enc.encodeToString(featBytes))
     }
 
     private fun fft(re: FloatArray, im: FloatArray) {
