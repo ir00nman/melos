@@ -5,14 +5,20 @@ import com.badmanners.murglar.lib.core.model.track.BaseTrack
 import melos.host.Log
 import melos.host.Service
 import melos.host.Services
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 // Медиатека из сервисов, как в Murglar: после входа подтягиваем «Мне нравится» каждого сервиса,
@@ -41,25 +47,50 @@ object ServiceLikes {
         Log.i("Likes", "из кэша: ${restored.sumOf { it.tracks.size }} треков")
     }
 
+    @Volatile private var refreshJob: Job? = null
+
     fun start() {
-        loadCached()
+        scope.launch { loadCached() }
         Services.revision.debounce(600).onEach { refresh() }.launchIn(scope)
     }
 
-    fun refresh() = scope.launch {
-        _loading.value = true
-        val result = Services.all.value.mapNotNull { s -> runCatching { load(s) }.onFailure { Log.w("Likes", "${s.id}: ${it.message}") }.getOrNull() }
-        _all.value = result
-        _ids.value = result.flatMap { l -> l.tracks.map { it.mediaId } }.toSet()
-        if (result.any { it.tracks.isNotEmpty() }) melos.core.PageCache.put("likes:${accountKey()}", result.map { it.service.id to it.tracks })
-        _loading.value = false
+    fun refresh(): Job {
+        refreshJob?.cancel()
+        val job = scope.launch {
+            _loading.value = true
+            try {
+                val prevById = _all.value.associateBy { it.service.id }
+                val result = coroutineScope {
+                    Services.all.value.map { s ->
+                        async {
+                            try {
+                                load(s)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                Log.w("Likes", "${s.id}: ${e.message}")
+                                // временная ошибка сети не должна стирать уже известные лайки сервиса
+                                if (s.murglar.loginResolver.isLogged) prevById[s.id] else null
+                            }
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                _all.value = result
+                _ids.value = result.flatMap { l -> l.tracks.map { it.mediaId } }.toSet()
+                if (result.any { it.tracks.isNotEmpty() }) melos.core.PageCache.put("likes:${accountKey()}", result.map { it.service.id to it.tracks })
+            } finally {
+                _loading.value = false
+            }
+        }
+        refreshJob = job
+        return job
     }
 
     private suspend fun load(s: Service): Liked? {
         val r = s.murglar.nodeResolver
         if (!s.murglar.loginResolver.isLogged || !r.supportsLikes) return null
         val path = r.likesMapping[NodeType.TRACK] ?: return null
-        val pageable = runCatching { r.getNodeParameters(path).isPageable }.getOrDefault(false)
+        val pageable = try { r.getNodeParameters(path).isPageable } catch (e: CancellationException) { throw e } catch (_: Throwable) { false }
         val tracks = mutableListOf<BaseTrack>()
         if (!pageable) tracks += r.getNodeContent(path, null).filterIsInstance<BaseTrack>()
         else for (page in 0 until 20) {                                // до 20 страниц — дальше подгрузит экран раздела
@@ -75,10 +106,18 @@ object ServiceLikes {
 
     /** Лайк поставлен/снят в сервисе — держим локальную копию в актуальном виде без перезагрузки. */
     fun mark(track: BaseTrack, liked: Boolean) {
-        _ids.value = if (liked) _ids.value + track.mediaId else _ids.value - track.mediaId
-        _all.value = _all.value.map { l ->
-            if (Services.forTrack(track)?.id != l.service.id) l
-            else l.copy(tracks = if (liked) listOf(track) + l.tracks.filter { it.mediaId != track.mediaId } else l.tracks.filter { it.mediaId != track.mediaId })
+        _ids.update { if (liked) it + track.mediaId else it - track.mediaId }
+        val svc = Services.forTrack(track) ?: return
+        _all.update { cur ->
+            val exists = cur.any { it.service.id == svc.id }
+            when {
+                exists -> cur.map { l ->
+                    if (l.service.id != svc.id) l
+                    else l.copy(tracks = if (liked) listOf(track) + l.tracks.filter { it.mediaId != track.mediaId } else l.tracks.filter { it.mediaId != track.mediaId })
+                }
+                liked -> cur + Liked(svc, listOf(track))
+                else -> cur
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -29,7 +31,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.DisposableEffect
@@ -39,6 +43,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,12 +51,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -95,13 +105,75 @@ fun Txt(
 fun Card(modifier: Modifier = Modifier, shape: Shape = R.lg, color: Color = pal.card, pad: Dp = 16.dp, content: @Composable ColumnScope.() -> Unit) =
     Column(modifier.clip(shape).background(color).padding(pad), content = content)
 
-/** Строка, не влезающая в ширину, плавно прокручивается туда-обратно; влезающая — стоит на месте. */
-fun Modifier.marqueeLine(): Modifier = basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 900, repeatDelayMillis = 2400)
+/** Строка, не влезающая в ширину, плавно прокручивается (2 раза на трек; в полноэкране остановлена, чтобы не будить 120 Гц впустую). */
+@Composable
+fun Modifier.marqueeLine(): Modifier {
+    val active = Look.motion && !(Immersion.enabledNow && Immersion.depth > 0.1f)
+    return if (active) basicMarquee(iterations = 2, initialDelayMillis = 900, repeatDelayMillis = 3000) else this
+}
+
+/** Мягкое растворение верхнего и/или нижнего края списка: на непрозрачной карточке — лёгкий градиент без GPU-буфера Offscreen; в стекле (covered) — альфа-маска. */
+@Composable
+fun Modifier.verticalEdgeFade(top: Dp = 0.dp, bottom: Dp = 0.dp): Modifier {
+    val p = pal
+    if (!p.covered) {
+        val bg = p.card
+        return this.drawWithContent {
+            drawContent()
+            val topPx = top.toPx()
+            if (topPx > 0f && size.height > topPx) {
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(bg, bg.copy(alpha = 0f)), startY = 0f, endY = topPx),
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, topPx),
+                )
+            }
+            val botPx = bottom.toPx()
+            if (botPx > 0f && size.height > botPx) {
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - botPx, endY = size.height),
+                    topLeft = Offset(0f, size.height - botPx),
+                    size = Size(size.width, botPx),
+                )
+            }
+        }
+    }
+    return this.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithContent {
+        drawContent()
+        val topPx = top.toPx()
+        if (topPx > 0f && size.height > topPx) {
+            drawRect(
+                brush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black), startY = 0f, endY = topPx),
+                topLeft = Offset.Zero,
+                size = Size(size.width, topPx),
+                blendMode = BlendMode.DstIn,
+            )
+        }
+        val botPx = bottom.toPx()
+        if (botPx > 0f && size.height > botPx) {
+            drawRect(
+                brush = Brush.verticalGradient(listOf(Color.Black, Color.Transparent), startY = size.height - botPx, endY = size.height),
+                topLeft = Offset(0f, size.height - botPx),
+                size = Size(size.width, botPx),
+                blendMode = BlendMode.DstIn,
+            )
+        }
+    }
+}
+
+/** Неинтерактивная мета-метка (жанр, длительность): плоская подложка без рамки, чтобы визуально отличаться от кнопок. */
+@Composable
+fun MetaTag(text: String, num: Boolean = false) {
+    val p = pal
+    Box(Modifier.clip(R.sm).background(p.txt.copy(alpha = if (p.dark) .08f else .06f)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+        Txt(text, color = p.muted, style = (if (num) T.num else T.small).copy(fontSize = 12.sp), maxLines = 1)
+    }
+}
 
 @Composable
 fun Cap(text: String, modifier: Modifier = Modifier) = Txt(text.uppercase(), modifier, pal.muted, T.cap)
 
-// Нажатие — утяжеление по «бархату», наведение/фокус — цветение рамки акцентом (Motion-Luxe §6).
+// Нажатие — мягкая пружинка, наведение/фокус — лёгкая тональная подсветка без обводок.
 @Composable
 fun Modifier.lux(onClick: (() -> Unit)?, shape: Shape = R.pill, bloom: Boolean = true, enabled: Boolean = true): Modifier {
     if (onClick == null) return this
@@ -115,11 +187,17 @@ fun Modifier.lux(onClick: (() -> Unit)?, shape: Shape = R.pill, bloom: Boolean =
             dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
             stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow))
     val p = pal
-    val border by animateColorAsState(if ((hovered || focused) && bloom) lerpC(p.bd, p.acc, if (focused) 0.9f else 0.72f) else Color.Transparent, tween(280, easing = EaseLux))
+    val hoverAlpha by animateFloatAsState(
+        if ((hovered || focused) && bloom && enabled) (if (p.dark) 0.08f else 0.06f) else 0f,
+        tween(200, easing = EaseLux),
+    )
     return this
-        .scale(scale)
-        .then(if (bloom) Modifier.border(1.dp, border, shape) else Modifier)
+        .graphicsLayer { scaleX = scale; scaleY = scale }
         .clip(shape)
+        .drawWithContent {
+            drawContent()
+            if (hoverAlpha > 0.002f) drawRect(p.txt.copy(alpha = hoverAlpha))
+        }
         .alpha(if (enabled) 1f else 0.45f)
         .hoverable(src)
         .clickable(src, indication = null, onClick = onClick, enabled = enabled)
@@ -130,23 +208,24 @@ fun lerpC(a: Color, b: Color, t: Float) = androidx.compose.ui.graphics.lerp(a, b
 
 @Composable
 fun RoundButton(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier, size: Dp = 44.dp, active: Boolean = false,
-                tint: Color? = null, filled: Color? = null, iconSize: Dp = 20.dp, hint: String? = null) {
+                tint: Color? = null, filled: Color? = null, iconSize: Dp = 20.dp, hint: String? = null, shape: Shape? = null) {
     val p = pal
-    val bg = filled ?: if (active) lerpC(p.card, p.acc, 0.16f) else p.card
+    val sh = shape ?: if (filled != null) CircleShape else R.btn
+    val bg = filled ?: if (active) p.acc.copy(alpha = .18f) else p.txt.copy(alpha = if (p.dark) .09f else .07f)
     Box(
-        modifier.size(size).clip(CircleShape).background(bg).border(1.dp, if (filled != null) Color.Transparent else p.bd, CircleShape)
-            .lux(onClick, CircleShape, bloom = false),
+        modifier.size(size).lux(onClick, sh, bloom = filled == null)
+            .background(bg),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, tint ?: if (active) p.acc else p.txt, size = iconSize) }
 }
 
 @Composable
-// Иконочная кнопка: цель 40×40, иконка по умолчанию 22; подложка — только у активных (+ едва заметный hover).
-fun IconBtn(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier, tint: Color = pal.txt.copy(alpha = .86f), size: Dp = 22.dp, active: Boolean = false) {
+// Иконочная кнопка: цель 40×40; по умолчанию единое скругление R.btn (для лайков передаём CircleShape).
+fun IconBtn(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier, tint: Color = pal.txt.copy(alpha = .86f), size: Dp = 22.dp, active: Boolean = false, shape: Shape = R.btn) {
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
     val p = pal
-    Box(modifier.size(40.dp).clip(CircleShape).hoverable(src).clickable(src, null, onClick = onClick).pointerHoverIcon(PointerIcon.Hand)
+    Box(modifier.size(40.dp).clip(shape).hoverable(src).clickable(src, null, onClick = onClick).pointerHoverIcon(PointerIcon.Hand)
         .background(if (active) p.acc.copy(alpha = .14f) else if (hovered) p.txt.copy(alpha = 0.06f) else Color.Transparent), contentAlignment = Alignment.Center) {
         Icon(icon, if (active) p.acc else if (hovered) p.txt else tint, size = size.coerceAtMost(22.dp))
     }
@@ -157,10 +236,11 @@ fun IconBtn(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifie
 fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null, enabled: Boolean = true) {
     val p = pal
     Row(
-        modifier.shadow(4.dp, R.pill, ambientColor = Color.Black, spotColor = Color.Black.copy(alpha = .35f)).clip(R.pill).background(p.acc)
-            .lux(onClick, R.pill, bloom = false, enabled = enabled)
-            .heightIn(min = 44.dp)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+        modifier.lux(onClick, R.pill, bloom = false, enabled = enabled)
+            .shadow(4.dp, R.pill, ambientColor = Color.Black, spotColor = Color.Black.copy(alpha = .35f))
+            .background(p.acc, R.pill)
+            .heightIn(min = 42.dp)
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         icon?.let { Icon(it, p.accInk, size = 18.dp) }
@@ -169,17 +249,18 @@ fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifi
 }
 
 @Composable
-// Secondary: контур 1 dp, прозрачная заливка; одна высота с primary.
+// Secondary: мягкая тональная подложка без обводки; одна высота с primary.
 fun Btn(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null, danger: Boolean = false, enabled: Boolean = true, wrap: Boolean = false) {
     val p = pal
+    val fill = if (danger) p.critical.copy(alpha = if (p.dark) .16f else .12f) else p.txt.copy(alpha = if (p.dark) .09f else .07f)
     Row(
-        modifier.clip(R.pill).background(p.card2).border(1.dp, if (danger) p.critical.copy(alpha = .6f) else p.bd, R.pill)
-            .lux(onClick, enabled = enabled)
-            .heightIn(min = 44.dp)
-            .padding(horizontal = 18.dp, vertical = 11.dp),
+        modifier.lux(onClick, enabled = enabled)
+            .background(fill, R.pill)
+            .heightIn(min = 42.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        icon?.let { Icon(it, if (danger) p.critical else p.txt, size = 18.dp) }
+        icon?.let { Icon(it, if (danger) p.critical else p.txt, size = 17.dp) }
         Txt(text, Modifier.weight(1f, fill = false), color = if (danger) p.critical else p.txt,
             style = T.body.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp), maxLines = if (wrap) 2 else 1)
     }
@@ -188,33 +269,178 @@ fun Btn(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: 
 @Composable
 fun Pill(text: String, modifier: Modifier = Modifier, on: Boolean = false, icon: ImageVector? = null, onClick: (() -> Unit)? = null) {
     val p = pal
-    val bg by animateColorAsState(if (on) lerpC(p.card2, p.acc, .16f) else Color.Transparent, tween(240, easing = EaseLux))
+    val bg by animateColorAsState(
+        if (on) p.acc.copy(alpha = if (p.dark) .22f else .16f) else p.txt.copy(alpha = if (p.dark) .07f else .055f),
+        tween(220, easing = EaseLux),
+    )
     Row(
-        modifier.clip(R.pill).background(bg).border(1.dp, if (on) p.acc else p.bd, R.pill).lux(onClick, bloom = !on)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+        modifier.lux(onClick, bloom = !on).clip(R.pill).background(bg)
+            .padding(horizontal = 13.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        icon?.let { Icon(it, if (on) p.acc else p.txt.copy(alpha = .8f), size = 16.dp) }
-        Txt(text, Modifier.widthIn(max = 280.dp), color = if (on) p.txt else p.txt.copy(alpha = .86f), style = T.body.copy(fontSize = 13.5.sp), maxLines = 2)
+        icon?.let { Icon(it, if (on) p.acc else p.txt.copy(alpha = .78f), size = 15.dp) }
+        Txt(text, Modifier.widthIn(max = 280.dp), color = if (on) p.txt else p.txt.copy(alpha = .88f), style = T.body.copy(fontSize = 13.5.sp), maxLines = 2)
     }
 }
 
-// Сегменты: выбранный — заливка акцентом, остальные мягко подсвечиваются при наведении.
+// Сегменты: выбранный — заливка акцентом, единое аккуратное скругление без обводок.
 @Composable
-fun <T> Seg(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit, modifier: Modifier = Modifier, small: Boolean = false) {
+fun <T> Seg(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit, modifier: Modifier = Modifier, small: Boolean = false, scrollable: Boolean = false) {
     val p = pal
-    Row(modifier.clip(R.pill).background(p.chip).border(1.dp, p.bd, R.pill).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+    val trackShape = RoundedCornerShape(11.dp)
+    val itemShape = RoundedCornerShape(8.dp)
+    val scroll = if (scrollable) rememberScrollState() else null
+    Row(
+        modifier.clip(trackShape).background(p.chip)
+            .then(if (scroll != null) Modifier.horizontalScroll(scroll) else Modifier)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         options.forEach { (value, label) ->
             val on = value == selected
             val src = remember { MutableInteractionSource() }
             val hovered by src.collectIsHoveredAsState()
-            val bg by animateColorAsState(when { on -> p.acc; hovered -> p.acc.copy(alpha = .09f); else -> Color.Transparent }, tween(240, easing = EaseLux))
-            Box(Modifier.weight(1f, fill = false).clip(R.pill).background(bg).hoverable(src).clickable(src, null) { onSelect(value) }
-                .pointerHoverIcon(PointerIcon.Hand).padding(horizontal = if (small) 12.dp else 16.dp, vertical = if (small) 8.dp else 11.dp),
+            val bg by animateColorAsState(when { on -> p.acc; hovered -> p.txt.copy(alpha = .08f); else -> Color.Transparent }, tween(220, easing = EaseLux))
+            val cellMod = if (scrollable) Modifier else Modifier.weight(1f, fill = false)
+            Box(cellMod.clip(itemShape).background(bg).hoverable(src).clickable(src, null) { onSelect(value) }
+                .pointerHoverIcon(PointerIcon.Hand).padding(horizontal = if (small) 12.dp else 16.dp, vertical = if (small) 7.dp else 10.dp),
                 contentAlignment = Alignment.Center) {
                 Txt(label, color = if (on) p.accInk else if (hovered) p.txt else p.txt.copy(alpha = .8f),
                     style = T.small.copy(fontSize = if (small) 13.sp else 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal))
             }
+        }
+    }
+}
+
+/** Элемент полосы вкладок с вогнутыми нижними углами (folder tabs). */
+data class FolderTab<out T>(
+    val id: T,
+    val label: String,
+    val icon: ImageVector? = null,
+    val logoId: String? = null,
+    val badge: String? = null,
+)
+
+/**
+ * Полоса вкладок-«корешков»: активная вкладка плавно перетекает в панель ниже через вогнутые нижние скругления,
+ * неактивные при наведении подсвечиваются текстом и иконкой без рамки и подложки.
+ */
+@Composable
+fun <T> FolderTabBar(
+    tabs: List<FolderTab<T>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    scrollable: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val p = pal
+    val stripBg = if (p.dark) p.bg else lerpC(p.bg, p.bd, 0.28f)
+    val tabPath = remember { Path() }
+    val scroll = if (scrollable) rememberScrollState() else null
+
+    Row(
+        modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .then(if (p.covered) Modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen) else Modifier)
+            .background(stripBg),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        Row(
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .then(if (scroll != null) Modifier.horizontalScroll(scroll).padding(horizontal = 10.dp) else Modifier),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            tabs.forEachIndexed { idx, tab ->
+                val on = tab.id == selected
+                val prevOn = idx > 0 && tabs[idx - 1].id == selected
+                val flushLeft = idx == 0 && !scrollable
+                val flushRight = idx == tabs.lastIndex && trailing == null && !scrollable
+                val src = remember(tab.id) { MutableInteractionSource() }
+                val hovered by src.collectIsHoveredAsState()
+                val ink by animateColorAsState(if (on || hovered) p.txt else p.muted, tween(180, easing = EaseLux))
+
+                // Тонкий разделитель только между соседними неактивными вкладками
+                if (idx > 0 && !on && !prevOn) {
+                    Box(
+                        Modifier
+                            .padding(bottom = 13.dp)
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(p.bd.copy(alpha = 0.45f)),
+                    )
+                }
+
+                val slotMod = if (scrollable) Modifier.fillMaxHeight() else Modifier.weight(1f).fillMaxHeight()
+                Box(
+                    slotMod
+                        .then(
+                            if (on) {
+                                Modifier.drawBehind {
+                                    val w = size.width
+                                    val h = size.height
+                                    val r = 10.dp.toPx().coerceAtMost(w * 0.35f).coerceAtMost(h * 0.45f)
+                                    val ear = 11.dp.toPx().coerceAtMost(h * 0.48f)
+                                    tabPath.reset()
+                                    if (flushLeft) {
+                                        // Упираем первую вкладку в левый край панели — без лишнего зазора и левого «ушка»
+                                        tabPath.moveTo(0f, h)
+                                        tabPath.lineTo(0f, 0f)
+                                    } else {
+                                        tabPath.moveTo(-ear, h)
+                                        tabPath.quadraticTo(0f, h, 0f, h - ear)
+                                        tabPath.lineTo(0f, r)
+                                        tabPath.quadraticTo(0f, 0f, r, 0f)
+                                    }
+                                    if (flushRight) {
+                                        tabPath.lineTo(w, 0f)
+                                        tabPath.lineTo(w, h)
+                                    } else {
+                                        tabPath.lineTo(w - r, 0f)
+                                        tabPath.quadraticTo(w, 0f, w, r)
+                                        tabPath.lineTo(w, h - ear)
+                                        tabPath.quadraticTo(w, h, w + ear, h)
+                                    }
+                                    tabPath.close()
+                                    // В стеклянном режиме BlendMode.Src убирает двойную прозрачность; на плотном фоне достаточно SrcOver без Offscreen-буфера
+                                    drawPath(tabPath, color = p.card, blendMode = if (p.covered) BlendMode.Src else BlendMode.SrcOver)
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .hoverable(src)
+                        .clickable(src, null) { onSelect(tab.id) }
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .padding(horizontal = if (scrollable) 13.dp else 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    ) {
+                        if (tab.logoId != null && Logos.of(tab.logoId) != null) {
+                            ServiceLogo(tab.logoId, 15.dp)
+                        } else if (tab.icon != null) {
+                            Icon(tab.icon, ink, size = 15.dp)
+                        }
+                        Txt(
+                            tab.label,
+                            color = ink,
+                            style = T.small.copy(fontSize = 13.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium),
+                        )
+                        if (tab.badge != null) {
+                            Txt(tab.badge, color = ink.copy(alpha = 0.62f), style = T.num.copy(fontSize = 11.5.sp))
+                        }
+                    }
+                }
+            }
+        }
+        if (trailing != null) {
+            Box(Modifier.padding(end = 6.dp, bottom = 3.dp), contentAlignment = Alignment.Center) { trailing() }
         }
     }
 }
@@ -224,7 +450,7 @@ fun Switch(checked: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = tru
     val p = pal
     val x by animateFloatAsState(if (checked) 16f else 0f, tween(200, easing = EaseLux))
     val bg by animateColorAsState(if (checked) p.acc else p.chip, tween(200))
-    Box(Modifier.alpha(if (enabled) 1f else .45f).size(48.dp, 28.dp).clip(R.pill).background(bg).border(1.dp, if (checked) Color.Transparent else p.bd, R.pill)
+    Box(Modifier.alpha(if (enabled) 1f else .45f).size(48.dp, 28.dp).clip(R.capsule).background(bg)
         .then(if (enabled) Modifier.clickable { onChange(!checked) }.pointerHoverIcon(PointerIcon.Hand) else Modifier)) {
         Box(Modifier.padding(3.dp).graphicsLayer { translationX = x.dp.toPx() * 1.25f }.size(22.dp).clip(CircleShape).background(if (checked) p.accInk else p.muted))
     }
@@ -256,11 +482,11 @@ fun Input(
         keyboardOptions = KeyboardOptions(imeAction = if (onSubmit != null) ImeAction.Search else ImeAction.Default),
         keyboardActions = KeyboardActions(onAny = { onSubmit?.invoke() }),
         decorationBox = { inner ->
-            Row(Modifier.clip(R.md).background(p.card2).border(1.dp, p.bd, R.md).padding(horizontal = 14.dp, vertical = 12.dp),
+            Row(Modifier.clip(R.md).background(p.txt.copy(alpha = if (p.dark) .07f else .055f)).padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                leading?.let { Icon(it, p.muted, size = 20.dp) }
+                leading?.let { Icon(it, p.muted, size = 18.dp) }
                 Box(Modifier.weight(1f)) {
-                    if (value.isEmpty()) Txt(placeholder, color = p.muted, style = T.body.copy(fontSize = 15.sp))
+                    if (value.isEmpty()) Txt(placeholder, color = p.muted, style = T.body.copy(fontSize = 14.5.sp))
                     inner()
                 }
             }
@@ -268,19 +494,22 @@ fun Input(
     )
 }
 
-// Каскадное появление: вплывает снизу с расфокусом, до 6 элементов получают задержку (Motion-Luxe §5.2).
+// Каскадное появление: вплывает снизу; анимация читается только в graphicsLayer — без рекомпозиции и пересборки RenderEffect.
 @Composable
 fun Modifier.enter(index: Int = 0, key: Any? = Unit): Modifier {
     if (!Look.motion) return this
     val a = remember(key) { Animatable(0f) }
+    var done by remember(key) { mutableStateOf(false) }
     LaunchedEffect(key) {
         delay(minOf(index, 6) * 55L)
         a.animateTo(1f, tween(560, easing = EaseLux))
+        done = true
     }
-    val v = a.value
+    if (done) return this
     return this.graphicsLayer {
+        val v = a.value
         alpha = v; translationY = (1 - v) * 9.dp.toPx(); scaleX = .985f + .015f * v; scaleY = scaleX
-    }.then(if (v < 0.95f) Modifier.blur(((1 - v) * 3.5f).dp) else Modifier)
+    }
 }
 
 @Composable
@@ -290,7 +519,8 @@ fun Row2(modifier: Modifier = Modifier, gap: Dp = 8.dp, content: @Composable Row
 @Composable
 fun Cover(url: String?, size: Dp, modifier: Modifier = Modifier, shape: Shape = R.sm, fallback: ImageVector = Ic.note, round: Boolean = false) {
     val p = pal
-    val img = rememberImage(url, (size.value * 1.2f).toInt())
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val img = rememberImage(url, (size.value * density * 1.2f).toInt().coerceAtLeast(64))
     val sh = if (round) CircleShape else shape
     Box(modifier.size(size).clip(sh).background(p.chip), contentAlignment = Alignment.Center) {
         if (img != null) androidx.compose.foundation.Image(img, null, Modifier.size(size), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
@@ -307,7 +537,6 @@ fun fmt(ms: Long): String {
 @Composable
 fun Empty(text: String, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit = {}) =
     Column(modifier.padding(24.dp).width(300.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        HexDots()                                            // контур шестиугольника из дышащих точек — знак логотипа
         Txt(text, color = pal.muted, style = T.body.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center), maxLines = 6)
         content()
     }
@@ -318,58 +547,9 @@ fun Modifier.shake(key: Long): Modifier {
     if (!Look.motion) return this
     val a = remember(key) { Animatable(if (key == 0L) 0f else 1f) }
     LaunchedEffect(key) { if (key > 0L) a.animateTo(0f, tween(500, easing = EaseHeavy)) }
-    val v = a.value
-    return if (v <= 0f) this else graphicsLayer { translationX = sin(v * 3 * Math.PI).toFloat() * 6f * v }
-}
-
-// Контур шестиугольника из точек с медленной «дыхательной» волной, бегущей по периметру, — фирменный знак там, где пусто.
-@Composable
-private fun HexDots() {
-    if (!Look.motion) return
-    val p = pal
-    var frame by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
-    androidx.compose.runtime.LaunchedEffect(Unit) { while (true) androidx.compose.runtime.withFrameNanos { frame = it } }
-    Canvas(Modifier.width(120.dp).height(56.dp)) {
-        frame.let { }
-        val now = System.currentTimeMillis() / 1000f
-        val c = Offset(size.width / 2f, size.height / 2f)
-        val r = min(size.width, size.height) / 2f * 0.72f
-        val v = (0..5).map { k ->
-            val a = Math.toRadians(60.0 * k)
-            Offset(c.x + r * kotlin.math.cos(a).toFloat(), c.y + r * kotlin.math.sin(a).toFloat())
-        }
-        val side = r                                                        // сторона = радиусу у правильного шестиугольника
-        val n = 18
-        for (k in 0 until n) {
-            val t = k / n.toFloat()
-            val s = t * 6f * side                                           // дуга по периметру
-            val e = (s / side).toInt() % 6                                  // номер ребра
-            val u = (s - e * side) / side                                   // положение на ребре 0..1
-            val a = v[e]; val b = v[(e + 1) % 6]
-            val breathe = 0.5f + 0.5f * kotlin.math.sin(now * 1.4f - t * 2.6f)
-            drawCircle(lerpC(p.acc, p.c2, t).copy(alpha = 0.20f + 0.45f * breathe), (1.4f + 1.1f * breathe).dp.toPx(),
-                Offset(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u))
-        }
-    }
-}
-
-/** Подсказка при наведении (обрезанный текст и т.п.) — работает и на десктопе, и на Android. */
-@Composable
-fun HoverTip(text: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val p = pal
-    val src = remember { MutableInteractionSource() }
-    val hovered by src.collectIsHoveredAsState()
-    Box(modifier.hoverable(src)) {
-        content()
-        if (hovered) {
-            val dy = with(androidx.compose.ui.platform.LocalDensity.current) { 30.dp.roundToPx() }
-            androidx.compose.ui.window.Popup(offset = androidx.compose.ui.unit.IntOffset(0, dy),
-                properties = androidx.compose.ui.window.PopupProperties(focusable = false)) {
-                Box(Modifier.clip(R.sm).background(p.card2).padding(horizontal = 10.dp, vertical = 6.dp)) {
-                    Txt(text, color = p.txt, style = T.small, maxLines = 4)
-                }
-            }
-        }
+    return graphicsLayer {
+        val v = a.value
+        translationX = if (v <= 0f) 0f else sin(v * 3 * Math.PI).toFloat() * 6f * v
     }
 }
 

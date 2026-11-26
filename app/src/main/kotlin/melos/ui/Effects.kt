@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -58,17 +59,26 @@ fun PaletteWave(trigger: Any?) {
 // Сдержанный всплеск 12 акцентных частиц и тающий ореол (lux-burst).
 object Bursts {
     val list = mutableStateListOf<Long>()
-    fun fire() { if (Look.motion) list += System.nanoTime() }
+    @Volatile var mounted = false
+    fun fire() {
+        if (Look.motion && mounted && list.size < 8) list += System.nanoTime()
+    }
 }
 
 @Composable
 fun BurstLayer() {
+    DisposableEffect(Unit) {
+        Bursts.mounted = true
+        onDispose { Bursts.mounted = false; Bursts.list.clear() }
+    }
     val acc = pal.acc
     Bursts.list.toList().forEach { id ->
         key(id) {
             val a = remember { Animatable(0f) }
             val seeds = remember { List(12) { i -> floatArrayOf((Math.PI * 2 * i / 12 + (Math.random() - .5) * .5).toFloat(), (15 + Math.random() * 15).toFloat(), (2.5 + Math.random() * 2.5).toFloat()) } }
-            LaunchedEffect(id) { a.animateTo(1f, tween(900, easing = EaseLux)); Bursts.list.remove(id) }
+            LaunchedEffect(id) {
+                try { a.animateTo(1f, tween(900, easing = EaseLux)) } finally { Bursts.list.remove(id) }
+            }
             Canvas(Modifier.fillMaxSize()) {
                 val t = a.value; val c = Anchor.status
                 drawCircle(acc.copy(alpha = (0.85f * (1 - t)).coerceAtLeast(0f)), 5.dp.toPx() * (0.55f + 4f * t), c, style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
@@ -86,12 +96,16 @@ fun BurstLayer() {
 // но не мешает контенту (появляется и уходит медленно, ~1,2 с).
 @Composable
 fun CoverGlow(color: Color?) {
+    if (Look.accent != Accent.AUTO) return
+    var shown by remember { mutableStateOf(color) }
+    if (color != null) shown = color
     val a by androidx.compose.animation.core.animateFloatAsState(
         if (color != null && Look.motion) 1f else 0f, androidx.compose.animation.core.tween(1200, easing = EaseLux))
     if (a <= 0.01f) return
-    val c = color ?: return
+    val c = shown ?: return
     Canvas(Modifier.fillMaxSize()) {
         val R = max(size.width, size.height) * 0.9f
+        if (R <= 1f) return@Canvas
         drawCircle(Brush.radialGradient(listOf(c.copy(alpha = .13f * a), Color.Transparent), Offset(size.width * .86f, size.height * .1f), R),
             R, Offset(size.width * .86f, size.height * .1f))
         drawCircle(Brush.radialGradient(listOf(c.copy(alpha = .10f * a), Color.Transparent), Offset(size.width * .08f, size.height * .95f), R * .8f),
@@ -114,7 +128,8 @@ fun ToastLayer(modifier: Modifier = Modifier) {
         items.forEach { t ->
             key(t.id) {
                 Box(Modifier.enter(0, t.id).widthIn(max = 520.dp).clip(R.md).background(p.card2)
-                    .padding(horizontal = 14.dp, vertical = 9.dp).then(if (t.error) Modifier.border(1.dp, p.critical.copy(alpha = .7f), R.md) else Modifier)) {
+                    .border(1.dp, if (t.error) p.critical.copy(alpha = .7f) else p.bd, R.md)
+                    .padding(horizontal = 14.dp, vertical = 9.dp)) {
                     Txt(t.text, color = if (t.error) p.critical else p.txt, style = T.body, maxLines = 4)
                 }
             }

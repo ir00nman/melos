@@ -144,7 +144,8 @@ class VkMurglar(
         val photo = o["photo"] ?: o["thumbs"].objects().firstOrNull()
         val artists = o["main_artists"].objects()
         val count = o.int("count") ?: 0
-        val url = "https://vk.com/music/playlist/${owner}_$pid"
+        // access_key сохраняем в ссылке — без него чужие и пользовательские плейлисты VK не открываются по ссылке
+        val url = if (artists.isNotEmpty()) "https://vk.com/music/album/$id" else "https://vk.com/music/playlist/$id"
         return if (artists.isNotEmpty()) FAlbum(
             id, o.str("title") ?: "?", artists.mapNotNull { it.str("id") }, artists.mapNotNull { it.str("name") }, count,
             o.int("year")?.let { runCatching { org.threeten.bp.LocalDate.of(it, 1, 1) }.getOrNull() },
@@ -307,7 +308,7 @@ class VkMurglar(
         val expired: Boolean get() = (preferences.getString<String?>(kExpires, null)?.toLongOrNull() ?: Long.MAX_VALUE) < System.currentTimeMillis() / 1000 + 60
 
         override val isLogged get() = !token.isNullOrEmpty()
-        override val loginInfo get() = if (isLogged) "Вход выполнен: ${preferences.getString(kName, "")}" else "Войдите через VK или телефоном и паролем"
+        override val loginInfo get() = if (isLogged) preferences.getString(kName, "").ifBlank { preferences.getString(kUid, "") } else ""
 
         override val webLoginVariants = listOf(WebLoginVariant("web") { "Войти через VK" })
 

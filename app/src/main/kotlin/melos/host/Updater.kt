@@ -35,10 +35,12 @@ object Updater {
     val releasesPage = "https://github.com/$REPO/releases/latest"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
-    private val http = HttpClient.newBuilder()
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .connectTimeout(Duration.ofSeconds(15))
-        .build()
+    private val http by lazy {
+        HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(15))
+            .build()
+    }
 
     sealed class State {
         data object Idle : State()
@@ -60,12 +62,17 @@ object Updater {
     }
 
     fun startCheck() {
-        if (state.value is State.Checking) return
-        state.value = State.Checking
+        val cur = state.value
+        if (cur is State.Checking || cur is State.Downloading || cur is State.Restarting) return
+        if (!state.compareAndSet(cur, State.Checking)) return
         scope.launch {
-            runCatching { check() }.onFailure {
+            try {
+                check()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 state.value = State.Idle
-                Toasts.error("Обновления: ${it.message ?: "не удалось проверить"}")
+                Toasts.error("Обновления: ${e.message ?: "не удалось проверить"}")
             }
         }
     }
@@ -73,11 +80,16 @@ object Updater {
     /** Пользователь нажал «Обновить». */
     fun update() {
         val st = state.value as? State.Available ?: return
+        if (!state.compareAndSet(st, State.Downloading(0f))) return
         scope.launch {
-            runCatching { apply(st) }.onFailure {
+            try {
+                apply(st)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 state.value = State.Idle
-                Toasts.error("Обновление не получилось: ${it.message}")
-                Log.e("Update", "apply", it)
+                Toasts.error("Обновление не получилось: ${e.message}")
+                Log.e("Update", "apply", e)
             }
         }
     }
@@ -115,13 +127,20 @@ object Updater {
     }
 
     private fun isNewer(tag: String, cur: String): Boolean {
-        fun parts(s: String) = s.split('.').map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val a = parts(tag); val b = parts(cur)
+        fun baseParts(s: String) = s.substringBefore('-').split('.').map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val a = baseParts(tag); val b = baseParts(cur)
         for (i in 0 until maxOf(a.size, b.size)) {
             val x = a.getOrElse(i) { 0 }; val y = b.getOrElse(i) { 0 }
             if (x != y) return x > y
         }
-        return false
+        // стабильный релиз (без «-beta/-rc») новее пререлиза той же версии
+        val aPre = tag.substringAfter('-', "")
+        val bPre = cur.substringAfter('-', "")
+        return when {
+            aPre.isEmpty() && bPre.isNotEmpty() -> true
+            aPre.isNotEmpty() && bPre.isEmpty() -> false
+            else -> aPre > bPre
+        }
     }
 
 
@@ -130,33 +149,51 @@ object Updater {
         when {
             Paths.isWindows && portable != null -> {
                 val tmp = File.createTempFile("melos-update", "").let { f -> f.delete(); File(f.path).apply { mkdirs() } }
-                val zip = File(tmp, "update.zip")
-                download(a.assetUrl, zip)
-                val new = File(tmp, "new")
-                unzip(zip, new)                                             // внутри — new\Melos\{Melos.exe, app, jre}
-                check(File(new, "Melos/Melos.exe").isFile) { "в архиве нет Melos.exe" }
-                // пути в bat — только ASCII (кодировка cmd): пользовательские папки с кириллицей не проходят,
-                // поэтому temp берём системный, а папку установки передаём аргументом
-                val bat = File(tmp, "apply.bat")
-                bat.writeText("""
-                    @echo off
-                    rem Melos: подмена файлов после закрытия приложения
-                    cd /d "%~dp0"
-                    :wait
-                    ping -n 4 127.0.0.1 >nul
-                    xcopy /E /Y /I /Q "new\Melos" "%~1"
-                    if errorlevel 1 goto wait
-                    start "" /D "%~1" "%~1\Melos.exe"
-                    rd /S /Q "%~dp0"
-                """.trimIndent())
-                state.value = State.Restarting
-                ProcessBuilder("cmd", "/c", "start", "", "/min", bat.path, portable.path).start()
-                delay(1200)                                                 // дать батнику уйти в цикл ожидания
-                quit()
+                try {
+                    val zip = File(tmp, "update.zip")
+                    download(a.assetUrl, zip)
+                    val new = File(tmp, "new").apply { mkdirs() }
+                    unzip(zip, new)                                         // внутри — new\Melos\{Melos.exe, app, jre}
+                    check(File(new, "Melos/Melos.exe").isFile) { "в архиве нет Melos.exe" }
+                    val bat = File(tmp, "apply.bat")
+                    bat.writeText("""
+                        @echo off
+                        setlocal
+                        rem Melos: подмена файлов после закрытия приложения (до 30 попыток)
+                        cd /d "%~dp0"
+                        set /a tries=0
+                        :wait
+                        set /a tries+=1
+                        if %tries% gtr 30 goto fail
+                        ping -n 4 127.0.0.1 >nul
+                        xcopy /E /Y /I /Q "new\Melos" "%~1"
+                        if errorlevel 1 goto wait
+                        start "" /D "%~1" "%~1\Melos.exe"
+                        rd /S /Q "%~dp0"
+                        exit /b 0
+                        :fail
+                        exit /b 1
+                    """.trimIndent())
+                    state.value = State.Restarting
+                    ProcessBuilder("cmd", "/c", "start", "", "/min", bat.path, portable.path).start()
+                    delay(1200)                                             // дать батнику уйти в цикл ожидания
+                    quit()
+                } catch (e: Throwable) {
+                    tmp.deleteRecursively()
+                    throw e
+                }
             }
             Paths.isMac && runningInAppBundle() -> {
-                val dmg = File(System.getProperty("user.home"), "Downloads/${a.assetUrl.substringAfterLast('/')}")
-                download(a.assetUrl, dmg)
+                val rawName = a.assetUrl.substringAfterLast('/').substringBefore('?')
+                val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "Melos-${a.version}.dmg" }
+                val dmg = File(System.getProperty("user.home"), "Downloads/$safeName")
+                val part = File(dmg.parentFile, "$safeName.part")
+                try {
+                    download(a.assetUrl, part)
+                    java.nio.file.Files.move(part.toPath(), dmg.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                } finally {
+                    if (part.exists()) part.delete()
+                }
                 state.value = State.Idle
                 ProcessBuilder("open", dmg.path).start()
                 Toasts.longNotify("Melos ${a.version} скачан — в открывшемся окне перетащите Melos в Программы")
@@ -185,28 +222,33 @@ object Updater {
     private suspend fun download(url: String, to: File) {
         state.value = State.Downloading(0f)
         withContext(Dispatchers.IO) {
-            val resp = http.send(HttpRequest.newBuilder(URI(url)).timeout(Duration.ofSeconds(30)).build(),
+            // без 30-секундного общего таймаута: 100-МБ архив на медленной сети качается дольше
+            val resp = http.send(HttpRequest.newBuilder(URI(url)).timeout(Duration.ofMinutes(20)).build(),
                 HttpResponse.BodyHandlers.ofInputStream())
-            check(resp.statusCode() == 200) { "HTTP ${resp.statusCode()}" }
-            val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
-            var got = 0L
-            resp.body().use { input -> to.outputStream().use { out ->
-                val buf = ByteArray(1 shl 16)
-                while (true) {
-                    val n = input.read(buf); if (n < 0) break
-                    out.write(buf, 0, n); got += n
-                    if (total > 0) state.value = State.Downloading(got.toFloat() / total)
+            resp.body().use { input ->
+                check(resp.statusCode() == 200) { "HTTP ${resp.statusCode()}" }
+                val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
+                var got = 0L
+                to.outputStream().use { out ->
+                    val buf = ByteArray(1 shl 16)
+                    while (true) {
+                        val n = input.read(buf); if (n < 0) break
+                        out.write(buf, 0, n); got += n
+                        if (total > 0) state.value = State.Downloading(got.toFloat() / total)
+                    }
                 }
-            } }
-            check(total <= 0 || got == total) { "загрузка оборвалась (${got / 1_048_576} из ${total / 1_048_576} МБ)" }
+                check(total <= 0 || got == total) { "загрузка оборвалась (${got / 1_048_576} из ${total / 1_048_576} МБ)" }
+            }
         }
     }
 
     private fun unzip(zip: File, to: File) {
+        val rootPrefix = to.canonicalPath.trimEnd(File.separatorChar) + File.separator
         java.util.zip.ZipFile(zip).use { z ->
             z.entries().asSequence().filter { !it.isDirectory }.forEach { e ->
-                val f = File(to, e.name).apply { parentFile.mkdirs() }
-                check(f.canonicalPath.startsWith(to.canonicalPath)) { "плохой архив" }
+                val f = File(to, e.name)
+                check(f.canonicalPath.startsWith(rootPrefix)) { "плохой архив: ${e.name}" }
+                f.parentFile?.mkdirs()
                 z.getInputStream(e).use { i -> f.outputStream().use { i.copyTo(it) } }
             }
         }
@@ -217,6 +259,7 @@ object Updater {
     private fun quit() {
         runCatching { melos.player.Player.shutdown() }
         runCatching { Chromium.shutdown() }
+        runCatching { melos.core.JsonStore.flush() }
         exitProcess(0)
     }
 

@@ -38,7 +38,7 @@ class TokenLoginResolver(
     val uid: String? get() = preferences.getString(K_UID, null)
 
     override val isLogged get() = !token.isNullOrEmpty()
-    override val loginInfo get() = if (isLogged) "Вход выполнен: ${preferences.getString(K_NAME, "")}" else hint
+    override val loginInfo get() = if (isLogged) preferences.getString(K_NAME, "").ifBlank { preferences.getString(K_UID, "") } else hint
 
     override val webLoginVariants = buildList {
         if (webUrl != null || webFlow != null) add(WebLoginVariant("web") { webLabel })

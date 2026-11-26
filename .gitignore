@@ -21,3 +21,7 @@ flayersrc.zip
 # сессионные данные ZCode и краш-логи JVM
 .zcode/
 hs_err_pid*.log
+
+# сборка Rust
+MelosRust/target/
+

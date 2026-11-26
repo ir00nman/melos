@@ -21,7 +21,7 @@ object DownloadIndex {
     // подменяемо для тестов
     @Volatile internal var file: File = Paths.file("download-index.json")
 
-    @Volatile
+    private val lock = Any()
     private var map: MutableMap<String, Entry> = load()
 
     private fun load(): MutableMap<String, Entry> = runCatching {
@@ -30,30 +30,41 @@ object DownloadIndex {
             .toMutableMap()
     }.getOrDefault(mutableMapOf())
 
-    private fun save() = runCatching { file.writeText(json.encodeToString(serializer, map)) }
-        .onFailure { melos.host.Log.w("DownloadIndex", "save: ${it.message}") }
+    private fun saveLocked() = runCatching {
+        melos.core.atomicWriteText(file, json.encodeToString(serializer, map.toMap()))
+    }.onFailure { melos.host.Log.w("DownloadIndex", "save: ${it.message}") }
 
     /** Запись трека, если файл ещё лежит на диске. */
-    fun get(mediaId: String): Entry? = map[mediaId]?.takeIf { File(it.path).isFile }
+    fun get(mediaId: String): Entry? = synchronized(lock) {
+        val e = map[mediaId] ?: return null
+        if (File(e.path).isFile) e else { map.remove(mediaId); saveLocked(); null }
+    }
 
     fun has(mediaId: String): Boolean = get(mediaId) != null
 
-    fun add(mediaId: String, file: File, snap: Snap) {
-        map[mediaId] = Entry(file.path, snap); save()
+    fun add(mediaId: String, file: File, snap: Snap) = synchronized(lock) {
+        map[mediaId] = Entry(file.path, snap); saveLocked()
     }
 
-    fun remove(mediaId: String) {
-        if (map.remove(mediaId) != null) save()
+    fun remove(mediaId: String) = synchronized(lock) {
+        if (map.remove(mediaId) != null) saveLocked()
     }
 
     /** Все живые записи (файл существует). */
-    fun all(): List<Entry> = map.values.filter { File(it.path).isFile }
+    fun all(): List<Entry> = synchronized(lock) {
+        val dead = map.entries.filter { !File(it.value.path).isFile }.map { it.key }
+        if (dead.isNotEmpty()) { dead.forEach(map::remove); saveLocked() }
+        map.values.toList()
+    }
 
     /** Кто из индекса занимает этот путь: тот же mediaId — «уже скачано», чужой — нужен суффикс. */
-    fun ownerOf(path: String): String? = map.entries.firstOrNull { it.value.path == path && File(it.value.path).isFile }?.key
+    fun ownerOf(path: String): String? = synchronized(lock) {
+        val e = map.entries.firstOrNull { it.value.path == path } ?: return null
+        if (File(e.value.path).isFile) e.key else { map.remove(e.key); saveLocked(); null }
+    }
 
     /** Тесты: перечитать с диска. */
-    internal fun reload() {
+    internal fun reload() = synchronized(lock) {
         map = load()
     }
 }

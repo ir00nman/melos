@@ -26,12 +26,14 @@ class PcmEqualizer(private val rate: Int, private val channels: Int) {
             var f = 20.0
             while (f <= 20000.0) {
                 val w = 2 * PI * f / rate
+                val cw = cos(w); val sw = sin(w)
+                val c2w = cos(2 * w); val s2w = sin(2 * w)
                 var db = 0.0
                 for (c in coefs) {
                     // |H(e^jw)|² биквада
                     val b0 = c.b0.toDouble(); val b1 = c.b1.toDouble(); val b2 = c.b2.toDouble(); val a1 = c.a1.toDouble(); val a2 = c.a2.toDouble()
-                    val nr = b0 + b1 * cos(w) + b2 * cos(2 * w); val ni = -(b1 * sin(w) + b2 * sin(2 * w))
-                    val dr = 1 + a1 * cos(w) + a2 * cos(2 * w); val di = -(a1 * sin(w) + a2 * sin(2 * w))
+                    val nr = b0 + b1 * cw + b2 * c2w; val ni = -(b1 * sw + b2 * s2w)
+                    val dr = 1 + a1 * cw + a2 * c2w; val di = -(a1 * sw + a2 * s2w)
                     db += 10 * log10((nr * nr + ni * ni) / (dr * dr + di * di))
                 }
                 best = maxOf(best, db)
@@ -45,9 +47,12 @@ class PcmEqualizer(private val rate: Int, private val channels: Int) {
     private class Params(val gain: Float, val coefs: Array<Coef?>, val bypass: Boolean)
 
     @Volatile private var params = Params(1f, arrayOfNulls(FREQS.size), true)
-    // состояние фильтров (Transposed Direct Form II): [полоса][канал] → z1, z2
+    @Volatile private var needReset = false
+    // состояние фильтров (Transposed Direct Form II): [полоса][канал] → z1, z2; мутируется только на аудиопотоке
     private val z1 = Array(FREQS.size) { FloatArray(channels) }
     private val z2 = Array(FREQS.size) { FloatArray(channels) }
+
+    fun reset() { needReset = true }
 
     fun set(enabled: Boolean, preampDb: Float, gainsDb: List<Float>) {
         val coefs = arrayOfNulls<Coef>(FREQS.size)
@@ -66,7 +71,7 @@ class PcmEqualizer(private val rate: Int, private val channels: Int) {
         }
         val gain = if (enabled) 10f.pow(preampDb / 20f) else 1f
         val bypass = !enabled || (!any && abs(preampDb) < 0.05f)
-        if (bypass) for (b in FREQS.indices) { z1[b].fill(0f); z2[b].fill(0f) }
+        if (bypass) needReset = true
         params = Params(gain, coefs, bypass)
     }
 
@@ -74,8 +79,13 @@ class PcmEqualizer(private val rate: Int, private val channels: Int) {
 
     /** interleaved float, на месте; выход может быть > 1 — пики снимает [Limiter] дальше по тракту (без искажения формы). */
     fun process(pcm: FloatArray, frames: Int) {
+        if (needReset) {
+            needReset = false
+            for (b in FREQS.indices) { z1[b].fill(0f); z2[b].fill(0f) }
+        }
         val p = params
         if (p.bypass) return
+        for (b in FREQS.indices) if (p.coefs[b] == null) { z1[b].fill(0f); z2[b].fill(0f) }
         for (i in 0 until frames) for (ch in 0 until channels) {
             val idx = i * channels + ch
             var x = pcm[idx] * p.gain

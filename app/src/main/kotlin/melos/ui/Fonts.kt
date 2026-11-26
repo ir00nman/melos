@@ -11,21 +11,22 @@ object Fonts {
     private const val DIR = "melos/fonts"
 
     private fun file(name: String): File? = runCatching {
-        // 1) classpath (упакованный jar); 2) каталог ресурсов compose-запуска (:app:run);
-        // 3) рядом с jar — build/resources/main; после — кеш во tmp
-        val srcs = buildList {
-            Fonts::class.java.getResourceAsStream("$DIR/$name")?.let { add("stream" to it) }
-            System.getProperty("compose.application.resources.dir")?.let { add("file" to File(it, "$DIR/$name")) }
-            runCatching {
-                // build/libs/app.jar → build/resources/main
-                File(Fonts::class.java.protectionDomain.codeSource.location.toURI()).takeIf { it.isFile }
-                    ?.let { add("file" to File(it.parentFile.parentFile, "resources/main/$DIR/$name")) }
-            }
-        }
         val f = File(File(System.getProperty("java.io.tmpdir"), "melos-fonts").apply { mkdirs() }, name)
-        if (!f.isFile || f.length() == 0L) for ((kind, s) in srcs) when (kind) {
-            "stream" -> (s as java.io.InputStream).use { i -> f.outputStream().use { i.copyTo(it) } }
-            else -> (s as File).takeIf { it.isFile }?.copyTo(f, overwrite = true) ?: continue
+        if (!f.isFile || f.length() == 0L) {
+            // 1) classpath (упакованный jar); 2) каталог ресурсов compose-запуска (:app:run); 3) рядом с jar
+            val copied = Fonts::class.java.getResourceAsStream("/$DIR/$name")?.use { i ->
+                f.outputStream().use { i.copyTo(it) }; true
+            } ?: false
+            if (!copied) {
+                val candidates = buildList {
+                    System.getProperty("compose.application.resources.dir")?.let { add(File(it, "$DIR/$name")) }
+                    runCatching {
+                        File(Fonts::class.java.protectionDomain.codeSource.location.toURI()).takeIf { it.isFile }
+                            ?.let { add(File(it.parentFile.parentFile, "resources/main/$DIR/$name")) }
+                    }
+                }
+                for (src in candidates) if (src.isFile) { src.copyTo(f, overwrite = true); break }
+            }
         }
         f
     }.getOrNull()?.takeIf { it.isFile && it.length() > 0L }

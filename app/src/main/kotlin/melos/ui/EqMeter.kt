@@ -3,7 +3,6 @@ package melos.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.withFrameNanos
 import melos.player.Player
 import melos.player.Status
 import kotlin.math.ln
@@ -27,23 +26,26 @@ object EqMeter {
 
     /** Полоса Analyzer, где лежит центральная частота VLC: край полосы b — 43 Гц · 2^(9b/24). */
     private val bandIndex = IntArray(10) { i ->
-        val f = melos.player.VlcEngine.bands.getOrNull(i)?.toFloat() ?: (31.25f * Math.pow(2.0, i.toDouble()).toFloat())
+        val f = melos.player.VlcEngine.bands.getOrNull(i) ?: (31.25f * Math.pow(2.0, i.toDouble()).toFloat())
         if (f <= 43f) 0
         else (24f * (ln(f / 43f) / ln(2f)) / 9f - 0.5f).roundToInt().coerceIn(0, melos.player.Analyzer.BANDS - 1)
     }
 
-    /** 0..1 — доля шкалы (−60…+12 дБ) для полосы i. */
-    @Composable
-    fun level(i: Int): Float = levels[i].value
+    /** 0..1 — доля шкалы (−60…+12 дБ) для полосы i. Читается внутри Canvas (фаза Draw — без рекомпозиции). */
+    fun level(i: Int): Float = levels[i].floatValue
 
     /** 0..1 — вершина полосы с медленным спадом. */
-    @Composable
-    fun peak(i: Int): Float = peaks[i].value
+    fun peak(i: Int): Float = peaks[i].floatValue
 
     /** Драйвер живёт только пока открыта панель EQ — закрыта панель, нет и нагрузки. */
     @Composable
     fun Driver() {
-        LaunchedEffect(Unit) { while (true) withFrameNanos { tick(it) } }
+        LaunchedEffect(Unit) {
+            while (true) {
+                if (AppWindowState.visible) tick(System.nanoTime())
+                kotlinx.coroutines.delay(33)
+            }
+        }
     }
 
     private fun tick(nanos: Long) {

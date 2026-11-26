@@ -1,0 +1,349 @@
+use crate::core::{atomic_write_bytes, now_ms, sha_hex, PageCache, HTTP, PATHS, RUNTIME};
+use crate::ui::theme::lerp_c;
+use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+use image::imageops::FilterType;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct DecodedEntry {
+    key: String,
+    image: Option<ColorImage>,
+    palette: Option<Vec<Color32>>,
+}
+
+static WRITES: AtomicUsize = AtomicUsize::new(0);
+
+pub struct ImageCache {
+    textures: HashMap<String, TextureHandle>,
+    lru: VecDeque<String>,
+    failed_at: HashMap<String, i64>,
+    palettes: HashMap<String, Vec<Color32>>,
+    palette_lru: VecDeque<String>,
+    in_flight: HashSet<String>,
+    ready: Arc<Mutex<Vec<DecodedEntry>>>,
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        Self {
+            textures: HashMap::new(),
+            lru: VecDeque::new(),
+            failed_at: HashMap::new(),
+            palettes: HashMap::new(),
+            palette_lru: VecDeque::new(),
+            in_flight: HashSet::new(),
+            ready: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &Context) -> bool {
+        let items: Vec<DecodedEntry> = {
+            let mut g = self.ready.lock();
+            if g.is_empty() {
+                return false;
+            }
+            std::mem::take(&mut *g)
+        };
+        let now = now_ms();
+        for item in items {
+            self.in_flight.remove(&item.key);
+            if let Some(pal) = item.palette {
+                let url = item
+                    .key
+                    .rsplit_once('@')
+                    .map(|(u, _)| u)
+                    .unwrap_or(&item.key)
+                    .to_string();
+                let existed = self.palettes.insert(url.clone(), pal).is_some();
+                if !existed {
+                    self.palette_lru.push_back(url);
+                    while self.palette_lru.len() > 128 {
+                        if let Some(old) = self.palette_lru.pop_front() {
+                            self.palettes.remove(&old);
+                        }
+                    }
+                }
+            }
+            if let Some(img) = item.image {
+                self.failed_at.remove(&item.key);
+                let handle = ctx.load_texture(&item.key, img, TextureOptions::LINEAR);
+                let existed = self.textures.insert(item.key.clone(), handle).is_some();
+                if !existed {
+                    self.lru.push_back(item.key);
+                    while self.lru.len() > 72 {
+                        if let Some(old) = self.lru.pop_front() {
+                            self.textures.remove(&old);
+                        }
+                    }
+                }
+            } else {
+                // Повторная попытка загрузки обложки через 15 секунд (вместо вечного кэша ошибки)
+                self.failed_at.insert(item.key, now);
+                if self.failed_at.len() > 256 {
+                    self.failed_at.retain(|_, &mut t| now - t < 15_000);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn get_cover(&mut self, ctx: &Context, url: &str, max_px: u32) -> Option<TextureHandle> {
+        let bucket = if max_px <= 96 { 96 } else { 256 };
+        let key = format!("{url}@{bucket}");
+        if let Some(tex) = self.textures.get(&key) {
+            if self.lru.back().map(String::as_str) != Some(key.as_str()) {
+                if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                    if let Some(k) = self.lru.remove(pos) {
+                        self.lru.push_back(k);
+                    }
+                }
+            }
+            return Some(tex.clone());
+        }
+        if let Some(&t) = self.failed_at.get(&key) {
+            if now_ms() - t < 15_000 {
+                return None;
+            }
+            self.failed_at.remove(&key);
+        }
+        if self.in_flight.insert(key.clone()) {
+            let url_s = url.to_string();
+            let ready = self.ready.clone();
+            let ctx_c = ctx.clone();
+            let want_meta = bucket >= 240 && !self.palettes.contains_key(url);
+            RUNTIME.spawn(async move {
+                let bytes = fetch_bytes(&url_s).await;
+                let key_err = key.clone();
+                let entry = tokio::task::spawn_blocking(move || {
+                    let Some(b) = bytes else {
+                        return DecodedEntry {
+                            key,
+                            image: None,
+                            palette: None,
+                        };
+                    };
+                    decode_cover(&key, &b, bucket, want_meta)
+                })
+                .await
+                .unwrap_or(DecodedEntry {
+                    key: key_err,
+                    image: None,
+                    palette: None,
+                });
+                ready.lock().push(entry);
+                ctx_c.request_repaint();
+            });
+        }
+        None
+    }
+
+    pub fn request_palette(&mut self, ctx: &Context, url: &str) {
+        if self.palettes.contains_key(url) {
+            return;
+        }
+        let _ = self.get_cover(ctx, url, 240);
+    }
+
+    pub fn palette_of(&self, url: &str) -> Option<&Vec<Color32>> {
+        self.palettes.get(url)
+    }
+
+    /// Загружает картинку без квадратной обрезки (например, широкую капчу VK).
+    pub fn get_raw(&mut self, ctx: &Context, url: &str) -> Option<TextureHandle> {
+        let key = format!("{url}@raw");
+        if let Some(tex) = self.textures.get(&key) {
+            return Some(tex.clone());
+        }
+        if let Some(&t) = self.failed_at.get(&key) {
+            if now_ms() - t < 15_000 {
+                return None;
+            }
+            self.failed_at.remove(&key);
+        }
+        if self.in_flight.insert(key.clone()) {
+            let url_s = url.to_string();
+            let ready = self.ready.clone();
+            let ctx_c = ctx.clone();
+            RUNTIME.spawn(async move {
+                let bytes = fetch_bytes(&url_s).await;
+                let key_err = key.clone();
+                let entry = tokio::task::spawn_blocking(move || {
+                    let Some(b) = bytes else {
+                        return DecodedEntry { key, image: None, palette: None };
+                    };
+                    let Ok(dyn_img) = image::load_from_memory(&b) else {
+                        return DecodedEntry { key, image: None, palette: None };
+                    };
+                    let rgba = dyn_img.to_rgba8();
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    );
+                    DecodedEntry { key, image: Some(img), palette: None }
+                })
+                .await
+                .unwrap_or(DecodedEntry { key: key_err, image: None, palette: None });
+                ready.lock().push(entry);
+                ctx_c.request_repaint();
+            });
+        }
+        None
+    }
+}
+
+async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+    if let Some(path_str) = url.strip_prefix("file://") {
+        let p = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from(path_str));
+        return fs::read(p).ok();
+    }
+    let disk = PATHS.covers_dir().join(sha_hex(url));
+    if disk.is_file() {
+        if let Ok(b) = fs::read(&disk) {
+            if !b.is_empty() {
+                return Some(b);
+            }
+        }
+    }
+    let resp = HTTP
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 Melos")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?.to_vec();
+    if !bytes.is_empty() {
+        let _ = atomic_write_bytes(&disk, &bytes);
+        if WRITES.fetch_add(1, Ordering::Relaxed) % 40 == 0 {
+            PageCache::trim();
+        }
+    }
+    Some(bytes)
+}
+
+fn decode_cover(key: &str, bytes: &[u8], max_px: u32, with_meta: bool) -> DecodedEntry {
+    let Ok(dyn_img) = image::load_from_memory(bytes) else {
+        return DecodedEntry {
+            key: key.to_string(),
+            image: None,
+            palette: None,
+        };
+    };
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 {
+        return DecodedEntry {
+            key: key.to_string(),
+            image: None,
+            palette: None,
+        };
+    }
+    // Center-crop square for consistent cover display
+    let side = w.min(h);
+    let cropped = dyn_img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let resized = if side > max_px {
+        cropped.resize_exact(max_px, max_px, FilterType::Triangle)
+    } else {
+        cropped.clone()
+    };
+    let rgba = resized.to_rgba8();
+    let img = ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+
+    let palette = if with_meta {
+        let small = cropped.resize_exact(32, 32, FilterType::Triangle).to_rgba8();
+        let mut pixels = Vec::with_capacity(32 * 32);
+        for px in small.pixels() {
+            pixels.push(Color32::from_rgb(px[0], px[1], px[2]));
+        }
+        Some(extract_palette(&pixels))
+    } else {
+        None
+    };
+
+    DecodedEntry {
+        key: key.to_string(),
+        image: Some(img),
+        palette,
+    }
+}
+
+/// 24-hue bucket palette extractor (1-to-1 with Kotlin Images.paletteOf).
+fn extract_palette(px: &[Color32]) -> Vec<Color32> {
+    let mut buckets = [0.0f32; 24];
+    let mut sum_r = [0.0f32; 24];
+    let mut sum_g = [0.0f32; 24];
+    let mut sum_b = [0.0f32; 24];
+    for &c in px {
+        let r = c.r() as f32 / 255.0;
+        let g = c.g() as f32 / 255.0;
+        let b = c.b() as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let sat = if max <= 0.0 { 0.0 } else { (max - min) / max };
+        if sat < 0.22 || max < 0.16 {
+            continue;
+        }
+        let d = (max - min).max(1e-6);
+        let hue = if (max - r).abs() < 1e-6 {
+            (((g - b) / d) + 6.0) % 6.0
+        } else if (max - g).abs() < 1e-6 {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        } / 6.0;
+        let k = ((hue * 24.0) as usize).min(23);
+        let w = sat * sat * max;
+        buckets[k] += w;
+        sum_r[k] += r * w;
+        sum_g[k] += g * w;
+        sum_b[k] += b * w;
+    }
+    let mut order: Vec<usize> = (0..24).collect();
+    order.sort_by(|&a, &b| buckets[b].partial_cmp(&buckets[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut picked: Vec<usize> = Vec::new();
+    for k in order {
+        if buckets[k] < 0.6 || picked.len() == 3 {
+            break;
+        }
+        if picked.iter().all(|&p| {
+            let d = p.abs_diff(k);
+            d.min(24 - d) >= 3
+        }) {
+            picked.push(k);
+        }
+    }
+    let mut colors: Vec<Color32> = picked
+        .into_iter()
+        .map(|k| {
+            Color32::from_rgb(
+                ((sum_r[k] / buckets[k]).clamp(0.0, 1.0) * 255.0) as u8,
+                ((sum_g[k] / buckets[k]).clamp(0.0, 1.0) * 255.0) as u8,
+                ((sum_b[k] / buckets[k]).clamp(0.0, 1.0) * 255.0) as u8,
+            )
+        })
+        .collect();
+    if colors.is_empty() {
+        return colors;
+    }
+    let first = colors[0];
+    let extras = [
+        Color32::from_rgb(0x7C, 0x8C, 0xFF),
+        Color32::from_rgb(0xFF, 0x7C, 0xB8),
+    ];
+    let mut idx = 0;
+    while colors.len() < 3 {
+        colors.push(lerp_c(first, extras[idx % 2], 0.45));
+        idx += 1;
+    }
+    colors
+}

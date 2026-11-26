@@ -1,5 +1,9 @@
 package melos.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import melos.player.Analyzer
@@ -28,17 +32,22 @@ object BrainBus {
     data object Heart : Ev
 
     val events = ConcurrentLinkedQueue<Ev>()
-    fun wave(s: Float = 1f) { events += Wave(s) }
-    fun say(text: String) { events += Say(text) }
-    fun flash(c: Color) { events += Flash(c) }
-    fun shake() { events += React("error") }
-    fun react(kind: String) { events += React(kind) }
-    fun tick() { events += Tick }
-    fun typed() { events += Typed }
+    private fun post(e: Ev) {
+        if (!Look.brain) return                                        // без мозга очередь никто не читает — не копим бесконечно
+        events += e
+        while (events.size > 32) events.poll()
+    }
+    fun wave(s: Float = 1f) = post(Wave(s))
+    fun say(text: String) = post(Say(text))
+    fun flash(c: Color) = post(Flash(c))
+    fun shake() = post(React("error"))
+    fun react(kind: String) = post(React(kind))
+    fun tick() = post(Tick)
+    fun typed() = post(Typed)
     /** Сеть «подключается» к месту последнего клика (трек, карточка) и выкачивает его пакетами. */
-    fun absorb() { events += Absorb }
+    fun absorb() = post(Absorb)
     /** Лайк: сердце из точек собирается в ядре и рассыпается искрами. */
-    fun heart() { events += Heart }
+    fun heart() = post(Heart)
 }
 
 // «Звёздная сеть» Chrome crawler (art/art-net.js), перенесённая один в один: та же модель (генератор и зерно —
@@ -81,7 +90,7 @@ object Net {
     class Adj(val to: Int, val e: Edge, val len: Float)
     class Walker(var from: Int, var to: Int, var e: Edge, var len: Float, var t: Float)
     class Star(val x: Float, val y: Float, val r: Float, val tw: Float, val ph: Float, val base: Float, val tint: Boolean, val appear: Float) { var spark = false }
-    class Say(val start: Long, val dots: List<FloatArray>, val outEnd: Float)   // точка: x, y (px холста), d0, d1, arc
+    class Say(val start: Long, val dots: List<FloatArray>, val outEnd: Float, val text: String = "", val originCx: Float = 0f, val originCy: Float = 0f)   // точка: x, y (px холста), d0, d1, arc
     class Grab(var x: Float, var y: Float, val down: Long) { var active = false; var nodes: List<Int>? = null; var releasedAt = 0L }
     class Listen(val start: Long, var node: Int = -1, val x: Float?)
     class Absorb(val start: Long, val x: Float, val y: Float) { var links: List<Int>? = null }
@@ -110,7 +119,18 @@ object Net {
 
     val nodes = mutableListOf<Node>()
     val edges: List<Edge>
-    val pts = mutableListOf<Pt>()
+    val ptCount: Int
+    val ptX: FloatArray
+    val ptY: FloatArray
+    val ptZ: FloatArray
+    val ptW: FloatArray
+    val ptT: FloatArray
+    val ptR: FloatArray
+    val ptJ: FloatArray
+    val ptAppear: FloatArray
+    val ptEdgeIdx: IntArray
+    val ptCore: BooleanArray
+    val ptEdgeOut: BooleanArray
     val adj: List<MutableList<Adj>>
     val stars: List<Star>
 
@@ -150,6 +170,7 @@ object Net {
         edges = map.values.toList()
         edges.forEachIndexed { k, e -> e.idx = k; e.cls = if (e.b == hub) 3 else if (e.b < 12) 0 else if (e.a >= 12) 1 else 2 }
 
+        val pts = ArrayList<Pt>(6200)
         for (e in edges) {
             val A = nodes[e.a]; val B = nodes[e.b]; val len = dist(A, B); val steps = max(10, (len * 80).roundToInt())
             for (s in 0..steps) {
@@ -204,6 +225,22 @@ object Net {
         nodes.forEachIndexed { i, n -> n.appear = T[i] / end * 0.94f }
         val H = dijkstra(hub)                                          // импульсы «от ядра наружу»
         for (e in edges) e.out = (if (H[e.a].isInfinite()) 0f else H[e.a]) <= (if (H[e.b].isInfinite()) 0f else H[e.b])
+        // Упаковываем точки в плоские примитивные массивы (SoA): без обхода ~4000 объектов в куче на каждом кадре
+        ptCount = pts.size
+        ptX = FloatArray(ptCount); ptY = FloatArray(ptCount); ptZ = FloatArray(ptCount)
+        ptW = FloatArray(ptCount); ptT = FloatArray(ptCount); ptR = FloatArray(ptCount)
+        ptJ = FloatArray(ptCount); ptAppear = FloatArray(ptCount)
+        ptEdgeIdx = IntArray(ptCount) { -1 }
+        ptCore = BooleanArray(ptCount); ptEdgeOut = BooleanArray(ptCount)
+        for (i in 0 until ptCount) {
+            val p = pts[i]
+            ptX[i] = p.x; ptY[i] = p.y; ptZ[i] = p.z
+            ptW[i] = p.w; ptT[i] = p.t; ptR[i] = p.r
+            ptJ[i] = p.j; ptAppear[i] = p.appear
+            val e = p.edge
+            if (e != null) { ptEdgeIdx[i] = e.idx; ptEdgeOut[i] = e.out }
+            ptCore[i] = p.core
+        }
         adj = nodes.map { mutableListOf<Adj>() }
         edges.forEachIndexed { k, e -> adj[e.a] += Adj(e.b, e, lens[k]); adj[e.b] += Adj(e.a, e, lens[k]) }
         nodes.forEachIndexed { i, n ->
@@ -213,11 +250,12 @@ object Net {
         }
         val sr = rng(777)
         stars = List(160) { Star(sr(), sr(), 0.5f + sr().pow(2.4f) * 1.5f, 0.6f + sr() * 1.8f, sr() * 6.28f, 0.25f + sr() * 0.5f, sr() < 0.18f, sr() * 0.9f) }
-        stars.filter { it.r > 1.3f }.take(11).forEach { it.spark = true }
+        stars.filter { it.r > 1.3f }.take(12).forEach { it.spark = true }
     }
 
     var startAt = System.currentTimeMillis()
     var angle = 0.6f; var last = 0L
+    var starDrift = 0f     // сдвиг звёздного поля: копится отдельно от angle и сворачивается по 1.0 (x звезды берётся по модулю 1) — без скачка при сворачивании angle
     var pulseClock = 0f; var blinkClock = 0f
     val mood = floatArrayOf(1f, 0.35f, 1f, 1f, 1f, 0f, 0f, 0f)        // spin pulse heads dir core blink tint walk
     var tintColor = Color(0xFFEF5350)
@@ -228,13 +266,30 @@ object Net {
     val listens = mutableListOf<Listen>()
     var typedAt = -1_000_000L; var lastListenAt = 0L
     var activeAt = System.currentTimeMillis(); var sleep = 0f
-    var grab: Grab? = null; var leanX = 0f; var leanY = 0f
-    var say: Say? = null; var pendingSay: String? = null
+    var grab by mutableStateOf<Grab?>(null); var leanX = 0f; var leanY = 0f
+    // Единый синхронный тик от PulseDriver: ноль рассинхронизированных циклов и двойных перерисовок
+    var frame by mutableLongStateOf(0L)
+    var subFrame by mutableLongStateOf(0L)
+    var say: Say? = null; var pendingSay: String? = null; var saySize = Offset.Zero
     var absorb: Absorb? = null; var thinkUntil = 0L; var spawnFrom = listOf<Int>()
     var pokeAt = -1_000_000L; var pokeSeed = 0
     var errorAt = -1_000_000L; var lastBeatWave = 0L
+    var lastKickSeen = 0L; var shockAt = 0L; var shockPower = 0f             // ударная волна от центра: редкая, только на сильную бочку
     val walkers = mutableListOf<Walker>()
-    val edgeWalk = HashMap<Edge, MutableList<FloatArray>>()
+    // Плоская таблица «огоньков» по индексу ребра (до 4 на ребро): 0 HashMap, 0 JVM_IHashCode, 0 аллокаций на кадр
+    val edgeWalkCnt = IntArray(edges.size)
+    val edgeWalkPos = FloatArray(edges.size * 4)
+    val edgeWalkDir = FloatArray(edges.size * 4)
+    var edgeWalkTotal = 0
+    fun clearEdgeWalk() { if (edgeWalkTotal > 0) { edgeWalkCnt.fill(0); edgeWalkTotal = 0 } }
+    fun addEdgeWalk(eIdx: Int, pos: Float, dir: Float) {
+        val c = edgeWalkCnt[eIdx]
+        if (c < 4) {
+            val o = (eIdx shl 2) + c
+            edgeWalkPos[o] = pos; edgeWalkDir[o] = dir
+            edgeWalkCnt[eIdx] = c + 1; edgeWalkTotal++
+        }
+    }
     var dim = 1f
     var origin = Offset.Zero                                              // левый верх холста в окне
     var lastStatus: melos.player.Status? = null
@@ -244,7 +299,7 @@ object Net {
     var rewireAt = 0L; var rewireFront = 0f; var lastTrack: String? = null  // «перепрошивка» при смене трека
     var heartAt = 0L; var heartBurst = false                                // сердце из точек на лайк
     var scrubAt = 0L; var scrubDir = 0f; var lastTime = 0L; var lastTimeAt = 0L; var wasPlaying = false
-    var lastDropAt = 0L; var dropKickAt = 0L                                 // дроп: момент последнего «взрыва»
+    var lastDropAt = 0L; var lastDropSeq = 0L; var dropKickAt = 0L          // дроп: момент последнего «взрыва»
     // поза под форму песни: поворот и наклон, к которым сеть плавно тянется (смена части, фраза, сильная доля)
     var yaw = 0f; var yawTo = 0f; var yawDir = 1f
     // пауза/пуск: restP — прогресс «покоя» 0..1 по времени (ease in-out считается в Brain): лёгкое сжатие и затухание
@@ -345,6 +400,12 @@ val DOT_FONT: Map<Char, Pair<Int, List<IntArray>>> by lazy {
         '«' to "00000 00101 01010 10100 01010 00101 00000", '»' to "00000 10100 01010 00101 01010 10100 00000",
         '(' to "00010 00100 01000 01000 01000 00100 00010", ')' to "01000 00100 00010 00010 00010 00100 01000",
         '/' to "00001 00010 00010 00100 01000 01000 10000", '&' to "01100 10010 10100 01000 10101 10010 01101",
+        '+' to "00000 00100 00100 11111 00100 00100 00000", '#' to "01010 01010 11111 01010 11111 01010 01010",
+        '*' to "00000 10101 01110 11111 01110 10101 00000", '[' to "01110 01000 01000 01000 01000 01000 01110",
+        ']' to "01110 00010 00010 00010 00010 00010 01110", '_' to "00000 00000 00000 00000 00000 00000 11111",
+        '$' to "00100 01111 10100 01110 00101 11110 00100", '%' to "11001 11010 00100 01000 10011 00011 00000",
+        '@' to "01110 10001 10111 10101 10110 10000 01110", '~' to "00000 00000 01001 10110 00000 00000 00000",
+        '№' to "10100 11111 10111 10100 10111 10100 00000",
     )
     mapOf('A' to 'А', 'B' to 'В', 'C' to 'С', 'E' to 'Е', 'H' to 'Н', 'K' to 'К', 'M' to 'М', 'O' to 'О', 'P' to 'Р', 'T' to 'Т', 'X' to 'Х')
         .forEach { (l, c) -> src[l] = src.getValue(c) }

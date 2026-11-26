@@ -30,6 +30,12 @@ enum class Sheet { SETTINGS, EQ, PLUGINS }
 
 const val MELOS_SECTION = "melos"
 
+/** Состояние окна приложения: при сворачивании/скрытии фоновые Canvas-циклы засыпают в 0% CPU. */
+object AppWindowState {
+    @Volatile var visible: Boolean = true
+    @Volatile var focused: Boolean = true
+}
+
 // История переходов как в браузере: «назад» уходит в forward, новый переход вперёд её сбрасывает.
 object Nav {
     val stack = mutableStateListOf<Screen>(Screen.Home)
@@ -65,6 +71,7 @@ object Nav {
     var sheet by mutableStateOf<Sheet?>(null)
     var loginFor by mutableStateOf<String?>(null)        // id сервиса, для которого открыт вход
     var palette by mutableStateOf(false)                 // быстрая палитра команд ⌘K
+    var sideDrawer by mutableStateOf(false)              // выдвижная правая панель на узком окне (< 980 dp)
 }
 
 
@@ -87,22 +94,34 @@ fun globalKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
     if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return false
     val mod = e.isMetaPressed || e.isCtrlPressed
     val typing = typingFields.isNotEmpty()
+    // Клавиши перемотки, переключения трека, паузы и сами модификаторы не выводят из иммерсивного режима
+    val keepImmersion = (!typing && (e.key == Key.DirectionLeft || e.key == Key.DirectionRight || e.key == Key.Spacebar)) ||
+        e.key == Key.MetaLeft || e.key == Key.MetaRight ||
+        e.key == Key.CtrlLeft || e.key == Key.CtrlRight ||
+        e.key == Key.ShiftLeft || e.key == Key.ShiftRight ||
+        e.key == Key.AltLeft || e.key == Key.AltRight
+    if (!keepImmersion) Immersion.wake()
     return when {
         mod && e.key == Key.K -> { Nav.palette = true; true }               // быстрая палитра команд
         mod && e.key == Key.F -> { if (ListFilter.available) ListFilter.requestFocus() else Nav.go(Screen.Search()); true }
         mod && e.key == Key.LeftBracket -> { Nav.back(); true }             // ⌘[ / ⌘] — как в браузере
         mod && e.key == Key.RightBracket -> { Nav.forward(); true }
-        mod && e.key == Key.DirectionRight -> { melos.player.Player.next(); true }
-        mod && e.key == Key.DirectionLeft -> { melos.player.Player.prev(); true }
         e.key == Key.Escape -> {
+            val wasImmersed = Immersion.depth > 0.12f || Immersion.locked
+            Immersion.wake(force = true)
             when {
-                Nav.palette -> Nav.palette = false
-                Nav.sheet != null -> Nav.sheet = null
-                ListFilter.focused && ListFilter.text.isNotEmpty() -> ListFilter.clear?.invoke()
-                else -> Nav.back()
-            }; true
+                Nav.palette -> { Nav.palette = false; true }
+                Nav.sheet != null || Nav.loginFor != null -> { Nav.sheet = null; Nav.loginFor = null; true }
+                Nav.sideDrawer -> { Nav.sideDrawer = false; true }
+                ListFilter.focused && ListFilter.text.isNotEmpty() -> { ListFilter.clear?.invoke(); true }
+                wasImmersed -> true
+                Nav.canBack -> { Nav.back(); true }
+                else -> false
+            }
         }
         typing -> false
+        mod && e.key == Key.DirectionRight -> { melos.player.Player.next(); true }
+        mod && e.key == Key.DirectionLeft -> { melos.player.Player.prev(); true }
         e.key == Key.Spacebar -> { melos.player.Player.toggle(); true }          // при любой открытой панели или меню
         e.key == Key.DirectionRight -> { melos.player.Player.seekBy(5000); true }
         e.key == Key.DirectionLeft -> { melos.player.Player.seekBy(-5000); true }

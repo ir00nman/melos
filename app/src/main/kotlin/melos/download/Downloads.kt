@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -45,94 +46,121 @@ object Downloads {
             runCatching { (melos.host.Services.byId("local")?.murglar as? melos.builtin.local.LocalMurglar)?.invalidate() }   // новая папка должна попасть в скан
         }
 
-    private fun set(id: String, s: State) { _states.value = _states.value + (id to s) }
+    private val targetLock = Any()
+    private val inFlightPaths = HashSet<String>()
+    private val winReserved = setOf("CON", "PRN", "AUX", "NUL") + (1..9).flatMap { listOf("COM$it", "LPT$it") }
 
-    /** Сохранить на устройство: в папку [to] (её же запоминаем как папку загрузок) или в текущую. */
+    private fun set(id: String, s: State) { _states.update { it + (id to s) } }
+
+    /** Сохранить на устройство: треки в папку [to] (её же запоминаем), субтитры в подпапку lyrics/. */
     fun download(tracks: List<BaseTrack>, to: File? = null) {
         if (to != null) folder = to
-        tracks.forEach(::download)
+        val dir = to ?: folder
+        tracks.forEach { download(it, dir) }
     }
 
-    fun download(track: BaseTrack) {
+    fun download(track: BaseTrack, to: File? = null) {
         if (_states.value[track.mediaId] is State.Running) return
-        // тот же трек уже лежит на диске — не качаем повторно
+        val dir = to ?: folder
+        // тот же трек уже лежит в этой папке — не качаем повторно
         DownloadIndex.get(track.mediaId)?.let {
-            set(track.mediaId, State.Done(File(it.path)))
-            Toasts.shortNotify("«${track.title}» уже скачан")
-            return
+            if (File(it.path).parentFile == dir) {
+                set(track.mediaId, State.Done(File(it.path)))
+                Toasts.shortNotify("«${track.title}» уже скачан")
+                return
+            }
         }
         set(track.mediaId, State.Running(0f))
         scope.launch {
             gate.withPermit {
-                runCatching { fetch(track) }
-                    .onSuccess { set(track.mediaId, State.Done(it)); Toasts.shortNotify("Скачано: ${track.title}") }
-                    .onFailure {
-                        Log.e("Downloads", track.tag, it)
-                        set(track.mediaId, State.Failed(it.message ?: "ошибка"))
-                        Toasts.error("Не скачалось «${track.title}»: ${it.message}")
-                    }
+                try {
+                    val out = fetch(track, dir)
+                    set(track.mediaId, State.Done(out))
+                    Toasts.shortNotify("Скачано: ${track.title}")
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    _states.update { it - track.mediaId }
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e("Downloads", track.tag, e)
+                    set(track.mediaId, State.Failed(e.message ?: "ошибка"))
+                    Toasts.error("Не скачалось «${track.title}»: ${e.message}")
+                }
             }
         }
     }
 
-    private fun clean(s: String) = s.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").trim().trimEnd('.').ifEmpty { "_" }.take(120)
+    private fun clean(s: String): String {
+        val base = s.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").take(120).trim().trimEnd('.').ifEmpty { "_" }
+        return if (base.uppercase() in winReserved) "_$base" else base
+    }
 
-    private fun target(track: BaseTrack, ext: String): File = targetFile(folder, clean(
+    private fun cleanExt(ext: String?): String =
+        ext?.filter { it.isLetterOrDigit() }?.lowercase()?.take(10)?.ifEmpty { null } ?: "mp3"
+
+    private fun target(track: BaseTrack, ext: String, dir: File): File = targetFile(dir, clean(
         listOfNotNull(track.artists.ifBlank { null }, track.fullTitle).joinToString(" - ")), ext, track.mediaId)
 
     /** Имя без коллизий: свой mediaId — то же имя, чужой файл (или не из индекса) — суффикс « (2)». */
     internal fun targetFile(folder: File, base: String, ext: String, mediaId: String): File {
         var f = File(folder, "$base.$ext")
         var i = 2
-        while (f.exists() && DownloadIndex.ownerOf(f.path) != mediaId) {
+        while ((f.exists() && DownloadIndex.ownerOf(f.path) != mediaId) || f.path in inFlightPaths) {
             f = File(folder, "$base ($i).$ext"); i++
         }
         return f
     }
 
-    private suspend fun fetch(track: BaseTrack): File {
+    private suspend fun fetch(track: BaseTrack, dir: File): File {
         val (url, srcExt) = Player.resolveWithExt(track, forDownload = true)
         if (url.contains(".m3u8")) error("сервис отдаёт только HLS-поток")
-        val ext = when {
-            url.startsWith("file:") -> File(URI(url)).extension
-            else -> srcExt ?: "mp3"                                       // расширение — того источника, что реально пришёл
+        val ext = cleanExt(if (url.startsWith("file:")) File(URI(url)).extension else srcExt)
+        val out = synchronized(targetLock) {
+            target(track, ext, dir).also { it.parentFile?.mkdirs(); inFlightPaths += it.path }
         }
-        val out = target(track, ext).apply { parentFile.mkdirs() }
         val tmp = File(out.parentFile, out.name + ".part")
-        if (url.startsWith("file:")) File(URI(url)).copyTo(tmp, overwrite = true)
-        else {
-            val resp = http.send(HttpRequest.newBuilder(URI(url)).header("User-Agent", "Mozilla/5.0 Melos").build(), HttpResponse.BodyHandlers.ofInputStream())
-            check(resp.statusCode() in 200..299) { "HTTP ${resp.statusCode()}" }
-            val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
-            resp.body().use { input ->
-                tmp.outputStream().use { o ->
-                    val buf = ByteArray(64 * 1024); var done = 0L; var n: Int
-                    while (input.read(buf).also { n = it } >= 0) {
-                        o.write(buf, 0, n); done += n
-                        if (total > 0) set(track.mediaId, State.Running(done.toFloat() / total))
+        try {
+            if (url.startsWith("file:")) File(URI(url)).copyTo(tmp, overwrite = true)
+            else {
+                val req = HttpRequest.newBuilder(URI(url)).header("User-Agent", "Mozilla/5.0 Melos").timeout(Duration.ofMinutes(15)).build()
+                val resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream())
+                resp.body().use { input ->
+                    check(resp.statusCode() in 200..299) { "HTTP ${resp.statusCode()}" }
+                    val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
+                    tmp.outputStream().use { o ->
+                        val buf = ByteArray(64 * 1024); var done = 0L; var n: Int; var lastUi = 0L
+                        while (input.read(buf).also { n = it } >= 0) {
+                            o.write(buf, 0, n); done += n
+                            val now = System.currentTimeMillis()
+                            if (total > 0 && now - lastUi >= 100) { lastUi = now; set(track.mediaId, State.Running(done.toFloat() / total)) }
+                        }
                     }
                 }
             }
-        }
-        // renameTo молча возвращает false (особенно на Windows, если цель есть) — добиваем надёжно
-        if (!tmp.renameTo(out)) {
-            out.delete()
-            if (!tmp.renameTo(out)) {
+            try {
+                java.nio.file.Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Exception) {
                 tmp.copyTo(out, overwrite = true)
                 tmp.delete()
             }
+            try { tag(track, out) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) { Log.w("Downloads", "tags: ${e.message}") }
+            DownloadIndex.add(track.mediaId, out, track.snap())
+            runCatching { (Services.byId("local")?.murglar as? melos.builtin.local.LocalMurglar)?.invalidate() }
+            return out
+        } finally {
+            if (tmp.exists()) tmp.delete()
+            synchronized(targetLock) { inFlightPaths -= out.path }
         }
-        runCatching { tag(track, out) }.onFailure { Log.w("Downloads", "tags: ${it.message}") }
-        DownloadIndex.add(track.mediaId, out, track.snap())
-        return out
     }
 
     private suspend fun tag(track: BaseTrack, file: File) {
         val murglar = Services.forTrack(track)?.murglar ?: return
-        val tags = runCatching { murglar.getTags(track, null) }.getOrNull()
-        val lyrics = runCatching { LyricsService.find(track) }.getOrNull()
+        val tags = try { murglar.getTags(track, null) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Throwable) { null }
+        val lyrics = try { LyricsService.find(track) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Throwable) { null }
         val cover = (track.bigCoverUrl ?: track.smallCoverUrl)?.takeIf { it.startsWith("http") }?.let { u ->
-            runCatching { http.send(HttpRequest.newBuilder(URI(u)).build(), HttpResponse.BodyHandlers.ofByteArray()).body() }.getOrNull()
+            runCatching {
+                val r = http.send(HttpRequest.newBuilder(URI(u)).timeout(Duration.ofSeconds(15)).build(), HttpResponse.BodyHandlers.ofByteArray())
+                r.body().takeIf { r.statusCode() in 200..299 && it.isNotEmpty() }
+            }.getOrNull()
         }
         val audio = AudioFileIO.read(file)
         val t = audio.tagOrCreateAndSetDefault
@@ -147,10 +175,18 @@ object Downloads {
         put(FieldKey.URL_OFFICIAL_ARTIST_SITE, track.serviceUrl)
         lyrics?.let { put(FieldKey.LYRICS, it.synced?.buildAsLrc() ?: it.plain) }
         cover?.let { bytes ->
-            val tmp = File.createTempFile("cover", ".jpg").apply { writeBytes(bytes); deleteOnExit() }
-            runCatching { t.deleteArtworkField(); t.setField(ArtworkFactory.createArtworkFromFile(tmp)) }
+            val tmp = File.createTempFile("cover", ".jpg")
+            try {
+                tmp.writeBytes(bytes)
+                runCatching { t.deleteArtworkField(); t.setField(ArtworkFactory.createArtworkFromFile(tmp)) }
+            } finally {
+                tmp.delete()
+            }
         }
         audio.commit()
-        lyrics?.synced?.let { File(file.path.substringBeforeLast('.') + ".lrc").writeText(it.buildAsLrcWithHeader()) }
+        lyrics?.synced?.let { synced ->
+            val lrcDir = File(file.parentFile, "lyrics").apply { mkdirs() }
+            File(lrcDir, file.nameWithoutExtension + ".lrc").writeText(synced.buildAsLrcWithHeader())
+        }
     }
 }

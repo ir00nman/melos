@@ -25,9 +25,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,16 +60,14 @@ fun TrackRow(
 ) {
     val p = pal
     val current by Player.current.collectAsState()
-    val status by Player.status.collectAsState()
+    val isCurrent = current?.mediaId == track.mediaId
     val favs by Library.favorites.items.collectAsState()
     val serviceLikes by melos.library.ServiceLikes.ids.collectAsState()
-    val downloads by Downloads.states.collectAsState()
-    val isCurrent = current?.mediaId == track.mediaId
-    val liked = track.mediaId in serviceLikes || favs.any { it.mediaId == track.mediaId }
+    val liked = remember(track.mediaId, serviceLikes, favs) { track.mediaId in serviceLikes || Library.isFavorite(track.mediaId) }
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
     val clipboard = LocalClipboardManager.current
-    val service = Services.forTrack(track)
+    val service = remember(track.mediaId) { Services.forTrack(track) }
     // двойной клик успевает дважды позвать onPlay — второй перезапускает трек с начала; глушим
     val lastPlay = remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     fun playOnce() { val now = System.currentTimeMillis(); if (now - lastPlay.longValue > 400) { lastPlay.longValue = now; onPlay() } }
@@ -78,11 +79,15 @@ fun TrackRow(
             add(ContextMenuItem(if (liked) "Убрать из избранного" else "В избранное") { Player.toggleLike(track) })
             add(ContextMenuItem(if (Library.isDisliked(track)) "Убрать из «Не нравится»" else "Не нравится") { Player.toggleDislike(track) })
             add(ContextMenuItem("Сохранить на устройство…") { saveToDevice(listOf(track)) })
+            SmartNav.splitArtists(track.artists).firstOrNull()?.let { artist ->
+                add(ContextMenuItem("Исполнитель · ${SmartNav.preferredServiceName()}") { SmartNav.openArtist(artist, track) })
+            }
+            add(ContextMenuItem("В альбоме · ${SmartNav.preferredServiceName()}") { SmartNav.openTrackInAlbum(track) })
             runCatching { service?.murglar?.nodeResolver?.getRelatedNodePaths(track) }.getOrNull().orEmpty().forEach { rel ->
                 add(ContextMenuItem(rel.name) { Nav.go(Screen.OpenPath(rel.path, rel.name)) })
             }
             track.serviceUrl?.let { url ->
-                add(ContextMenuItem("Копировать ссылку") { clipboard.setText(AnnotatedString(url)) })
+                add(ContextMenuItem("Копировать ссылку") { clipboard.setText(AnnotatedString(url)); melos.host.Toasts.shortNotify("Ссылка скопирована") })
                 if (url.startsWith("http")) add(ContextMenuItem("Открыть в браузере") { melos.core.Browse.url(url) })
             }
             onRemove?.let { add(ContextMenuItem("Убрать") { it() }) }
@@ -99,36 +104,64 @@ fun TrackRow(
             if (showCover) Box(Modifier.clip(R.sm).clickable { Nav.go(Screen.Track(track)) }, contentAlignment = Alignment.Center) {
                 Cover(track.smallCoverUrl ?: track.bigCoverUrl, if (dense) 34.dp else 40.dp)
                 if (isCurrent) Box(Modifier.size(if (dense) 34.dp else 40.dp).clip(R.sm).background(Color.Black.copy(alpha = .45f)), contentAlignment = Alignment.Center) {
-                    Bars(status == Status.PLAYING, Color.White)
+                    CurrentBars(Color.White)
                 }
             } else Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-                if (isCurrent) Bars(status == Status.PLAYING, p.acc) else Txt("${index + 1}", color = p.muted, style = T.num)
+                if (isCurrent) CurrentBars(p.acc) else Txt("${index + 1}", color = p.muted, style = T.num)
             }
             Column(Modifier.weight(1f)) {
-                Txt(highlighted(track.fullTitle, query, p.acc), color = if (isCurrent) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
-                Txt(highlighted(listOfNotNull(track.artists.ifEmpty { null }, track.albumName?.takeIf { !dense }).joinToString(" · "), query, p.acc),
-                    color = p.muted, style = T.small)
-            }
-            if (hovered || (liked && showLike)) Row2(gap = 0.dp) {
-                if (hovered) {
-                    IconBtn(Ic.playNext, { Player.playNext(track) }, size = 15.dp)
-                    IconBtn(Ic.plus, { Player.enqueue(listOf(track)) }, size = 15.dp)
-                    if (onRemove != null) IconBtn(Ic.x, onRemove, size = 14.dp)
+                val sub = remember(track.artists, track.albumName, dense) {
+                    listOfNotNull(track.artists.ifEmpty { null }, track.albumName?.takeIf { !dense }).joinToString(" · ")
                 }
-                if (showLike) IconBtn(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(track); if (!liked) BrainBus.heart() }, size = 15.dp, active = liked, modifier = Modifier.shake(Player.likeFailedAt))
-            } else if (onRemove != null) Box(Modifier.width(40.dp))    // строка без сердца — колонка всё равно держит ширину
+                if (query.isEmpty()) {
+                    Txt(track.fullTitle, color = if (isCurrent) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
+                    Txt(sub, color = p.muted, style = T.small)
+                } else {
+                    Txt(highlighted(track.fullTitle, query, p.acc), color = if (isCurrent) p.acc else p.txt, style = T.body.copy(fontWeight = FontWeight.Medium))
+                    Txt(highlighted(sub, query, p.acc), color = p.muted, style = T.small)
+                }
+            }
+            if (hovered) Row2(gap = 0.dp) {
+                IconBtn(Ic.playNext, { Player.playNext(track) }, size = 15.dp)
+                IconBtn(Ic.plus, { Player.enqueue(listOf(track)) }, size = 15.dp)
+                if (!melos.download.DownloadIndex.has(track.mediaId)) {
+                    IconBtn(Ic.download, { saveToDevice(listOf(track)) }, size = 15.dp)
+                }
+                if (onRemove != null) IconBtn(Ic.x, onRemove, size = 14.dp)
+            } else if (onRemove != null) Box(Modifier.width(40.dp))
+            // Фиксированный слот 40 dp под лайк — галочки «скачано» и длительность всегда выстроены в ровную колонку
+            if (showLike) {
+                if (hovered || liked) {
+                    IconBtn(if (liked) Ic.heartOn else Ic.heart, { Player.toggleLike(track); if (!liked) BrainBus.heart() }, size = 15.dp, active = liked, shape = CircleShape, modifier = Modifier.shake(Player.likeFailedAt))
+                } else {
+                    Box(Modifier.width(40.dp))
+                }
+            }
             trailing?.invoke()
-            // колонка «скачано» постоянной ширины: сердечки и длительности не сдвигаются между строками
-            Box(Modifier.width(20.dp), contentAlignment = Alignment.CenterEnd) {
-                when (val d = downloads[track.mediaId]) {
-                    is Downloads.State.Running -> Txt("${(d.progress * 100).toInt()}%", color = p.acc, style = T.num)
-                    else -> if (melos.download.DownloadIndex.has(track.mediaId)) Icon(Ic.check, p.ok, size = 13.dp)  // индекс переживает перезапуск
-                }
-            }
+            // колонка «скачано» в отдельном scope: тик прогресса не рекомпозирует всю TrackRow
+            DownloadBadge(track.mediaId)
             Box(Modifier.width(44.dp), contentAlignment = Alignment.CenterEnd) {
                 Txt(if (track.durationMs > 0) fmt(track.durationMs) else "LIVE", color = if (track.durationMs > 0) p.muted else p.critical, style = T.num)
             }
         }
+    }
+}
+
+@Composable
+private fun CurrentBars(color: Color) {
+    val status by Player.status.collectAsState()
+    Bars(status == Status.PLAYING, color)
+}
+
+@Composable
+private fun DownloadBadge(mediaId: String) {
+    val p = pal
+    val downloads by Downloads.states.collectAsState()
+    val d = downloads[mediaId]
+    val indexed = remember(mediaId, d) { melos.download.DownloadIndex.has(mediaId) }
+    when (d) {
+        is Downloads.State.Running -> Txt("${(d.progress * 100).toInt()}%", color = p.acc, style = T.num)
+        else -> if (indexed) Icon(Ic.check, p.ok, size = 14.dp)
     }
 }
 
@@ -139,7 +172,7 @@ fun Bars(playing: Boolean, color: Color) {
         if (playing && Look.motion) inf.animateFloat(0.3f, 1f, infiniteRepeatable(tween(420, d, easing = EaseHeavy), RepeatMode.Reverse)).value else 0.45f
     }
     Row(Modifier.height(13.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
-        hs.forEach { h -> Box(Modifier.width(3.dp).fillMaxHeight(h).clip(R.pill).background(color)) }
+        hs.forEach { h -> Box(Modifier.width(3.dp).fillMaxHeight(h).clip(R.capsule).background(color)) }
     }
 }
 
@@ -148,29 +181,69 @@ fun NodeCard(node: Node, modifier: Modifier = Modifier, index: Int = 0, onClick:
     val p = pal
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
+    val clipboard = LocalClipboardManager.current
+    val service = remember(node.nodePath) { Services.forNode(node) }
+    val shareUrl = node.serviceUrl?.takeIf { it.startsWith("http") }
+    var copied by remember(node.nodePath) { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { kotlinx.coroutines.delay(1500); copied = false } }
+    fun copyLink() {
+        val u = shareUrl ?: return
+        clipboard.setText(AnnotatedString(u))
+        copied = true
+        melos.host.Toasts.shortNotify(if (node.nodeType == NodeType.PLAYLIST) "Ссылка на плейлист скопирована" else "Ссылка скопирована")
+    }
     val round = node.nodeType == NodeType.ARTIST
     val fallback = when (node.nodeType) { NodeType.ARTIST -> Ic.user; NodeType.ALBUM -> Ic.disc; NodeType.PLAYLIST -> Ic.list; NodeType.RADIO -> Ic.wave; else -> Ic.folder }
-    Column(
-        modifier.width(150.dp).enter(index, node.nodePath).clip(R.md).hoverable(src)
-            .background(if (hovered) p.txt.copy(alpha = .05f) else Color.Transparent)
-            .clickable(onClick = onClick).pointerHoverIcon(PointerIcon.Hand).padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box {
-            Cover(node.bestCoverUrl, 134.dp, shape = R.md, fallback = fallback, round = round)
-            if (node.nodeType == NodeType.RADIO) Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(30.dp).clip(CircleShape).background(p.acc), contentAlignment = Alignment.Center) {
-                Icon(Ic.play, p.accInk, size = 14.dp)
+    ContextMenuArea(items = {
+        buildList {
+            if (shareUrl != null) {
+                add(ContextMenuItem("Поделиться ссылкой") { copyLink() })
+                val where = service?.let { serviceNameIn[it.name] ?: it.name } ?: "браузере"
+                add(ContextMenuItem("Открыть в $where") { melos.core.Browse.url(shareUrl) })
             }
+            add(
+                if (melos.host.Pins.pinned(node)) ContextMenuItem("Открепить") { melos.host.Pins.toggle(node) }
+                else ContextMenuItem("Закрепить") { melos.host.Pins.toggle(node); melos.host.Toasts.shortNotify("Закреплено на Главной") }
+            )
         }
-        Txt(node.nodeName, style = T.body.copy(fontWeight = FontWeight.Medium), maxLines = 2)
-        node.nodeSummary?.takeIf { it.isNotBlank() }?.let { Txt(it, color = p.muted, style = T.small, maxLines = 2) }
+    }) {
+        Column(
+            modifier.width(150.dp).clip(R.md).hoverable(src)
+                .background(if (hovered) p.txt.copy(alpha = .05f) else Color.Transparent)
+                .clickable(onClick = onClick).pointerHoverIcon(PointerIcon.Hand).padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box {
+                Cover(node.bestCoverUrl, 134.dp, shape = R.md, fallback = fallback, round = round)
+                if (node.nodeType == NodeType.RADIO) Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(30.dp).clip(CircleShape).background(p.acc), contentAlignment = Alignment.Center) {
+                    Icon(Ic.play, p.accInk, size = 14.dp)
+                } else if (node.nodeType == NodeType.PLAYLIST && shareUrl != null && (hovered || copied)) {
+                    // Быстрая кнопка «Поделиться ссылкой» на карточке плейлиста по наведению
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .size(30.dp)
+                            .clip(R.btn)
+                            .background(if (copied) p.acc else Color.Black.copy(alpha = .68f))
+                            .clickable { copyLink() }
+                            .pointerHoverIcon(PointerIcon.Hand),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(if (copied) Ic.check else Ic.share, if (copied) p.accInk else Color.White, size = 14.dp)
+                    }
+                }
+            }
+            Txt(node.nodeName, style = T.body.copy(fontWeight = FontWeight.Medium), maxLines = 2)
+            node.nodeSummary?.takeIf { it.isNotBlank() }?.let { Txt(it, color = p.muted, style = T.small, maxLines = 2) }
+        }
     }
 }
 
 @Composable
 fun DirRow(node: Node, onClick: () -> Unit) {
     val p = pal
-    Row(Modifier.fillMaxWidth().clip(R.md).lux(onClick, R.md, bloom = false).padding(horizontal = 8.dp, vertical = 7.dp),
+    Row(Modifier.fillMaxWidth().lux(onClick, R.md, bloom = false).padding(horizontal = 8.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(if (node.nodeType == NodeType.RADIO) Ic.wave else Ic.folder, p.muted, size = 16.dp)
         Txt(node.nodeName, Modifier.weight(1f))
@@ -184,7 +257,7 @@ fun saveToDevice(tracks: List<com.badmanners.murglar.lib.core.model.track.BaseTr
     if (tracks.isEmpty()) return
     val dir = pickFolder(melos.download.Downloads.folder) ?: return
     melos.download.Downloads.download(tracks, dir)
-    melos.host.Toasts.shortNotify(if (tracks.size == 1) "Сохраняю в ${dir.name}" else "Сохраняю ${tracks.size} треков в ${dir.name}")
+    melos.host.Toasts.shortNotify("Сохраняю ${tracksCount(tracks.size)} в ${dir.name}")
 }
 
 private fun pickFolder(start: java.io.File): java.io.File? {

@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.URLClassLoader
@@ -57,7 +58,7 @@ object Services {
 
     /** Растёт при логине/выходе/смене настроек, чтобы экраны перечитали корни. */
     val revision = MutableStateFlow(0)
-    fun bump() { revision.value++ }
+    fun bump() { revision.update { it + 1 } }
 
     private val loaders = mutableListOf<URLClassLoader>()
 
@@ -74,6 +75,7 @@ object Services {
         @Suppress("UNCHECKED_CAST")
         listOf(
             builtin("ynd") { id, p -> YandexMurglar(id, p, HttpNetwork, Toasts, Log) },
+            builtin("ytm") { id, p -> melos.builtin.ytm.YtmMurglar(id, p, HttpNetwork, Toasts, Log) },
             builtin("sc") { id, p -> SoundCloudMurglar(id, p, HttpNetwork, Toasts, Log) },
             builtin("vk") { id, p -> melos.builtin.vk.VkMurglar(id, p, HttpNetwork, Toasts, Log) },
             builtin("local") { id, p -> LocalMurglar(id, p, HttpNetwork, Toasts, Log) },
@@ -90,11 +92,12 @@ object Services {
         val ru = Locale.Builder().setLanguage("ru").build()
         services.forEach { s -> runCatching { if (ru in s.murglar.availableLocales) s.murglar.locale = ru } }
 
-        _all.value = services.distinctBy { it.id }
+        val unique = services.distinctBy { it.id }
+        _all.value = unique
         _errors.value = errors
         _lyrics.value = lyrics
         _covers.value = covers
-        services.forEach { s ->
+        unique.forEach { s ->
             scope.launch {
                 runCatching { s.murglar.onCreate() }.onFailure { Log.e("Plugins", "onCreate ${s.id}", it) }
                 bump()
@@ -107,22 +110,28 @@ object Services {
         val attrs = JarFile(jar).use { it.manifest?.mainAttributes } ?: error("В jar нет манифеста")
         val type = attrs.getValue("Plugin-Type") ?: error("Это не плагин Murglar (нет Plugin-Type)")
         val entry = attrs.getValue("Plugin-Entry-Point-Class") ?: error("Нет Plugin-Entry-Point-Class")
-        val id = attrs.getValue("Plugin-Id") ?: jar.nameWithoutExtension
+        val rawId = attrs.getValue("Plugin-Id") ?: jar.nameWithoutExtension
+        val id = rawId.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifBlank { jar.nameWithoutExtension }
         val libVersion = attrs.getValue("Plugin-Lib-Version")?.toIntOrNull()
         check(libVersion == null || libVersion == Murglar.MURGLAR_LIB_VERSION) {
             "Плагин собран под API $libVersion, Melos поддерживает ${Murglar.MURGLAR_LIB_VERSION}"
         }
         val loader = URLClassLoader(arrayOf(jar.toURI().toURL()), Murglar::class.java.classLoader)
-        loaders += loader
-        val instance = construct(loader.loadClass(entry), id)
-        val version = "${libVersion ?: "?"}.${attrs.getValue("Plugin-Version") ?: "?"}"
-        when (type) {
-            "MURGLAR" -> services += Service(instance as Murglar<BaseTrack>, Origin.Plugin(jar, version))
-            "LYRICS_PROVIDER" -> lyrics += instance as LyricsProvider
-            "COVERS_PROVIDER" -> covers += instance as CoverProvider
-            else -> Log.w("Plugins", "${jar.name}: тип $type пока не поддерживается")
+        var keep = false
+        try {
+            val instance = construct(loader.loadClass(entry), id)
+            val version = "${libVersion ?: "?"}.${attrs.getValue("Plugin-Version") ?: "?"}"
+            when (type) {
+                "MURGLAR" -> { services += Service(instance as Murglar<BaseTrack>, Origin.Plugin(jar, version)); keep = true }
+                "LYRICS_PROVIDER" -> { lyrics += instance as LyricsProvider; keep = true }
+                "COVERS_PROVIDER" -> { covers += instance as CoverProvider; keep = true }
+                else -> Log.w("Plugins", "${jar.name}: тип $type пока не поддерживается")
+            }
+            if (keep) loaders += loader
+            Log.i("Plugins", "loaded ${jar.name} ($type, $id)")
+        } finally {
+            if (!keep) runCatching { loader.close() }
         }
-        Log.i("Plugins", "loaded ${jar.name} ($type, $id)")
     }
 
     // Подбираем конструктор по типам: всё, что хост умеет дать, — даём.

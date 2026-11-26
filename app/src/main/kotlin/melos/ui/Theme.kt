@@ -8,10 +8,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.TextStyle
@@ -28,10 +28,12 @@ val EaseVelvet = CubicBezierEasing(0.34f, 1.4f, 0.64f, 1f) // бархат — �
 val EaseHeavy = CubicBezierEasing(0.7f, 0f, 0.3f, 1f)      // тяжёлая инерция
 
 object R {
-    val lg = RoundedCornerShape(20.dp)      // панели, крупные обложки
-    val md = RoundedCornerShape(12.dp)      // строки, средние обложки
-    val sm = RoundedCornerShape(8.dp)       // чипы, подсказки
-    val pill = RoundedCornerShape(999.dp)
+    val lg = RoundedCornerShape(16.dp)      // панели, крупные обложки
+    val md = RoundedCornerShape(10.dp)      // строки, поля, средние обложки
+    val btn = RoundedCornerShape(10.dp)     // единое скругление всех кнопок и чипов
+    val sm = RoundedCornerShape(8.dp)       // мелкие теги, подсказки
+    val pill = RoundedCornerShape(10.dp)    // совпадает с btn — единый радиус кнопок по всему интерфейсу
+    val capsule = RoundedCornerShape(999.dp) // только для тумблеров и полос прогресса
 }
 
 @Immutable
@@ -62,11 +64,22 @@ object Look {
     var accent by mutableStateOf(s.string("accent")?.let { runCatching { Accent.valueOf(it) }.getOrNull() } ?: Accent.MONO)
     var motion by mutableStateOf(s.bool("motion") ?: true)
     var brain by mutableStateOf(s.bool("brain") ?: true)
+    var immersion by mutableStateOf(s.bool("immersion") ?: false)
+    var fullscreenClickExit by mutableStateOf(s.bool("immersion.click_exit") ?: true)
+    var preferredService by mutableStateOf((s.string("preferred.service") ?: "ynd").also { melos.search.TrackMatch.preferredServiceId = it })
+    var sidebarCollapsed by mutableStateOf(s.bool("sidebar.collapsed") ?: false)
+    var pinnedServices by mutableStateOf(s.string("sidebar.services")?.split(',')?.filter { it.isNotBlank() }.orEmpty())
     var coverColor by mutableStateOf<Color?>(null)   // подобран по обложке текущего трека
     var coverPalette by mutableStateOf<List<Color>>(emptyList())   // до трёх цветов обложки, от яркого к глубокому
 
+    fun togglePinnedService(id: String) {
+        pinnedServices = if (id in pinnedServices) pinnedServices - id else pinnedServices + id
+        save()
+    }
+
     fun save() {
-        s.put("theme", theme.name); s.put("accent", accent.name); s.put("motion", motion); s.put("brain", brain)
+        melos.search.TrackMatch.preferredServiceId = preferredService
+        s.put("theme", theme.name); s.put("accent", accent.name); s.put("motion", motion); s.put("brain", brain); s.put("immersion", immersion); s.put("immersion.click_exit", fullscreenClickExit); s.put("preferred.service", preferredService); s.put("sidebar.collapsed", sidebarCollapsed); s.put("sidebar.services", pinnedServices.joinToString(","))
     }
 }
 
@@ -82,7 +95,7 @@ fun rememberPalette(): Palette {
         else -> Look.accent.light
     }
     val acc by animateColorAsState(target, tween(if (Look.motion) 420 else 0, easing = EaseLux))
-    val ink = if (acc.luminance() > 0.45f) Color(0xFF0A0A0A) else Color.White
+    val ink = if (acc.luminance() > 0.30f) Color(0xFF0A0A0A) else Color.White
     val covered = auto && Look.coverPalette.isNotEmpty()
     val pal3 = Look.coverPalette
     val c2 by animateColorAsState(pal3.getOrNull(1)?.let { if (dark) liftForDark(it) else dropForLight(it) } ?: target, tween(if (Look.motion) 900 else 0, easing = EaseLux))
@@ -104,12 +117,13 @@ fun rememberPalette(): Palette {
     )
 }
 
-fun Color.luminance(): Float = 0.2126f * red + 0.7152f * green + 0.0722f * blue
+private fun linearize(c: Float): Float = if (c <= 0.04045f) c / 12.92f else Math.pow(((c + 0.055) / 1.055), 2.4).toFloat()
+fun Color.luminance(): Float = 0.2126f * linearize(red) + 0.7152f * linearize(green) + 0.0722f * linearize(blue)
 
-private fun liftForDark(c: Color): Color { var x = c; repeat(6) { if (x.luminance() < 0.42f) x = lerp(x, Color.White, 0.18f) }; return x }
-private fun dropForLight(c: Color): Color { var x = c; repeat(6) { if (x.luminance() > 0.45f) x = lerp(x, Color.Black, 0.18f) }; return x }
+private fun liftForDark(c: Color): Color { var x = c; repeat(6) { if (x.luminance() < 0.18f) x = lerp(x, Color.White, 0.18f) }; return x }
+private fun dropForLight(c: Color): Color { var x = c; repeat(6) { if (x.luminance() > 0.22f) x = lerp(x, Color.Black, 0.18f) }; return x }
 
-val LocalPalette = staticCompositionLocalOf<Palette> { error("нет палитры") }
+val LocalPalette = compositionLocalOf<Palette> { error("нет палитры") }
 
 object T {
     val mono = Fonts.Inter                  // семейство одно на весь интерфейс

@@ -84,39 +84,44 @@ class LocalMurglar(
             .distinct().map(::File)
 
     /** Папку загрузок сменили — индекс устарел. */
-    fun invalidate() { index = null }
+    fun invalidate() { index = null; cachedTracks = null }
 
     override val murglarPreferences = listOf(
         EditPreference("local.folders", "Папки с музыкой", "Несколько папок — через точку с запятой",
             { preferences.getString(K_FOLDERS, File(System.getProperty("user.home"), "Music").path) },
-            { preferences.setString(K_FOLDERS, it); index = null }, refreshAllAfterChange = true),
-        ActionPreference("local.rescan", "Пересканировать", "Перечитать теги всех файлов", { index = null; indexFile.delete() }, false,
+            { preferences.setString(K_FOLDERS, it); invalidate() }, refreshAllAfterChange = true),
+        ActionPreference("local.rescan", "Пересканировать", "Перечитать теги всех файлов", { invalidate(); indexFile.delete() }, false,
             refreshAllAfterInvoke = true),
     )
 
     private val indexFile = File(Paths.cache, "local-index.json")
-    private val coverDir = File(Paths.cache, "covers").apply { mkdirs() }
+    // отдельная папка от PageCache (covers/), чтобы автоочистка кэша не удаляла обложки локальных треков
+    private val coverDir = File(Paths.cache, "local-covers").apply { mkdirs() }
     @Volatile private var index: List<Entry>? = null
+    @Volatile private var cachedTracks: List<FTrack>? = null
     private val lock = Mutex()
+    private val md5Local = ThreadLocal.withInitial { MessageDigest.getInstance("MD5") }
+    private val hexChars = "0123456789abcdef"
 
     suspend fun entries(): List<Entry> = index ?: lock.withLock {
-        index ?: withContext(Dispatchers.IO) { scan() }.also { index = it }
+        index ?: withContext(Dispatchers.IO) { scan() }.also { index = it; cachedTracks = null }
     }
 
     private fun scan(): List<Entry> {
         val cached = runCatching { json.decodeFromString(ListSerializer(Entry.serializer()), indexFile.readText()) }
             .getOrDefault(emptyList()).associateBy { it.path }
+        val dirCovers = HashMap<String, String?>()
         val result = folders.filter { it.isDirectory }.flatMap { root ->
-            root.walkTopDown().onEnter { !it.name.startsWith('.') }
+            root.walkTopDown().onEnter { !it.name.startsWith('.') && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
                 .filter { it.isFile && it.extension.lowercase() in AUDIO }
-                .mapNotNull { f -> cached[f.path]?.takeIf { it.modified == f.lastModified() } ?: read(f) }
+                .mapNotNull { f -> cached[f.path]?.takeIf { it.modified == f.lastModified() } ?: read(f, dirCovers) }
                 .toList()
         }.distinctBy { it.path }
-        runCatching { indexFile.writeText(json.encodeToString(ListSerializer(Entry.serializer()), result)) }
+        runCatching { melos.core.atomicWriteText(indexFile, json.encodeToString(ListSerializer(Entry.serializer()), result)) }
         return result
     }
 
-    private fun read(f: File): Entry? = runCatching {
+    private fun read(f: File, dirCovers: MutableMap<String, String?>): Entry? = runCatching {
         val audio = AudioFileIO.read(f)
         val tag = audio.tag
         fun field(k: FieldKey) = runCatching { tag?.getFirst(k) }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -124,8 +129,10 @@ class LocalMurglar(
             val out = File(coverDir, hash(f.parent + (field(FieldKey.ALBUM) ?: f.name)) + ".jpg")
             if (!out.exists()) out.writeBytes(bytes)
             out.toURI().toString()
-        } ?: f.parentFile.listFiles { c -> c.name.lowercase() in setOf("cover.jpg", "folder.jpg", "cover.png", "front.jpg") }
-            ?.firstOrNull()?.toURI()?.toString()
+        } ?: dirCovers.getOrPut(f.parent.orEmpty()) {
+            f.parentFile.listFiles { c -> c.name.lowercase() in setOf("cover.jpg", "folder.jpg", "cover.png", "front.jpg") }
+                ?.firstOrNull()?.toURI()?.toString()
+        }
         Entry(
             f.path, f.lastModified(), field(FieldKey.TITLE) ?: f.nameWithoutExtension,
             field(FieldKey.ARTIST) ?: "Неизвестный исполнитель", field(FieldKey.ALBUM), field(FieldKey.ALBUM_ARTIST),
@@ -136,7 +143,16 @@ class LocalMurglar(
         Entry(f.path, f.lastModified(), f.nameWithoutExtension, "Неизвестный исполнитель", null, null, null, null, null, 0, null, null)
     }
 
-    fun hash(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+    fun hash(s: String): String {
+        val d = md5Local.get().digest(s.toByteArray())
+        val out = CharArray(16)
+        for (i in 0 until 8) {
+            val b = d[i].toInt() and 0xFF
+            out[i * 2] = hexChars[b ushr 4]
+            out[i * 2 + 1] = hexChars[b and 0x0F]
+        }
+        return String(out)
+    }
 
     fun track(e: Entry): FTrack {
         val f = File(e.path)
@@ -153,7 +169,12 @@ class LocalMurglar(
         )
     }
 
-    suspend fun tracks() = entries().sortedWith(compareBy({ it.artist.lowercase() }, { it.album ?: "" }, { it.trackNo ?: 0 }, { it.title })).map(::track)
+    suspend fun tracks(): List<FTrack> {
+        cachedTracks?.let { return it }
+        val built = entries().sortedWith(compareBy({ it.artist.lowercase() }, { it.album ?: "" }, { it.trackNo ?: 0 }, { it.title })).map(::track)
+        cachedTracks = built
+        return built
+    }
 
     suspend fun albums() = entries().filter { it.album != null }.groupBy { (it.albumArtist ?: it.artist) + "|" + it.album }.map { (key, list) ->
         val e = list.first()
@@ -179,10 +200,11 @@ class LocalMurglar(
         val roots = folders.map { it.path }
         if (dirPath == null) return roots.map { hash(it) to it } to emptyList()
         val all = entries()
+        val prefix = if (dirPath.endsWith(File.separator)) dirPath else dirPath + File.separator
         val subdirs = all.mapNotNull { e ->
-            val rel = e.path.removePrefix(dirPath + File.separator).takeIf { e.path.startsWith(dirPath + File.separator) } ?: return@mapNotNull null
+            val rel = e.path.removePrefix(prefix).takeIf { e.path.startsWith(prefix) } ?: return@mapNotNull null
             rel.split(File.separatorChar).takeIf { it.size > 1 }?.first()
-        }.distinct().sorted().map { (dirPath + File.separator + it).let { p -> hash(p) to p } }
+        }.distinct().sorted().map { (prefix + it).let { p -> hash(p) to p } }
         val files = all.filter { File(it.path).parent == dirPath }.sortedBy { it.trackNo ?: 0 }.map(::track)
         return subdirs to files
     }
@@ -199,7 +221,13 @@ class LocalMurglar(
 
     override suspend fun getLyrics(track: FTrack): Lyrics {
         val path = track.extra["path"] ?: error(messages.trackHasNoLyrics)
-        val lrc = File(path.substringBeforeLast('.') + ".lrc")
+        val audioFile = File(path)
+        val lrcSub = File(File(audioFile.parentFile, "lyrics"), audioFile.nameWithoutExtension + ".lrc")
+        val lrcLegacy = File(path.substringBeforeLast('.') + ".lrc")
+        val lrc = when {
+            lrcSub.exists() -> lrcSub
+            else -> lrcLegacy
+        }
         if (lrc.exists()) return Lrc.parse(lrc.readText(), track.artists, track.title)
         val text = withContext(Dispatchers.IO) { runCatching { AudioFileIO.read(File(path)).tag?.getFirst(FieldKey.LYRICS) }.getOrNull() }
         if (text.isNullOrBlank()) error(messages.trackHasNoLyrics)

@@ -76,18 +76,18 @@ class YandexNodeResolver(murglar: YandexMurglar, messages: BuiltinMessages) :
                     override suspend fun Node.handleEvent(event: PlayerEvent.TrackEnd, parentNode: Node?) { (this as? FTrack)?.let { murglar.waveEvent(it, started = false, playedMs = event.endTimeMs) } }
                 }),
             ),
-            urlPatterns = listOf("*music.yandex.*/album/<albumId:\\d+>/track/<trackId:\\d+>*", "*music.yandex.*/track/<trackId:\\d+>*"),
+            urlPatterns = listOf("*music.yandex.<tld:[a-z.]+>/album/<albumId:\\d+>/track/<trackId:\\d+>*", "*music.yandex.<tld:[a-z.]+>/track/<trackId:\\d+>*"),
             nodeSupplier = { p, params -> murglar.tracksByIds(listOf(params["trackId"]!!)).firstOrNull()?.convertTrack(p) ?: error("Трек недоступен") }),
 
         MappedEntity("*/album-<albumId>", NON_PAGEABLE, false, ALBUM, TRACK,
             relatedPaths = ::relatedForAlbum,
             like = LikeConfig(rootNodePath("myAlbums"), ::likeAlbum),
-            urlPatterns = listOf("*music.yandex.*/album/<albumId:\\d+>*"),
+            urlPatterns = listOf("*music.yandex.<tld:[a-z.]+>/album/<albumId:\\d+>*"),
             nodeSupplier = { p, params -> murglar.albumWithTracks(params["albumId"]!!).first.convertAlbum(p) },
             nodeContentSupplier = { p, _, params -> murglar.albumWithTracks(params["albumId"]!!).second.convertTracks(p) }),
 
         MappedEntity("*/playlist-<owner>_<kind>", NON_PAGEABLE, false, PLAYLIST, TRACK,
-            urlPatterns = listOf("*music.yandex.*/users/<owner>/playlists/<kind:\\d+>*"),
+            urlPatterns = listOf("*music.yandex.<tld:[a-z.]+>/users/<owner>/playlists/<kind:\\d+>*"),
             nodeSupplier = { p, params -> murglar.playlistInfo(params["owner"]!!, params["kind"]!!).convertPlaylist(p) },
             nodeContentSupplier = { p, _, params -> murglar.playlistTracks(params["owner"]!!, params["kind"]!!).convertTracks(p) }),
 
@@ -102,7 +102,7 @@ class YandexNodeResolver(murglar: YandexMurglar, messages: BuiltinMessages) :
         MappedEntity("*/artist-<artistId>", NON_PAGEABLE, true, ARTIST, NODE,
             relatedPaths = ::relatedForArtist,
             like = LikeConfig(rootNodePath("myArtists"), ::likeArtist),
-            urlPatterns = listOf("*music.yandex.*/artist/<artistId:\\d+>*"),
+            urlPatterns = listOf("*music.yandex.<tld:[a-z.]+>/artist/<artistId:\\d+>*"),
             nodeSupplier = { p, params ->
                 (murglar.artistInfo(params["artistId"]!!)["artist"] as? JsonObject)?.let(murglar::artist)?.convertArtist(p) ?: error("Нет исполнителя")
             },
@@ -150,6 +150,18 @@ class YandexNodeResolver(murglar: YandexMurglar, messages: BuiltinMessages) :
     private suspend fun likeTrack(node: Node, like: Boolean) { val t = node as FTrack; murglar.like(t.id, t.albumId, like) }
     private suspend fun likeAlbum(node: Node, like: Boolean) = murglar.likeEntity("albums", (node as FAlbum).id, like)
     private suspend fun likeArtist(node: Node, like: Boolean) = murglar.likeEntity("artists", (node as FArtist).id, like)
+
+    private val playlistUuidUrlRe = Regex("""music\.yandex\.[a-z.]+/playlists/([A-Za-z0-9._-]+)""")
+
+    override fun canGetNodeFromUrl(url: String): Boolean =
+        playlistUuidUrlRe.containsMatchIn(url) || super.canGetNodeFromUrl(url)
+
+    override suspend fun getNodeFromUrl(url: String): Node {
+        playlistUuidUrlRe.find(url)?.groupValues?.get(1)?.let { uuid ->
+            return murglar.playlistByUuid(uuid).convertPlaylist(unmappedPath())
+        }
+        return super.getNodeFromUrl(url)
+    }
 
     @Suppress("UNCHECKED_CAST")
     override suspend fun getTracksByMediaIds(mediaIds: List<String>): List<BaseTrack> =

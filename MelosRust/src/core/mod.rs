@@ -1,0 +1,594 @@
+pub mod model;
+
+use once_cell::sync::Lazy;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_sec() -> i64 {
+    now_ms() / 1000
+}
+
+pub fn sha_hex(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let d = h.finalize();
+    hex::encode(&d[..16])
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!(
+        "{}.{}.{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("dat"),
+        std::process::id(),
+        seq
+    ));
+    fs::write(&tmp, bytes)?;
+    if fs::rename(&tmp, path).is_err() {
+        let copy_res = fs::copy(&tmp, path);
+        let _ = fs::remove_file(&tmp);
+        copy_res?;
+    }
+    Ok(())
+}
+
+pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
+    atomic_write_bytes(path, text.as_bytes())
+}
+
+// ── Paths (1-to-1 compatible with Kotlin Melos ~/Library/Application Support/Melos & %APPDATA%\Melos) ──
+
+pub struct Paths {
+    pub home: PathBuf,
+    pub cache: PathBuf,
+    pub logs: PathBuf,
+    pub prefs: PathBuf,
+    pub default_downloads: PathBuf,
+}
+
+impl Paths {
+    pub fn is_mac() -> bool {
+        cfg!(target_os = "macos")
+    }
+    pub fn is_windows() -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.home.join(name)
+    }
+
+    pub fn covers_dir(&self) -> PathBuf {
+        let d = self.cache.join("covers");
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn local_covers_dir(&self) -> PathBuf {
+        let d = self.cache.join("local-covers");
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn pages_dir(&self) -> PathBuf {
+        let d = self.cache.join("pages");
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn analysis_dir(&self) -> PathBuf {
+        let d = self.cache.join("analysis");
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+}
+
+pub static PATHS: Lazy<Paths> = Lazy::new(|| {
+    let home = if let Ok(custom) = std::env::var("MELOS_HOME") {
+        PathBuf::from(custom)
+    } else if cfg!(target_os = "macos") {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support/Melos")
+    } else if cfg!(target_os = "windows") {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Melos")
+    } else {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("melos")
+    };
+    let _ = fs::create_dir_all(&home);
+    let cache = home.join("cache");
+    let logs = home.join("logs");
+    let prefs = home.join("prefs");
+    let _ = fs::create_dir_all(&cache);
+    let _ = fs::create_dir_all(&logs);
+    let _ = fs::create_dir_all(&prefs);
+    let user_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let music_dir = dirs::audio_dir().unwrap_or_else(|| user_home.join("Music"));
+    let flayer_dl = music_dir.join("Flayer");
+    let default_downloads = if flayer_dl.is_dir() {
+        flayer_dl
+    } else {
+        music_dir.join("Melos")
+    };
+    Paths {
+        home,
+        cache,
+        logs,
+        prefs,
+        default_downloads,
+    }
+});
+
+// ── JsonStore (flat key-value JSON compatible with Kotlin JsonStore) ──
+
+pub struct JsonStore {
+    file: PathBuf,
+    map: Arc<RwLock<Map<String, Value>>>,
+    io_lock: Arc<Mutex<()>>,
+}
+
+impl JsonStore {
+    pub fn open(file: PathBuf) -> Arc<Self> {
+        let map = if file.is_file() {
+            match fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            {
+                Some(Value::Object(m)) => m,
+                _ => {
+                    let _ = fs::copy(&file, file.with_extension("json.corrupt"));
+                    Map::new()
+                }
+            }
+        } else {
+            Map::new()
+        };
+        Arc::new(Self {
+            file,
+            map: Arc::new(RwLock::new(map)),
+            io_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn string(&self, key: &str) -> Option<String> {
+        let m = self.map.read();
+        match m.get(key)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn i64(&self, key: &str) -> Option<i64> {
+        let m = self.map.read();
+        match m.get(key)? {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn f64(&self, key: &str) -> Option<f64> {
+        let m = self.map.read();
+        match m.get(key)? {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        let m = self.map.read();
+        match m.get(key)? {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) => match s.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn put_val(&self, key: &str, value: Option<Value>) {
+        {
+            let mut m = self.map.write();
+            if let Some(v) = value {
+                m.insert(key.to_string(), v);
+            } else {
+                m.remove(key);
+            }
+        }
+        let file = self.file.clone();
+        let map = self.map.clone();
+        let lock = self.io_lock.clone();
+        std::thread::spawn(move || {
+            let _g = lock.lock();
+            let text = {
+                let m = map.read();
+                serde_json::to_string(&Value::Object(m.clone())).unwrap_or_else(|_| "{}".into())
+            };
+            let _ = atomic_write_text(&file, &text);
+        });
+    }
+
+    pub fn put_str(&self, key: &str, val: impl Into<String>) {
+        self.put_val(key, Some(Value::String(val.into())));
+    }
+
+    pub fn put_bool(&self, key: &str, val: bool) {
+        self.put_val(key, Some(Value::Bool(val)));
+    }
+
+    pub fn put_i64(&self, key: &str, val: i64) {
+        self.put_val(key, Some(Value::Number(val.into())));
+    }
+
+    pub fn put_f64(&self, key: &str, val: f64) {
+        if let Some(n) = serde_json::Number::from_f64(val) {
+            self.put_val(key, Some(Value::Number(n)));
+        }
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.put_val(key, None);
+    }
+
+    pub fn flush(&self) {
+        let _g = self.io_lock.lock();
+        let text = {
+            let m = self.map.read();
+            serde_json::to_string(&Value::Object(m.clone())).unwrap_or_else(|_| "{}".into())
+        };
+        let _ = atomic_write_text(&self.file, &text);
+    }
+}
+
+pub static SETTINGS: Lazy<Arc<JsonStore>> = Lazy::new(|| JsonStore::open(PATHS.file("settings.json")));
+
+// ── PageCache (disk cache for pages/covers with configurable MB limit) ──
+
+pub struct PageCache;
+
+static PAGE_CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+impl PageCache {
+    pub fn limit_mb() -> i64 {
+        SETTINGS.i64("cache.limit.mb").unwrap_or(500).clamp(128, 4096)
+    }
+
+    pub fn set_limit_mb(mb: i64) {
+        SETTINGS.put_i64("cache.limit.mb", mb.clamp(128, 4096));
+    }
+
+    pub fn get_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
+        let p = PATHS.pages_dir().join(format!("{}.json", sha_hex(key)));
+        // TTL 24 часа (как в Kotlin PageCache.kt)
+        if let Ok(meta) = fs::metadata(&p) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(age) = SystemTime::now().duration_since(modified) {
+                    if age.as_secs() > 24 * 3600 {
+                        let _ = fs::remove_file(&p);
+                        return None;
+                    }
+                }
+            }
+        }
+        let text = fs::read_to_string(p).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn put_json<T: Serialize>(key: &str, value: &T) {
+        let p = PATHS.pages_dir().join(format!("{}.json", sha_hex(key)));
+        if let Ok(text) = serde_json::to_string(value) {
+            let _ = atomic_write_text(&p, &text);
+            if PAGE_CACHE_WRITES.fetch_add(1, Ordering::Relaxed) % 25 == 24 {
+                Self::trim();
+            }
+        }
+    }
+
+    pub fn used_bytes() -> u64 {
+        let mut total = 0u64;
+        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    if let Ok(m) = e.metadata() {
+                        if m.is_file() {
+                            total += m.len();
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn clear() {
+        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    pub fn trim() {
+        let limit = (Self::limit_mb().max(64) as u64) * 1_000_000;
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total = 0u64;
+        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    if let Ok(m) = e.metadata() {
+                        if m.is_file() {
+                            let len = m.len();
+                            let t = m.modified().unwrap_or(UNIX_EPOCH);
+                            total += len;
+                            files.push((e.path(), len, t));
+                        }
+                    }
+                }
+            }
+        }
+        if total <= limit {
+            return;
+        }
+        files.sort_by_key(|x| x.2);
+        let target = limit * 8 / 10;
+        for (p, len, _) in files {
+            if total <= target {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
+}
+
+// ── Toasts ──
+
+#[derive(Clone, Debug)]
+pub struct ToastItem {
+    pub id: u64,
+    pub text: String,
+    pub error: bool,
+    pub born_ms: i64,
+    pub dur_ms: i64,
+}
+
+static TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
+static TOASTS: Lazy<Mutex<VecDeque<ToastItem>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+
+pub fn toast_short(text: impl Into<String>) {
+    push_toast(text.into(), false, 2600);
+}
+
+pub fn toast_long(text: impl Into<String>) {
+    push_toast(text.into(), false, 5200);
+}
+
+pub fn toast_error(text: impl Into<String>) {
+    push_toast(text.into(), true, 4200);
+}
+
+fn push_toast(text: String, error: bool, dur_ms: i64) {
+    let mut q = TOASTS.lock();
+    q.push_back(ToastItem {
+        id: TOAST_SEQ.fetch_add(1, Ordering::Relaxed),
+        text,
+        error,
+        born_ms: now_ms(),
+        dur_ms,
+    });
+    while q.len() > 3 {
+        q.pop_front();
+    }
+}
+
+pub fn active_toasts() -> Vec<ToastItem> {
+    let now = now_ms();
+    let mut q = TOASTS.lock();
+    q.retain(|t| now - t.born_ms < t.dur_ms);
+    q.iter().cloned().collect()
+}
+
+// ── Network status (manual offline + auto probe) ──
+
+static MANUAL_OFFLINE: Lazy<AtomicBool> =
+    Lazy::new(|| AtomicBool::new(SETTINGS.bool("offline.manual").unwrap_or(false)));
+static NET_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub struct NetStatus;
+
+impl NetStatus {
+    pub fn manual_offline() -> bool {
+        MANUAL_OFFLINE.load(Ordering::Relaxed)
+    }
+    pub fn set_manual_offline(v: bool) {
+        MANUAL_OFFLINE.store(v, Ordering::Relaxed);
+        SETTINGS.put_bool("offline.manual", v);
+    }
+    pub fn is_offline() -> bool {
+        Self::manual_offline() || NET_DOWN.load(Ordering::Relaxed)
+    }
+    pub fn set_net_down(v: bool) {
+        NET_DOWN.store(v, Ordering::Relaxed);
+    }
+
+    /// Фоновая проверка доступности сети каждые 30 с (как в Kotlin NetStatus.kt).
+    pub fn start_probe() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        RUNTIME.spawn(async {
+            loop {
+                Self::probe_once().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
+
+    pub fn recheck() {
+        RUNTIME.spawn(async {
+            Self::probe_once().await;
+        });
+    }
+
+    async fn probe_once() {
+        let hosts = ["api.music.yandex.net:443", "1.1.1.1:443", "www.google.com:443"];
+        let mut ok = false;
+        for h in hosts {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::net::TcpStream::connect(h),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+            {
+                ok = true;
+                break;
+            }
+        }
+        Self::set_net_down(!ok);
+    }
+}
+
+// ── Pins (pinned nodes for ⌘K / Home) ──
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedNode {
+    pub service_id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub cover: Option<String>,
+}
+
+pub static PINS: Lazy<RwLock<Vec<PinnedNode>>> = Lazy::new(|| {
+    let p = PATHS.file("pins.json");
+    let v = fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<PinnedNode>>(&s).ok())
+        .unwrap_or_default();
+    RwLock::new(v)
+});
+
+pub fn is_pinned(path: &str) -> bool {
+    PINS.read().iter().any(|p| p.path == path)
+}
+
+pub fn toggle_pin(pin: PinnedNode) -> bool {
+    let mut g = PINS.write();
+    let added = if let Some(pos) = g.iter().position(|p| p.path == pin.path) {
+        g.remove(pos);
+        false
+    } else {
+        g.insert(0, pin);
+        if g.len() > 24 {
+            g.truncate(24);
+        }
+        true
+    };
+    if let Ok(s) = serde_json::to_string(&*g) {
+        let _ = atomic_write_text(&PATHS.file("pins.json"), &s);
+    }
+    added
+}
+
+// ── Formatting helpers ──
+
+pub fn fmt_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "0:00".into();
+    }
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+pub fn tracks_count(n: usize) -> String {
+    let mod100 = n % 100;
+    let mod10 = n % 10;
+    let word = if (11..=19).contains(&mod100) {
+        "треков"
+    } else if mod10 == 1 {
+        "трек"
+    } else if (2..=4).contains(&mod10) {
+        "трека"
+    } else {
+        "треков"
+    };
+    format!("{n} {word}")
+}
+
+pub fn service_name_in(name: &str) -> &str {
+    match name {
+        "Яндекс Музыка" => "Яндекс Музыке",
+        "VK Музыка" => "VK Музыке",
+        other => other,
+    }
+}
+
+// ── Shared tokio runtime & HTTP client ──
+
+pub static RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("melos-io")
+        .worker_threads(4)
+        .build()
+        .expect("tokio runtime")
+});
+
+pub static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .cookie_store(true)
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client")
+});
+
+/// HTTP-клиент без общего cookie jar (для запросов с явным заголовком Cookie, напр. YouTube Music).
+pub static HTTP_STATELESS: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest stateless client")
+});

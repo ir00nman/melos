@@ -14,7 +14,8 @@ import kotlin.math.sin
 // Свет здесь ЛЁГКИЙ дополнительный слой поверх прежнего «мозга»: визуал самого «мозга» не менять.
 
 /** Мягкое ядро. radius = ~0.5 * радиус фигуры (НЕ больше), к краю alpha -> 0, фон карточки остаётся тёмным. */
-fun DrawScope.drawCoreGlow(center: Offset, radius: Float, color: Color, intensity: Float) {
+fun DrawScope.drawCoreGlow(center: Offset, radius: Float, color: Color, intensity: Float, dark: Boolean = true) {
+    if (radius <= 1f) return
     val a = intensity.coerceIn(0f, 1.5f)
     drawCircle(
         brush = Brush.radialGradient(
@@ -24,7 +25,7 @@ fun DrawScope.drawCoreGlow(center: Offset, radius: Float, color: Color, intensit
             1f to Color.Transparent,
             center = center, radius = radius
         ),
-        radius = radius, center = center, blendMode = BlendMode.Plus
+        radius = radius, center = center, blendMode = if (dark) BlendMode.Plus else BlendMode.SrcOver
     )
 }
 

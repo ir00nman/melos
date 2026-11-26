@@ -15,7 +15,8 @@ import java.time.format.DateTimeFormatter
 
 // Настройки плагина: у каждого мурглара свой JSON-файл.
 class MelosPreferences(murglarId: String) : PreferenceMiddleware {
-    private val store = JsonStore(File(Paths.file("prefs").apply { mkdirs() }, "$murglarId.json"))
+    private val safeId = murglarId.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifBlank { "plugin" }
+    private val store = JsonStore(File(Paths.file("prefs").apply { mkdirs() }, "$safeId.json"))
 
     override fun getKeys() = store.keys()
     override fun contains(key: String) = key in store
@@ -69,7 +70,7 @@ object Log : LoggerMiddleware {
             append(message.orEmpty())
             if (trace != null) append('\n').append(trace)
         }
-        if (level >= 'I' || level == 'E') System.err.println(line)
+        if (level == 'I' || level == 'W' || level == 'E') System.err.println(line)
         runCatching { file.appendText(line + "\n") }
     }
 

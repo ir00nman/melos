@@ -29,6 +29,10 @@ fun main() {
     // Windows — DIRECT3D: OPENGL на старых драйверах Intel и в RDP дарит белое окно
     System.setProperty("skiko.renderApi", System.getProperty("skiko.renderApi")
         ?: when { Paths.isMac -> "METAL"; Paths.isWindows -> "DIRECT3D"; else -> "OPENGL" })
+    // Ограничиваем GPU-кэш Skia (достаточно для Retina offscreen-слоёв, но компактнее дефолтных 96–256 МБ)
+    System.setProperty("skiko.gpu.resourceCacheLimit", System.getProperty("skiko.gpu.resourceCacheLimit") ?: "32m")
+    System.setProperty("skiko.buffering", System.getProperty("skiko.buffering") ?: "DOUBLE")
+    System.setProperty("skiko.gpu.priority", System.getProperty("skiko.gpu.priority") ?: "integrated")
     melos.core.Browse.url = { url -> runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(url)) } }
     melos.core.Browse.dir = { dir -> runCatching { java.awt.Desktop.getDesktop().open(dir) } }
     melos.core.Browse.pickDir = { start, onPick ->
@@ -63,10 +67,13 @@ fun main() {
     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {   // старые загрузки (в подпапках тоже)
         runCatching {                                                               // помечаем «скачано» по совпадению с медиатекой
             delay(5000)
+            val missing = (melos.library.Library.offlineSnaps.value + melos.library.Library.favorites.items.value)
+                .filter { !melos.download.DownloadIndex.has(it.mediaId) }
+            if (missing.isEmpty()) return@launch
             val local = Services.byId("local")?.murglar as? melos.builtin.local.LocalMurglar ?: return@launch
             val byKey = local.entries().associateBy { melos.library.Library.songKey(it.artist, it.title) }
-            (melos.library.Library.offlineSnaps.value + melos.library.Library.favorites.items.value).forEach { snap ->
-                if (!melos.download.DownloadIndex.has(snap.mediaId)) byKey[melos.library.Library.songKey(snap.artists, snap.title)]?.let { e ->
+            missing.forEach { snap ->
+                byKey[melos.library.Library.songKey(snap.artists, snap.title)]?.let { e ->
                     melos.download.DownloadIndex.add(snap.mediaId, java.io.File(e.path), snap)
                 }
             }
@@ -152,14 +159,14 @@ fun main() {
         repeat(15) { k -> Player.eqPreset.value = "custom"; Player.eqAmps.value = List(10) { i -> if (i == k % 10) 6f else 0f }; Thread.sleep(200) }
         Player.eqAmps.value = List(10) { 0f }
     }.start()
-    when (val open = System.getenv("MELOS_OPEN")) {          // отладка: сразу на нужный экран
+    when (val open = System.getenv("MELOS_OPEN")) {          // отладка: сразу на нужный экран (изменения Nav — строго на EDT)
         null -> {}
-        "settings" -> Thread { Thread.sleep(3000); Nav.sheet = melos.ui.Sheet.SETTINGS }.start()
-        "eq" -> Thread { Thread.sleep(3000); Nav.sheet = melos.ui.Sheet.EQ }.start()
+        "settings" -> Thread { Thread.sleep(3000); javax.swing.SwingUtilities.invokeLater { Nav.sheet = melos.ui.Sheet.SETTINGS } }.start()
+        "eq" -> Thread { Thread.sleep(3000); javax.swing.SwingUtilities.invokeLater { Nav.sheet = melos.ui.Sheet.EQ } }.start()
         "lyrics" -> Nav.side = melos.ui.Side.LYRICS
         "queue" -> Nav.side = melos.ui.Side.QUEUE
         "library" -> Nav.go(melos.ui.Screen.Favorites)
-        "login:sc", "login:ynd", "login:vk" -> Thread { Thread.sleep(3000); Nav.loginFor = open.removePrefix("login:"); Nav.sheet = melos.ui.Sheet.SETTINGS }.start()
+        "login:sc", "login:ynd", "login:vk" -> Thread { Thread.sleep(3000); javax.swing.SwingUtilities.invokeLater { Nav.loginFor = open.removePrefix("login:"); Nav.sheet = melos.ui.Sheet.SETTINGS } }.start()
         else -> if (open.startsWith("search:")) Nav.go(Screen.Search(open.removePrefix("search:")))
             else if (open.startsWith("ssearch:")) open.removePrefix("ssearch:").split(':', limit = 2).let { (sid, q) -> Nav.go(Screen.Search(q, sid)) }
             else if (open.startsWith("track:")) Thread {               // track:<сервис>:<запрос> — страница первого найденного трека
@@ -171,22 +178,28 @@ fun main() {
                         val root = r.getRootNodes(true).first { it.nodeParameters.isSearchable }
                         val node = r.specifySearchableNode(root, q)
                         r.getNodeContent(node.nodePath, 0).filterIsInstance<com.badmanners.murglar.lib.core.model.track.BaseTrack>().first()
-                    }.onSuccess { Nav.go(Screen.Track(it)) }.onFailure { melos.host.Log.e("Debug", "track", it) }
+                    }.onSuccess { t -> javax.swing.SwingUtilities.invokeLater { Nav.go(Screen.Track(t)) } }.onFailure { melos.host.Log.e("Debug", "track", it) }
                 }
             }.start()
             else if (open.startsWith("root:")) Thread {
                 Thread.sleep(1500)
                 val (sid, rid) = open.removePrefix("root:").split('/')
-                Services.byId(sid)?.murglar?.nodeResolver?.getRootNodes(false)?.firstOrNull { it.nodeId == rid }?.let { Nav.go(Screen.Open(it)) }
+                Services.byId(sid)?.murglar?.nodeResolver?.getRootNodes(false)?.firstOrNull { it.nodeId == rid }?.let { n -> javax.swing.SwingUtilities.invokeLater { Nav.go(Screen.Open(n)) } }
             }.start()
     }
+    Runtime.getRuntime().addShutdownHook(Thread({
+        runCatching { melos.host.WinMediaHub.shutdown() }
+        runCatching { Player.shutdown() }
+        runCatching { melos.host.Chromium.shutdown() }
+        runCatching { melos.core.JsonStore.flush() }
+    }, "melos-shutdown"))
     application {
         // отладка скриншотов узкого окна: MELOS_SIZE=980x640
         val winSize = System.getenv("MELOS_SIZE")?.split('x')?.mapNotNull { it.toIntOrNull() }
             ?.takeIf { it.size == 2 && it.all { n -> n >= 200 } }?.let { DpSize(it[0].dp, it[1].dp) } ?: DpSize(1280.dp, 820.dp)
         val state = rememberWindowState(size = winSize)
         Window(
-            onCloseRequest = { Player.shutdown(); melos.host.Chromium.shutdown(); exitApplication() },
+            onCloseRequest = { melos.host.WinMediaHub.shutdown(); Player.shutdown(); melos.host.Chromium.shutdown(); melos.core.JsonStore.flush(); exitApplication() },
             state = state,
             title = "Melos",
             onPreviewKeyEvent = ::globalKey,
@@ -194,22 +207,38 @@ fun main() {
             val mac = Paths.isMac
             LaunchedOnce {
                 window.minimumSize = Dimension(260, 180)
-                if (!mac) runCatching {                                 // иконка окна и таскбара (на маке — из бандла)
-                    val icon = java.awt.Toolkit.getDefaultToolkit().getImage(javaClass.getResource("/melos/icon.png"))
-                    java.awt.Taskbar.getTaskbar().setIconImage(icon)     // таскбар Windows/Linux
-                    window.iconImage = icon
-                }.onFailure { Log.w("Window", "иконка: ${it.message}") }
+                window.addWindowListener(object : java.awt.event.WindowAdapter() {
+                    override fun windowIconified(e: java.awt.event.WindowEvent?) { melos.ui.AppWindowState.visible = false }
+                    override fun windowDeiconified(e: java.awt.event.WindowEvent?) { melos.ui.AppWindowState.visible = true }
+                    override fun windowActivated(e: java.awt.event.WindowEvent?) { melos.ui.AppWindowState.focused = true; melos.ui.AppWindowState.visible = true }
+                    override fun windowDeactivated(e: java.awt.event.WindowEvent?) { melos.ui.AppWindowState.focused = false }
+                })
+                window.addComponentListener(object : java.awt.event.ComponentAdapter() {
+                    override fun componentHidden(e: java.awt.event.ComponentEvent?) { melos.ui.AppWindowState.visible = false }
+                    override fun componentShown(e: java.awt.event.ComponentEvent?) { melos.ui.AppWindowState.visible = true }
+                })
+                if (Paths.isWindows) {
+                    melos.host.WinMediaHub.init { runCatching { com.sun.jna.Native.getComponentID(window) }.getOrDefault(0L) }
+                }
+                if (!mac) {                                             // иконка окна и таскбара (на маке — из бандла)
+                    val icon = runCatching { java.awt.Toolkit.getDefaultToolkit().getImage(javaClass.getResource("/melos/icon.png")) }.getOrNull()
+                    if (icon != null) {
+                        runCatching { window.iconImage = icon }.onFailure { Log.w("Window", "iconImage: ${it.message}") }
+                        runCatching { java.awt.Taskbar.getTaskbar().setIconImage(icon) }   // на части Linux DE не поддерживается
+                    }
+                }
                 if (mac) {
                     window.rootPane.putClientProperty("apple.awt.fullWindowContent", true)
                     window.rootPane.putClientProperty("apple.awt.transparentTitleBar", true)
                     window.rootPane.putClientProperty("apple.awt.windowTitleVisible", false)
                 }
             }
+            val isCompact = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 // сверху полоса со стрелками «назад / вперёд»; на маке она же — за кнопками окна, на Windows — под заголовком
-                App(topInset = 22) { compact -> window.isAlwaysOnTop = compact }
-                // за эту полосу окно таскается; слева — кнопки окна и стрелки, их не перекрываем
-                if (mac) WindowDraggableArea(Modifier.padding(start = 150.dp).fillMaxWidth().height(28.dp)) { Box(Modifier.fillMaxSize()) }
+                App(topInset = 22) { compact -> isCompact.value = compact; window.isAlwaysOnTop = compact }
+                // за эту полосу окно таскается; в мини-режиме стрелок нет — зона перетаскивания начинается сразу за кнопками окна
+                if (mac) WindowDraggableArea(Modifier.padding(start = if (isCompact.value) 76.dp else 176.dp).fillMaxWidth().height(28.dp)) { Box(Modifier.fillMaxSize()) }
             }
         }
     }

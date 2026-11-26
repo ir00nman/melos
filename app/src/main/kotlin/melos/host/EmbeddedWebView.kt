@@ -38,6 +38,10 @@ object EmbeddedWebView : WebViewProvider {
 
     /** Для сайтов-одностраничников: окно закрывается, как только условие выполнилось (например, появилась кука входа). */
     @Volatile var finishWhen: (() -> Boolean)? = null
+    /** Динамический адрес перехода при DISCARD_LOAD (многошаговый сценарий в одном окне). */
+    @Volatile var nextUrl: (() -> String)? = null
+    /** Скрипт-помощник, внедряемый в страницы окна входа через DevTools. */
+    @Volatile var initScript: String? = null
 
     override suspend fun startWebView(
         enableJS: Boolean,
@@ -49,7 +53,7 @@ object EmbeddedWebView : WebViewProvider {
     ): Boolean {
         // как в Murglar — на Chromium; его нет и не скачался — старое окно на WebKit
         if (System.getenv("MELOS_NO_CHROMIUM") != "1") {
-            runCatching { Chromium.open(enableJS, userAgent, startUrl, domainsForCookiesSync, resolver, inspector, finishWhen) }
+            runCatching { Chromium.open(enableJS, userAgent, startUrl, domainsForCookiesSync, resolver, inspector, finishWhen, nextUrl, initScript) }
                 .onSuccess { ok -> if (ok != null) return ok }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; Log.e("WebLogin", "Chromium", it); Toasts.error("Chromium не запустился: ${it.message} — открываю простое окно входа") }
         }
@@ -95,7 +99,7 @@ object EmbeddedWebView : WebViewProvider {
                     Log.i("WebLogin", "page ${url.substringBefore('#').substringBefore('?')}${if ('#' in url) " #…" else ""}")   // без токенов в логе
                     when (runCatching { resolver.resolveUrlLoadPolicy(url) }.getOrDefault(UrlLoadPolicy.ALLOW_LOAD)) {
                         UrlLoadPolicy.ALLOW_LOAD -> {}
-                        UrlLoadPolicy.DISCARD_LOAD -> Platform.runLater { engine.load(startUrl) }
+                        UrlLoadPolicy.DISCARD_LOAD -> Platform.runLater { engine.load(nextUrl?.invoke() ?: startUrl) }
                         UrlLoadPolicy.ALLOW_LOAD_AND_FINISH -> {
                             Log.i("WebLogin", "finished")
                             syncCookies(domainsForCookiesSync)

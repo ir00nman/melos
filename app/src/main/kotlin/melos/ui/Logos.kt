@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -16,6 +17,20 @@ import androidx.compose.ui.unit.dp
 // Логотипы сервисов в их цветах: Яндекс Музыка — значок с её сайта (favicon.svg),
 // SoundCloud и VK — из Simple Icons (CC0). У плагинов логотипа нет — показываем букву названия.
 object Logos {
+    // Фирменный знак Melos из packaging/icons/logo.svg — векторный EvenOdd, чёткий на любом DPI
+    val melos: ImageVector = ImageVector.Builder("melos", 24.dp, 24.dp, 1024f, 1024f).apply {
+        addPath(
+            addPathNodes(
+                "M849.5,469.0 A86.0,86.0 0 0 1 849.5,555.0 L718.0,782.8 A86.0,86.0 0 0 1 643.5,825.8 L380.5,825.8 A86.0,86.0 0 0 1 306.0,782.8 L174.5,555.0 A86.0,86.0 0 0 1 174.5,469.0 L306.0,241.2 A86.0,86.0 0 0 1 380.5,198.2 L643.5,198.2 A86.0,86.0 0 0 1 718.0,241.2 Z " +
+                    "M741.3,443.6 A34.0,34.0 0 0 1 800.2,443.6 L829.9,495.0 A34.0,34.0 0 0 1 829.9,529.0 L685.7,778.8 A34.0,34.0 0 0 1 656.2,795.8 L596.9,795.8 A34.0,34.0 0 0 1 567.4,744.8 Z " +
+                    "M456.6,744.8 A34.0,34.0 0 0 1 427.1,795.8 L367.8,795.8 A34.0,34.0 0 0 1 338.3,778.8 L194.1,529.0 A34.0,34.0 0 0 1 194.1,495.0 L223.8,443.6 A34.0,34.0 0 0 1 282.7,443.6 Z " +
+                    "M338.1,347.6 A34.0,34.0 0 0 1 308.7,296.6 L338.3,245.2 A34.0,34.0 0 0 1 367.8,228.2 L656.2,228.2 A34.0,34.0 0 0 1 685.7,245.2 L715.3,296.6 A34.0,34.0 0 0 1 685.9,347.6 Z " +
+                    "M541.4,729.8 A34.0,34.0 0 0 1 482.6,729.8 L308.7,428.6 A34.0,34.0 0 0 1 338.1,377.6 L685.9,377.6 A34.0,34.0 0 0 1 715.3,428.6 Z",
+            ),
+            fill = SolidColor(Color.White),
+            pathFillType = PathFillType.EvenOdd,
+        )
+    }.build()
     private val yandex = ImageVector.Builder("yandex", 24.dp, 24.dp, 144f, 144f).apply {
         addPath(addPathNodes("M41 0h62a41 41 0 0 1 41 41v62a41 41 0 0 1-41 41H41A41 41 0 0 1 0 103V41A41 41 0 0 1 41 0z"), fill = SolidColor(Color(0xFF110503)))
         addPath(addPathNodes("m130.863 57.739-.468-2.327-19.788-3.457 11.498-15.557-1.337-1.462-16.913 8.11 2.139-21.54-1.738-.997-10.295 17.418L82.395 12H80.39l2.74 25.064-29.08-23.269-2.474.732 22.396 28.122-44.323-14.76-2.006 2.261L67.22 52.686l-54.618 4.521-.602 3.39 56.757 6.184-47.33 39.157 2.005 2.726 56.356-30.648-11.164 53.983h3.41l21.592-50.792 13.17 39.756 2.34-1.795-5.415-40.42 20.524 23.268 1.337-2.128-15.711-28.853 21.928 8.111.201-2.46-19.655-14.493 18.518-4.454Z"),
@@ -38,7 +53,40 @@ object Logos {
             fill = SolidColor(Color(0xFF0077FF)), pathFillType = PathFillType.EvenOdd)
     }.build()
 
-    fun of(serviceId: String): ImageVector? = when (serviceId) { "ynd" -> yandex; "sc" -> soundcloud; "vk" -> vk; else -> null }
+    // зелёная плашка Spotify и три белые звуковые дуги по центру
+    private val spotify = ImageVector.Builder("spotify", 24.dp, 24.dp, 24f, 24f).apply {
+        addPath(addPathNodes("M6 0h12a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z"), fill = SolidColor(Color(0xFF1DB954)))
+        addGroup(scaleX = .80f, scaleY = .80f, translationX = 2.4f, translationY = 2.4f)
+        addPath(
+            addPathNodes(
+                "M19.1 10.65c-3.85-2.29-10.2-2.5-13.88-1.38a1.12 1.12 0 0 1-.65-2.15c4.23-1.28 11.24-1.03 15.68 1.6a1.12 1.12 0 0 1-1.15 1.93z" +
+                    "M17.9 14.08a.94.94 0 0 1-1.29.31c-3.22-1.98-8.13-2.55-11.94-1.4a.94.94 0 1 1-.54-1.8c4.35-1.32 9.77-.68 13.46 1.59.44.27.58.85.31 1.3z" +
+                    "M16.51 17.37a.75.75 0 0 1-1.03.25c-2.82-1.72-6.37-2.11-10.55-1.16a.75.75 0 0 1-.33-1.46c4.57-1.04 8.5-.59 11.66 1.34.36.22.47.68.25 1.03z"
+            ),
+            fill = SolidColor(Color.White),
+        )
+        clearGroup()
+    }.build()
+
+    // красная плашка YouTube Music с белым диском-кольцом и кнопкой play по центру
+    private val ytm = ImageVector.Builder("ytm", 24.dp, 24.dp, 24f, 24f).apply {
+        addPath(addPathNodes("M6 0h12a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z"), fill = SolidColor(Color(0xFFFF0000)))
+        addPath(
+            addPathNodes("M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zm0 1.4a6.1 6.1 0 1 1 0 12.2 6.1 6.1 0 0 1 0-12.2z"),
+            fill = SolidColor(Color.White),
+            pathFillType = PathFillType.EvenOdd,
+        )
+        addPath(addPathNodes("M10 8.5l6 3.5-6 3.5z"), fill = SolidColor(Color.White))
+    }.build()
+
+    fun of(serviceId: String): ImageVector? = when (serviceId) {
+        "ynd" -> yandex
+        "ytm" -> ytm
+        "spotify" -> spotify
+        "sc" -> soundcloud
+        "vk" -> vk
+        else -> null
+    }
 }
 
 /** Логотип сервиса; у плагинов без логотипа — ничего (рядом обычно есть название). */
@@ -46,4 +94,10 @@ object Logos {
 fun ServiceLogo(serviceId: String, size: Dp = 16.dp, modifier: Modifier = Modifier) {
     val v = Logos.of(serviceId) ?: return
     Image(rememberVectorPainter(v), null, modifier.size(size))
+}
+
+/** Фирменный логотип Melos. */
+@Composable
+fun MelosLogo(size: Dp = 24.dp, tint: Color = pal.txt, modifier: Modifier = Modifier) {
+    Image(rememberVectorPainter(Logos.melos), null, modifier.size(size), colorFilter = ColorFilter.tint(tint))
 }

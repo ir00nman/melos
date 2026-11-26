@@ -124,7 +124,22 @@ object Choreo {
     private var lastNow = 0L
     private var lastKick = 0L; private var lastDown = 0L; private var lastPhrase = 0L; private var lastSection = 0L; private var lastDropKick = 0L
     private var lastFaceWave = 0L; private var lastScan = 0L; private var lastKickFace = 0L
-    private var faceRot = 0; private var downCount = 0
+    private var lastSnare = 0L; private var lastHat = 0L; private var lastSnareFx = 0L; private var lastHatFx = 0L; private var lastOuterFx = 0L
+    private var faceRot = 0; private var downCount = 0; private var snareRot = 0; private var hatIdx = 0; private var outerRot = 0
+    // «бюджет внимания»: у каждого канала свой минимальный зазор и потолок событий в секунду — на плотных треках глаз успевает прочитать каждое
+    private class Gate(val minGap: Long, val perSec: Int) {
+        private val t = LongArray(perSec); private var i = 0; private var last = 0L
+        fun ok(now: Long): Boolean {
+            if (now - last < minGap || now - t[i] < 1000L) return false
+            t[i] = now; i = (i + 1) % perSec; last = now
+            return true
+        }
+    }
+    private val kickGate = Gate(320, 3); private val snareGate = Gate(460, 2); private val hatGate = Gate(260, 3)
+    // рёбра вразнобой (детерминированно): хэт зажигает по одному ребру, чтобы подсветка бегала по всей фигуре, а не по кругу
+    private val outerEdges = E.filter { it.cls == 0 }.map { it.idx }.shuffled(java.util.Random(99)).toIntArray()
+    private val innerEdges = E.filter { it.cls == 1 }.map { it.idx }.shuffled(java.util.Random(55)).toIntArray()
+    private val spokeEdges = E.filter { it.cls == 2 || it.cls == 3 }.map { it.idx }.shuffled(java.util.Random(77)).toIntArray()
     private val dPos = FloatArray(ne); private val dVel = FloatArray(ne); private val dTarget = FloatArray(ne)
     private val armed = BooleanArray(ne); private val hi = BooleanArray(ne)     // armed — ждёт защёлкивания; hi — ребро успело отойти заметно
     private val edgeBatch = IntArray(ne) { -1 }                                 // к какой пачке относится ребро (-1 — ни к какой)
@@ -140,12 +155,22 @@ object Choreo {
         val l = max(1e-4f, sqrt(x * x + y * y + z * z)); return floatArrayOf(x / l, y / l, z / l)
     }
     private fun fire(node: Int, now: Long, v: Float) { nodeGlow[node] = max(nodeGlow[node], v); N[node].fireAt = now }
-    private fun addFace(f: Face, start: Long, dur: Float, amp: Float) { if (faceList.size < 40) faceList += FaceFx(f, start, dur, amp) }
+    private fun addFace(f: Face, start: Long, dur: Float, amp: Float) { if (faceList.size < 56) faceList += FaceFx(f, start, dur, amp) }
 
-    private fun faceWave(now: Long, outer: Boolean, k: Float) {
+    /** Полный сброс при смене трека: отцепленные рёбра, вспышки и сканы от старой песни не тянутся в новую. */
+    fun reset() {
+        glow.fill(0f); disp.fill(0f); nodeGlow.fill(0f)
+        dPos.fill(0f); dVel.fill(0f); dTarget.fill(0f)
+        armed.fill(false); hi.fill(false); edgeBatch.fill(-1)
+        batchFaces.clear(); faceList.clear()
+        looseOn = false; scanOn = false; stiffUntil = 0L; downCount = 0; lastDropKick = 0L
+    }
+
+    // внешние грани не подсвечиваем никогда: волны граней идут только по внутренним пятиугольникам
+    private fun faceWave(now: Long, @Suppress("UNUSED_PARAMETER") outer: Boolean, k: Float) {
         if (faceList.size > 26) return
         lastFaceWave = now
-        val list = if (outer) iFaces else dFaces
+        val list = dFaces
         if (list.isEmpty()) return
         val ax = randUnit()
         val order = list.sortedBy { it.dx * ax[0] + it.dy * ax[1] + it.dz * ax[2] }
@@ -183,9 +208,10 @@ object Choreo {
             // защёлкивание: все пачки разом, жёсткая пружина, вспышка рёбер/вершин и граней
             stiffUntil = now + 1500
             for (i in 0 until ne) if (edgeBatch[i] >= 0) {
-                dTarget[i] = 0f; dVel[i] -= 0.6f; armed[i] = true; hi[i] = dPos[i] > 0.03f
+                dTarget[i] = 0f; dVel[i] -= 0.6f; armed[i] = E[i].cls != 0; hi[i] = dPos[i] > 0.03f   // вспышку при защёлкивании даёт только внутренняя часть: рёбра внешней фигуры светятся лишь от струнных
             }
-            for (f in batchFaces) addFace(f, now + (if (f.edges.size == 5) 140 else 60), 560f, 1f)       // внешние, затем внутренние
+            faceList.clear()                                              // все 32 грани дропа должны влезть без обрезки
+            for (f in batchFaces) if (f.edges.size == 5) addFace(f, now + 140, 560f, 1f)       // только внутренние: внешние грани не светим
             batchFaces.clear(); for (i in 0 until ne) edgeBatch[i] = -1
             looseOn = false
         } else faceWave(now, true, 1f)
@@ -204,38 +230,66 @@ object Choreo {
         val dt = dt0.coerceIn(0.001f, 0.05f)
         val tsec = (now % 1_000_000L) / 1000f
 
-        val dg = exp(-dt * 3.0f)
+        val dg = exp(-dt * 5.2f)
         for (i in 0 until ne) { glow[i] *= dg; if (glow[i] < 0.01f) glow[i] = 0f }
-        val dn = exp(-dt * 4.0f)
+        val dn = exp(-dt * 5.0f)
         for (i in 0 until nn) nodeGlow[i] *= dn
 
         // общая интенсивность: тише музыка и спокойнее часть — меньше эффектов; в затишье перед дропом сканы/волны молчат
         val k = if (on) ((0.3f + 0.7f * energy) * (1f - 0.8f * calm) * (1f - 0.7f * outro)).coerceIn(0f, 1f) else 0f
         val hush = on && tension > 0.2f
+        // пока идёт главное действие (дроп, скан, волна граней), мелкие подсветки молчат: одно понятное событие вместо каши
+        val big = scanOn || now - lastDropKick < 1400 || now - lastFaceWave < 1000
 
-        // ── события ──
+        // ── события: каждый инструмент отвечает за свою чёткую зону фигуры и не перекрывает соседа ──
+        // 1) бочка — ровно одна грань внутреннего додекаэдра
         if (on && Pulse.kickAt != lastKick && now - Pulse.kickAt < 150) {
             lastKick = Pulse.kickAt
-            val kp = Pulse.kickPower.coerceIn(0f, 1.2f) * (0.35f + 0.65f * k)
-            if (kp > 0.45f && dFaces.isNotEmpty() && now - lastKickFace > 220) {
+            val kp = Pulse.kickPower.coerceIn(0f, 1.2f) * (0.45f + 0.55f * k)
+            if (kp > 0.34f && dFaces.isNotEmpty() && !big && kickGate.ok(now)) {
                 lastKickFace = now
-                addFace(dFaces[(faceRot++ * 5 + 3) % dFaces.size], now, 420f, (0.7f + 0.3f * min(1f, kp)) * (if (hush) 0.6f else 1f))
+                addFace(dFaces[(faceRot++ * 5 + 3) % dFaces.size], now, 340f, (0.8f + 0.2f * min(1f, kp)) * (if (hush) 0.6f else 1f))
+            }
+        }
+        // 2) малый — две спицы к ядру (молчит, если только что сработала бочка, чтобы не наслаивать два удара в один кадр)
+        if (on && Pulse.snareAt != lastSnare && now - Pulse.snareAt < 150) {
+            lastSnare = Pulse.snareAt
+            val sp = Pulse.snarePower.coerceIn(0f, 1.2f) * (0.45f + 0.55f * k)
+            if (sp > 0.32f && !big && now - lastKickFace > 110 && snareGate.ok(now)) {
+                lastSnareFx = now
+                val hs = if (hush) 0.6f else 1f
+                if (spokeEdges.isNotEmpty()) for (j in 0 until 2) {
+                    val e = spokeEdges[(snareRot * 2 + j) % spokeEdges.size]
+                    glow[e] = max(glow[e], 0.78f * min(1f, sp) * hs)
+                }
+                snareRot++
+            }
+        }
+        // 3) струнные / хэт — ровно одно ребро внешней оболочки (без вспышек вершин, чтобы оставался чистый штрих)
+        if (on && Pulse.hatAt != lastHat && now - Pulse.hatAt < 120) {
+            lastHat = Pulse.hatAt
+            val hp = Pulse.hatPower.coerceIn(0f, 1.2f) * (0.55f + 0.45f * k)
+            if (hp > 0.34f && !big && outerEdges.isNotEmpty() && hatGate.ok(now)) {
+                lastHatFx = now
+                val hs = if (hush) 0.5f else 1f
+                val e = outerEdges[(hatIdx++ * 11) % outerEdges.size]
+                glow[e] = max(glow[e], (0.62f + 0.30f * min(1f, hp)) * hs)
             }
         }
         if (on && Pulse.downAt != lastDown && now - Pulse.downAt < 300) {
             lastDown = Pulse.downAt; downCount++
-            if (!hush && downCount % 4 == 0 && energy > 0.45f && k > 0.4f && now - lastFaceWave > 900) faceWave(now, true, k)
         }
         if (on && Pulse.phraseAt != lastPhrase && now - Pulse.phraseAt < 400) {
             lastPhrase = Pulse.phraseAt
-            if (!hush && energy > 0.25f && k > 0.25f && now - lastScan > 1500) startScan(now, k, false)
+            if (!hush && energy > 0.35f && k > 0.35f && now - lastScan > 12_000) startScan(now, k * 0.8f, false)
         }
+        // дроп проверяем ДО смены части: в TrackAnalysis каждый дроп совпадает с границей секции — иначе releaseSoft() сорвёт защёлкивание
+        if (on && dropKickAt > 0L && dropKickAt != lastDropKick) { lastDropKick = dropKickAt; onDrop(now) }
         if (on && Pulse.sectionAt != lastSection && now - Pulse.sectionAt < 600) {
             lastSection = Pulse.sectionAt
-            if (!hush) { if (secE > 0.5f) faceWave(now, true, 1f) else if (energy > 0.25f && now - lastScan > 1500) startScan(now, k * 0.6f, false) }
-            if (looseOn) releaseSoft()                                   // новая часть — подводка начинается заново
+            if (!hush && now - lastDropKick > 600) { if (secE > 0.5f) faceWave(now, true, 1f) else if (energy > 0.25f && now - lastScan > 1500) startScan(now, k * 0.6f, false) }
+            if (looseOn && tension < 0.35f && now - lastDropKick > 1200) releaseSoft()  // новая часть без подводки к дропу
         }
-        if (on && dropKickAt > 0L && dropKickAt != lastDropKick) { lastDropKick = dropKickAt; onDrop(now) }
 
         // ── затишье перед дропом: пачки граней расходятся вместе с ростом tension ──
         if (on && tension > 0.06f && !looseOn && now - lastDropKick > 1500) pickBatches()

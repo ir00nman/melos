@@ -31,6 +31,9 @@ object HttpNetwork : NetworkMiddleware {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
     private val cookieFile = Paths.file("cookies.json")
+    // запоминаем момент первого сохранения каждой куки, чтобы maxAge не продлевался навечно
+    private val cookieBirth = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private fun cookieKey(c: HttpCookie) = "${c.domain}|${c.path}|${c.name}|${c.value}|${c.maxAge}"
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ALL).also { restore(it) }
 
     private fun client(follow: Boolean) = HttpClient.newBuilder()
@@ -39,15 +42,17 @@ object HttpNetwork : NetworkMiddleware {
         .cookieHandler(cookies)
         .build()
 
-    private val following = client(true)
-    private val direct = client(false)
+    private val following by lazy { client(true) }
+    private val direct by lazy { client(false) }
 
     private val restricted = setOf("host", "connection", "content-length", "expect", "upgrade")
 
     override suspend fun <T> execute(request: NetworkRequest, converter: ResponseConverter<T>): NetworkResponse<T> {
-        val (uri, body, contentType) = prepare(request)
+        val (uri, body, contentType, authHeader) = prepare(request)
         val builder = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
         request.headers.forEach { (k, v) -> if (k.lowercase() !in restricted) builder.header(k, v) }
+        if (authHeader != null && request.headers.keys.none { it.equals("authorization", true) })
+            builder.header("Authorization", authHeader)
         if (request.headers.keys.none { it.equals("user-agent", true) })
             builder.header("User-Agent", request.userAgent?.takeIf { it.isNotEmpty() } ?: DEFAULT_UA)
         contentType?.let { builder.header("Content-Type", it) }
@@ -56,7 +61,7 @@ object HttpNetwork : NetworkMiddleware {
 
         val client = if (request.followRedirects) following else direct
         val response = client.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofByteArray()).await()
-        persist()
+        if (response.headers().allValues("set-cookie").isNotEmpty()) persist()
 
         val headers = response.headers().map().flatMap { (k, vs) -> vs.map { k to it } }
         val status = response.statusCode()
@@ -68,7 +73,9 @@ object HttpNetwork : NetworkMiddleware {
                 else -> ByteArrayInputStream(raw)
             }
             try {
-                converter.convert(stream, charsetOf(response) ?: Charsets.UTF_8)
+                stream.use { converter.convert(it, charsetOf(response) ?: Charsets.UTF_8) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 throw ResponseConversionException(request, e, headers, status, reason(status))
             }
@@ -76,16 +83,21 @@ object HttpNetwork : NetworkMiddleware {
         return NetworkResponse(request, result, headers, status, reason(status))
     }
 
-    private data class Prepared(val uri: URI, val body: ByteArray?, val contentType: String?)
+    private data class Prepared(val uri: URI, val body: ByteArray?, val contentType: String?, val authHeader: String?)
 
     private fun prepare(request: NetworkRequest): Prepared {
-        var url = request.url
+        var url = request.url.replace(" ", "%20")
         // user:password@host → Basic-авторизация (как в эталонном KtorNetworkMiddleware)
         val parsed = URI(url)
-        var auth: String? = null
-        parsed.rawUserInfo?.let {
-            auth = it
-            url = URI(parsed.scheme, null, parsed.host, parsed.port, parsed.rawPath?.let(::decodePath), parsed.rawQuery?.let(::decodePath), null).toASCIIString()
+        var authHeader: String? = null
+        parsed.rawUserInfo?.let { rawInfo ->
+            authHeader = "Basic " + Base64.getEncoder().encodeToString(decodePath(rawInfo).toByteArray())
+            val sb = StringBuilder()
+            parsed.scheme?.let { sb.append(it).append("://") }
+            parsed.rawAuthority?.let { sb.append(it.substringAfter('@')) }
+            parsed.rawPath?.let { sb.append(it) }
+            parsed.rawQuery?.let { sb.append('?').append(it) }
+            url = sb.toString()
         }
         val method = request.method.uppercase()
         val params = request.parameters.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
@@ -105,12 +117,7 @@ object HttpNetwork : NetworkMiddleware {
                 type = "application/x-www-form-urlencoded"
             }
         }
-        val uri = URI(url.replace(" ", "%20"))
-        if (auth != null && request.headers.keys.none { it.equals("authorization", true) }) {
-            val headers = request.headers + ("Authorization" to "Basic " + Base64.getEncoder().encodeToString(decodePath(auth!!).toByteArray()))
-            return prepare(request.copy(url = uri.toString(), headers = headers))
-        }
-        return Prepared(uri, body, type)
+        return Prepared(URI(url), body, type, authHeader)
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, Charsets.UTF_8)
@@ -136,11 +143,11 @@ object HttpNetwork : NetworkMiddleware {
     override fun getCookie(domain: String, name: String) = getCookies(domain).firstOrNull { it.name == name }
 
     override fun addCookie(cookie: HttpCookie) {
-        val host = cookie.domain.trimStart('.')
+        val host = cookie.domain?.trimStart('.')?.takeIf { it.isNotBlank() } ?: return
         if (cookie.path == null) cookie.path = "/"
         // HttpCookie из кода по умолчанию версии 1 — Java шлёт её как name="value"; сайты так куку не узнают
         cookie.version = 0
-        cookies.cookieStore.add(URI("https://$host/"), cookie)
+        runCatching { cookies.cookieStore.add(URI("https://$host/"), cookie) }
         persist()
     }
 
@@ -161,10 +168,15 @@ object HttpNetwork : NetworkMiddleware {
     @Synchronized
     private fun persist() {
         val now = System.currentTimeMillis()
-        val list = cookies.cookieStore.cookies.filter { !it.hasExpired() && it.domain != null }.map {
-            StoredCookie(it.name, it.value, it.domain, it.path, it.maxAge, it.secure, it.isHttpOnly, now)
+        val live = cookies.cookieStore.cookies.filter { !it.hasExpired() && !it.domain.isNullOrBlank() }
+        val keys = HashSet<String>(live.size)
+        val list = live.map {
+            val k = cookieKey(it); keys += k
+            val born = cookieBirth.computeIfAbsent(k) { now }
+            StoredCookie(it.name, it.value, it.domain, it.path, it.maxAge, it.secure, it.isHttpOnly, born)
         }
-        runCatching { cookieFile.writeText(json.encodeToString(ListSerializer(StoredCookie.serializer()), list)) }
+        cookieBirth.keys.retainAll(keys)
+        runCatching { melos.core.atomicWriteText(cookieFile, json.encodeToString(ListSerializer(StoredCookie.serializer()), list)) }
     }
 
     private fun restore(manager: CookieManager) {
@@ -173,12 +185,14 @@ object HttpNetwork : NetworkMiddleware {
         }.getOrElse { return }
         val now = System.currentTimeMillis()
         list.forEach { s ->
+            val dom = s.domain?.trimStart('.')?.takeIf { it.isNotBlank() } ?: return@forEach
             val left = if (s.maxAge < 0) -1 else s.maxAge - (now - s.savedAt) / 1000
             if (s.maxAge >= 0 && left <= 0) return@forEach
             val c = HttpCookie(s.name, s.value).apply {
                 domain = s.domain; path = s.path ?: "/"; maxAge = left; secure = s.secure; isHttpOnly = s.httpOnly; version = 0
             }
-            manager.cookieStore.add(URI("https://${s.domain!!.trimStart('.')}/"), c)
+            cookieBirth[cookieKey(c)] = now
+            runCatching { manager.cookieStore.add(URI("https://$dom/"), c) }
         }
     }
 }

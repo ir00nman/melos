@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$ROOT/packaging/windows"
-WORK="$ROOT/build/windows"
+WORK="${WORK:-$([ "$(uname)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/melos-build/windows}"
 CACHE="$WORK/cache"
 OUT="${OUT:-$ROOT/dist}"
 : "${JAVA_HOME:?Укажите JAVA_HOME — JDK 21}"

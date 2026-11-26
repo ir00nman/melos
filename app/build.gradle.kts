@@ -48,7 +48,26 @@ dependencies {
 compose.desktop {
     application {
         mainClass = "melos.MainKt"
-        jvmArgs += listOf("-Dapple.awt.application.appearance=system", "-Dfile.encoding=UTF-8")
+        jvmArgs += listOf(
+            "-Dapple.awt.application.appearance=system",
+            "-Dfile.encoding=UTF-8",
+            // Экономный профиль RAM и CPU: SerialGC + C1-only JIT (без C2 и тяжелого MethodData) + компактный кэш Skia Metal/D3D
+            "-Xms16m",
+            "-Xmx128m",
+            "-XX:+UseSerialGC",
+            "-XX:TieredStopAtLevel=1",
+            "-XX:MinHeapFreeRatio=10",
+            "-XX:MaxHeapFreeRatio=20",
+            "-XX:SoftRefLRUPolicyMSPerMB=10",
+            "-XX:ReservedCodeCacheSize=16m",
+            "-XX:CompressedClassSpaceSize=32m",
+            "-XX:CICompilerCount=1",
+            "-Xss384k",
+            "-Dkotlinx.coroutines.io.parallelism=8",
+            "-Dskiko.gpu.resourceCacheLimit=32m",
+            "-Dskiko.buffering=DOUBLE",
+            "-Dskiko.gpu.priority=integrated",
+        )
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb, TargetFormat.AppImage)
             packageName = "Melos"

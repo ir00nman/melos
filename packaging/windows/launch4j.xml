@@ -18,6 +18,21 @@
     <opt>-Dfile.encoding=UTF-8</opt>
     <opt>-Dstdout.encoding=UTF-8</opt>
     <opt>-Dcompose.application.configure.swing.globals=true</opt>
+    <opt>-Xms16m</opt>
+    <opt>-Xmx128m</opt>
+    <opt>-XX:+UseSerialGC</opt>
+    <opt>-XX:TieredStopAtLevel=1</opt>
+    <opt>-XX:MinHeapFreeRatio=10</opt>
+    <opt>-XX:MaxHeapFreeRatio=20</opt>
+    <opt>-XX:SoftRefLRUPolicyMSPerMB=10</opt>
+    <opt>-XX:ReservedCodeCacheSize=16m</opt>
+    <opt>-XX:CompressedClassSpaceSize=32m</opt>
+    <opt>-XX:CICompilerCount=1</opt>
+    <opt>-Xss384k</opt>
+    <opt>-Dkotlinx.coroutines.io.parallelism=8</opt>
+    <opt>-Dskiko.gpu.resourceCacheLimit=4m</opt>
+    <opt>-Dskiko.buffering=DOUBLE</opt>
+    <opt>-Dskiko.gpu.priority=integrated</opt>
   </jre>
   <versionInfo>
     <fileVersion>1.0.0.0</fileVersion>

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,22 +43,41 @@ private fun cellDelay(gx: Int, gy: Int): Float {
 @Composable
 fun DotCover(url: String?, size: Dp, modifier: Modifier = Modifier) {
     val p = pal
-    val img = rememberImage(url, (size.value * 1.6f).toInt())
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val img = rememberImage(url, (size.value * density * 1.2f).toInt().coerceAtLeast(160))
     var shown by remember { mutableStateOf<ImageBitmap?>(null) }
     var prev by remember { mutableStateOf<ImageBitmap?>(null) }
     var changedAt by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(img) { if (img != null && img !== shown) { prev = shown; shown = img; changedAt = System.currentTimeMillis() } }
+    var transTick by remember { mutableIntStateOf(0) }
+    val mask = remember { Path() }
+    LaunchedEffect(url, img) {
+        if (url == null) { prev = null; shown = null; return@LaunchedEffect }
+        if (img != null && img !== shown) {
+            prev = shown; shown = img; changedAt = System.currentTimeMillis()
+            if (prev != null && Look.motion) {
+                while (System.currentTimeMillis() - changedAt < 950L) {
+                    transTick++
+                    kotlinx.coroutines.delay(25)
+                }
+            } else {
+                kotlinx.coroutines.delay(950)
+            }
+            prev = null
+        }
+    }
     val pad = 12.dp
     Box(modifier.size(size + pad * 2)) {
         Box(Modifier.padding(pad).size(size).clip(R.lg).background(p.chip)) {
             prev?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             shown?.let { cur ->
+                val transitioning = prev != null && Look.motion
                 Image(cur, null, Modifier.fillMaxSize().drawWithContent {
-                    Pulse.frame.let { }
-                    val u = if (!Look.motion) 2f else (System.currentTimeMillis() - changedAt) / 700f
+                    if (!transitioning) { drawContent(); return@drawWithContent }
+                    transTick.let { }
+                    val u = (System.currentTimeMillis() - changedAt) / 700f
                     if (u >= 1.3f) { drawContent(); return@drawWithContent }
                     val c = this.size.width / CELLS
-                    val mask = Path()
+                    mask.reset()
                     for (gy in 0 until CELLS) for (gx in 0 until CELLS) if (u >= cellDelay(gx, gy)) mask.addRect(Rect(gx * c, gy * c, (gx + 1) * c + 0.5f, (gy + 1) * c + 0.5f))
                     clipPath(mask) { this@drawWithContent.drawContent() }
                     for (gy in 0 until CELLS) for (gx in 0 until CELLS) {
@@ -69,8 +89,8 @@ fun DotCover(url: String?, size: Dp, modifier: Modifier = Modifier) {
         }
         // рамка из точек: по периметру, точка — полоса спектра, на бит рамка вспыхивает
         Canvas(Modifier.fillMaxSize()) {
-            Pulse.frame.let { }
-            val beat = Pulse.beat()
+            if (Look.motion) Pulse.frame.let { }
+            val beat = if (Look.motion) Pulse.beat() else 0f
             val count = 64; val inset = pad.toPx() - 6.dp.toPx(); val side = size.toPx() + 12.dp.toPx()
             val dot = 2.6.dp.toPx()
             for (k in 0 until count) {
@@ -82,7 +102,7 @@ fun DotCover(url: String?, size: Dp, modifier: Modifier = Modifier) {
                     2 -> Offset(inset + side * (1 - e), inset + side)
                     else -> Offset(inset, inset + side * (1 - e))
                 }
-                val b = Pulse.bands[(k * Pulse.bands.size / count) % Pulse.bands.size]
+                val b = if (Look.motion) Pulse.bands[(k * Pulse.bands.size / count) % Pulse.bands.size] else 0f
                 val a = (0.18f + b * 0.8f + beat * 0.3f).coerceIn(0f, 1f)
                 drawCircle(lerpC(p.acc, p.c2, k / count.toFloat()).copy(alpha = a), dot * (1 + b * 0.8f) / 2, pt)
             }

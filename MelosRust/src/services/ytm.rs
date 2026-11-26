@@ -1,0 +1,1464 @@
+use crate::core::model::{
+    build_media_id, parse_media_id, AudioSource, Lyrics, NamedPath, NodeItem, NodeKind,
+    StreamContainer, Track,
+};
+use crate::core::{now_sec, JsonStore, HTTP_STATELESS};
+use crate::services::{
+    j_i64, j_objs, j_str, prefs_for, BoxFut, CredentialField, CredentialVariant, LoginDescriptor,
+    LoginStep, MusicService, RadioUpdate, SERVICES,
+};
+use once_cell::sync::Lazy;
+use parking_lot::RwLock;
+use regex::Regex;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+const ORIGIN: &str = "https://music.youtube.com";
+const API: &str = "https://music.youtube.com/youtubei/v1";
+const WEB_VER: &str = "1.20250303.01.00";
+const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+const PARAM_SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
+const PARAM_ALBUMS: &str = "EgWKAQIYAWoKEAkQChAFEAMQBA==";
+const PARAM_ARTISTS: &str = "EgWKAQIgAWoKEAkQChAFEAMQBA==";
+const PARAM_PLAYLISTS: &str = "EgWKAQIoAWoKEAkQChAFEAMQBA==";
+
+static SIZE_PARAM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"=w\d+-h\d+[^&\s]*|=s\d+[^&\s]*").unwrap());
+static DURATION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\d{1,2}:)?\d{1,2}:\d{2}$").unwrap());
+static YEAR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(19|20)\d{2}$").unwrap());
+static WATCH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:music\.|www\.)?youtube\.com/watch\?[^#\s]*\bv=([A-Za-z0-9_-]{11})").unwrap());
+static SHORT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"youtu\.be/([A-Za-z0-9_-]{11})").unwrap());
+static PLAYLIST_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:music\.|www\.)?youtube\.com/playlist\?[^#\s]*\blist=([A-Za-z0-9_-]+)").unwrap());
+static BROWSE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"music\.youtube\.com/browse/([A-Za-z0-9_-]+)").unwrap());
+static CHANNEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:music\.|www\.)?youtube\.com/channel/(UC[A-Za-z0-9_-]+)").unwrap());
+
+pub struct YtmService {
+    prefs: Arc<JsonStore>,
+    continuations: RwLock<HashMap<String, String>>,
+    radio_seen: RwLock<HashMap<String, HashSet<String>>>,
+}
+
+impl YtmService {
+    pub fn new() -> Self {
+        Self {
+            prefs: prefs_for("ytm"),
+            continuations: RwLock::new(HashMap::new()),
+            radio_seen: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn sapisid(&self) -> Option<String> {
+        self.prefs.string("auth.sapisid").filter(|s| !s.is_empty())
+    }
+    fn manual_cookie(&self) -> Option<String> {
+        self.prefs.string("auth.cookie").filter(|s| !s.is_empty())
+    }
+
+    fn sapisid_hash(sapisid: &str) -> String {
+        let now = now_sec();
+        let mut h = Sha1::new();
+        h.update(format!("{now} {sapisid} {ORIGIN}").as_bytes());
+        format!("SAPISIDHASH {now}_{}", hex::encode(h.finalize()))
+    }
+
+    fn web_context() -> Value {
+        json!({
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": WEB_VER,
+                "hl": "ru",
+                "gl": "US"
+            }
+        })
+    }
+
+    async fn post_api(&self, endpoint: &str, body: &Value, extra: &[(&str, &str)]) -> anyhow::Result<Value> {
+        let mut req = HTTP_STATELESS
+            .post(format!("{API}/{endpoint}"))
+            .query(&[("prettyPrint", "false")])
+            .query(extra)
+            .header("Origin", ORIGIN)
+            .header("Referer", format!("{ORIGIN}/"))
+            .header("X-Origin", ORIGIN)
+            .header("X-Youtube-Client-Name", "67")
+            .header("X-Youtube-Client-Version", WEB_VER)
+            .header("User-Agent", WEB_UA);
+        if let Some(sid) = self.sapisid() {
+            req = req
+                .header("Authorization", Self::sapisid_hash(&sid))
+                .header("X-Goog-AuthUser", "0");
+        }
+        if let Some(c) = self.manual_cookie() {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.json(body).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("YouTube Music HTTP {}", resp.status().as_u16());
+        }
+        Ok(resp.json().await?)
+    }
+
+    async fn browse(&self, browse_id: &str, cont: Option<&str>) -> anyhow::Result<Value> {
+        let body = if let Some(c) = cont {
+            json!({ "context": Self::web_context(), "continuation": c })
+        } else {
+            json!({ "context": Self::web_context(), "browseId": browse_id })
+        };
+        let extra = match cont {
+            Some(c) => vec![("ctoken", c), ("continuation", c)],
+            None => vec![],
+        };
+        self.post_api("browse", &body, &extra).await
+    }
+
+    async fn search_raw(&self, query: &str, params: &str, cont: Option<&str>) -> anyhow::Result<Value> {
+        let body = if let Some(c) = cont {
+            json!({ "context": Self::web_context(), "continuation": c })
+        } else {
+            json!({ "context": Self::web_context(), "query": query, "params": params })
+        };
+        let extra = match cont {
+            Some(c) => vec![("ctoken", c), ("continuation", c)],
+            None => vec![],
+        };
+        self.post_api("search", &body, &extra).await
+    }
+
+    fn find_all<'a>(el: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+        match el {
+            Value::Object(m) => {
+                if let Some(v) = m.get(key) {
+                    if v.is_object() {
+                        out.push(v);
+                    }
+                }
+                for v in m.values() {
+                    Self::find_all(v, key, out);
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    Self::find_all(v, key, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_first_str<'a>(el: &'a Value, key: &str) -> Option<&'a str> {
+        match el {
+            Value::Object(m) => {
+                if let Some(s) = m.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    return Some(s);
+                }
+                for v in m.values() {
+                    if let Some(s) = Self::find_first_str(v, key) {
+                        return Some(s);
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    if let Some(s) = Self::find_first_str(v, key) {
+                        return Some(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn runs_text(el: Option<&Value>) -> String {
+        let Some(el) = el else { return String::new() };
+        let joined: String = j_objs(el.get("runs"))
+            .into_iter()
+            .filter_map(|r| j_str(r, "text"))
+            .collect();
+        if !joined.is_empty() {
+            joined
+        } else {
+            j_str(el, "simpleText").unwrap_or("").to_string()
+        }
+    }
+
+    fn resize_thumb(url: Option<&str>, size: usize) -> Option<String> {
+        let u = url.filter(|s| !s.trim().is_empty())?;
+        let u = if u.starts_with("//") { format!("https:{u}") } else { u.to_string() };
+        if u.contains("googleusercontent.com") || u.contains("ggpht.com") {
+            if SIZE_PARAM_RE.is_match(&u) {
+                Some(SIZE_PARAM_RE.replace(&u, format!("=w{size}-h{size}-l90-rj")).to_string())
+            } else {
+                Some(format!("{u}=w{size}-h{size}-l90-rj"))
+            }
+        } else {
+            Some(u)
+        }
+    }
+
+    fn best_thumbs(el: Option<&Value>) -> (Option<String>, Option<String>) {
+        let list = j_objs(el);
+        let best = list
+            .iter()
+            .max_by_key(|t| j_i64(t, "width").unwrap_or(0) * j_i64(t, "height").unwrap_or(1))
+            .or_else(|| list.last())
+            .and_then(|t| j_str(t, "url"));
+        (Self::resize_thumb(best, 226), Self::resize_thumb(best, 800))
+    }
+
+    fn parse_dur(s: &str) -> i64 {
+        let clean = s.trim();
+        if !DURATION_RE.is_match(clean) {
+            return 0;
+        }
+        let p: Vec<i64> = clean.split(':').filter_map(|x| x.parse().ok()).collect();
+        match p.len() {
+            2 => (p[0] * 60 + p[1]) * 1000,
+            3 => (p[0] * 3600 + p[1] * 60 + p[2]) * 1000,
+            _ => 0,
+        }
+    }
+
+    fn next_token(el: &Value) -> Option<String> {
+        let mut a = Vec::new();
+        Self::find_all(el, "nextContinuationData", &mut a);
+        if let Some(tok) = a.first().and_then(|o| j_str(o, "continuation")) {
+            return Some(tok.to_string());
+        }
+        let mut b = Vec::new();
+        Self::find_all(el, "continuationEndpoint", &mut b);
+        b.first()
+            .and_then(|o| o.get("continuationCommand"))
+            .and_then(|c| j_str(c, "token"))
+            .map(str::to_string)
+    }
+
+    fn parse_responsive_track(
+        &self,
+        o: &Value,
+        fb_alb_id: Option<&str>,
+        fb_alb_name: Option<&str>,
+        fb_thumbs: Option<&(Option<String>, Option<String>)>,
+    ) -> Option<Track> {
+        let vid = o
+            .get("playlistItemData")
+            .and_then(|d| j_str(d, "videoId"))
+            .or_else(|| o.get("overlay").and_then(|x| Self::find_first_str(x, "videoId")))
+            .or_else(|| o.get("flexColumns").and_then(|x| Self::find_first_str(x, "videoId")))?
+            .to_string();
+        let cols: Vec<&Value> = j_objs(o.get("flexColumns"))
+            .into_iter()
+            .filter_map(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+            .collect();
+        let title = Self::runs_text(cols.first().and_then(|c| c.get("text")));
+        if title.is_empty() {
+            return None;
+        }
+        let mut artist_ids = Vec::new();
+        let mut artist_names = Vec::new();
+        let mut album_id = fb_alb_id.map(str::to_string);
+        let mut album_name = fb_alb_name.map(str::to_string);
+        let mut dur_ms = 0i64;
+        let mut year = None;
+
+        for c in cols.iter().skip(1) {
+            for r in j_objs(c.get("text").and_then(|t| t.get("runs"))) {
+                let t = j_str(r, "text").unwrap_or("").trim();
+                if t.is_empty() || matches!(t, "•" | "·" | "," | "&") {
+                    continue;
+                }
+                let bid = r
+                    .get("navigationEndpoint")
+                    .and_then(|n| n.get("browseEndpoint"))
+                    .and_then(|b| j_str(b, "browseId"));
+                if let Some(b) = bid {
+                    if b.starts_with("UC") {
+                        artist_ids.push(b.to_string());
+                        artist_names.push(t.to_string());
+                        continue;
+                    }
+                    if b.starts_with("MPREb_") || b.starts_with("OLAK5uy_") {
+                        album_id = Some(b.to_string());
+                        album_name = Some(t.to_string());
+                        continue;
+                    }
+                }
+                if DURATION_RE.is_match(t) {
+                    dur_ms = Self::parse_dur(t);
+                } else if YEAR_RE.is_match(t) {
+                    year = t.parse().ok();
+                }
+            }
+        }
+        if dur_ms == 0 {
+            for c in j_objs(o.get("fixedColumns")) {
+                if let Some(fc) = c.get("musicResponsiveListItemFixedColumnRenderer") {
+                    for r in j_objs(fc.get("text").and_then(|t| t.get("runs"))) {
+                        let t = j_str(r, "text").unwrap_or("").trim();
+                        if DURATION_RE.is_match(t) {
+                            dur_ms = Self::parse_dur(t);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if artist_names.is_empty() {
+            if let Some(c1) = cols.get(1) {
+                for r in j_objs(c1.get("text").and_then(|t| t.get("runs"))) {
+                    let t = j_str(r, "text").unwrap_or("").trim();
+                    let low = t.to_lowercase();
+                    if !t.is_empty()
+                        && !matches!(t, "•" | "·")
+                        && !DURATION_RE.is_match(t)
+                        && !matches!(low.as_str(), "song" | "песня" | "трек" | "video" | "видео")
+                    {
+                        artist_names.push(t.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if artist_names.is_empty() {
+            artist_names.push("YouTube Music".into());
+        }
+        let thumbs = Self::best_thumbs(
+            o.get("thumbnail")
+                .and_then(|t| t.get("musicThumbnailRenderer"))
+                .and_then(|m| m.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+        );
+        let small = thumbs.0.or_else(|| fb_thumbs.and_then(|x| x.0.clone()));
+        let big = thumbs.1.or_else(|| fb_thumbs.and_then(|x| x.1.clone()));
+        let idx = Self::runs_text(o.get("index")).parse::<i32>().ok();
+        let mut badges = Vec::new();
+        if let Some(b) = o.get("badges") {
+            Self::find_all(b, "musicInlineBadgeRenderer", &mut badges);
+        }
+        let explicit = badges
+            .iter()
+            .any(|b| b.get("icon").and_then(|i| j_str(i, "iconType")) == Some("MUSIC_EXPLICIT_BADGE"));
+        Some(Track {
+            id: vid.clone(),
+            service_id: "ytm".into(),
+            media_id: build_media_id("ytm", &vid),
+            node_path: format!("ytm/track-{vid}"),
+            title,
+            subtitle: None,
+            artist_ids,
+            artist_names,
+            duration_ms: dur_ms,
+            sources: vec![
+                AudioSource::new("m4a-128", Some(format!("ytm:{vid}")), "m4a", 128, StreamContainer::Progressive),
+                AudioSource::new("opus-160", Some(format!("ytm:{vid}")), "opus", 160, StreamContainer::Progressive),
+            ],
+            album_id,
+            album_name,
+            small_cover_url: small,
+            big_cover_url: big,
+            service_url: Some(format!("{ORIGIN}/watch?v={vid}")),
+            genre: None,
+            explicit,
+            index_in_album: idx,
+            year,
+            gain_db: None,
+            peak: None,
+            extra: HashMap::new(),
+        })
+    }
+
+    fn parse_panel_track(&self, o: &Value) -> Option<Track> {
+        let vid = j_str(o, "videoId").filter(|s| !s.is_empty())?.to_string();
+        let title = Self::runs_text(o.get("title"));
+        if title.is_empty() {
+            return None;
+        }
+        let mut artist_ids = Vec::new();
+        let mut artist_names = Vec::new();
+        let mut album_id = None;
+        let mut album_name = None;
+        let mut year = None;
+        for r in j_objs(o.get("longBylineText").and_then(|x| x.get("runs"))) {
+            let t = j_str(r, "text").unwrap_or("").trim();
+            if t.is_empty() || matches!(t, "•" | "·" | "," | "&") {
+                continue;
+            }
+            let bid = r
+                .get("navigationEndpoint")
+                .and_then(|n| n.get("browseEndpoint"))
+                .and_then(|b| j_str(b, "browseId"));
+            if let Some(b) = bid {
+                if b.starts_with("UC") {
+                    artist_ids.push(b.to_string());
+                    artist_names.push(t.to_string());
+                } else if b.starts_with("MPREb_") || b.starts_with("OLAK5uy_") {
+                    album_id = Some(b.to_string());
+                    album_name = Some(t.to_string());
+                }
+            } else if YEAR_RE.is_match(t) {
+                year = t.parse().ok();
+            }
+        }
+        if artist_names.is_empty() {
+            let sb = Self::runs_text(o.get("shortBylineText"));
+            artist_names.push(if sb.is_empty() { "YouTube Music".into() } else { sb });
+        }
+        let (small, big) = Self::best_thumbs(o.get("thumbnail").and_then(|t| t.get("thumbnails")));
+        Some(Track {
+            id: vid.clone(),
+            service_id: "ytm".into(),
+            media_id: build_media_id("ytm", &vid),
+            node_path: format!("ytm/track-{vid}"),
+            title,
+            subtitle: None,
+            artist_ids,
+            artist_names,
+            duration_ms: Self::parse_dur(&Self::runs_text(o.get("lengthText"))),
+            sources: vec![
+                AudioSource::new("m4a-128", Some(format!("ytm:{vid}")), "m4a", 128, StreamContainer::Progressive),
+                AudioSource::new("opus-160", Some(format!("ytm:{vid}")), "opus", 160, StreamContainer::Progressive),
+            ],
+            album_id,
+            album_name,
+            small_cover_url: small,
+            big_cover_url: big,
+            service_url: Some(format!("{ORIGIN}/watch?v={vid}")),
+            genre: None,
+            explicit: false,
+            index_in_album: None,
+            year,
+            gain_db: None,
+            peak: None,
+            extra: HashMap::new(),
+        })
+    }
+
+    fn parse_album_item(&self, o: &Value, two_row: bool) -> Option<NodeItem> {
+        let bid = o
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+            .and_then(|b| j_str(b, "browseId"))?;
+        if !bid.starts_with("MPREb_") && !bid.starts_with("OLAK5uy_") {
+            return None;
+        }
+        let (title, summary, thumbs) = if two_row {
+            let title = Self::runs_text(o.get("title"));
+            let sub = Self::runs_text(o.get("subtitle"));
+            let th = Self::best_thumbs(
+                o.get("thumbnailRenderer")
+                    .and_then(|t| t.get("musicThumbnailRenderer"))
+                    .and_then(|m| m.get("thumbnail"))
+                    .and_then(|t| t.get("thumbnails")),
+            );
+            (title, if sub.is_empty() { None } else { Some(sub) }, th)
+        } else {
+            let cols: Vec<&Value> = j_objs(o.get("flexColumns"))
+                .into_iter()
+                .filter_map(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+                .collect();
+            let title = Self::runs_text(cols.first().and_then(|c| c.get("text")));
+            let sub = Self::runs_text(cols.get(1).and_then(|c| c.get("text")));
+            let th = Self::best_thumbs(
+                o.get("thumbnail")
+                    .and_then(|t| t.get("musicThumbnailRenderer"))
+                    .and_then(|m| m.get("thumbnail"))
+                    .and_then(|t| t.get("thumbnails")),
+            );
+            (title, if sub.is_empty() { None } else { Some(sub) }, th)
+        };
+        if title.is_empty() {
+            return None;
+        }
+        Some(NodeItem {
+            id: bid.to_string(),
+            service_id: "ytm".into(),
+            path: format!("ytm/album-{bid}"),
+            name: title,
+            summary,
+            kind: NodeKind::Album,
+            content_kind: NodeKind::Track,
+            pageable: false,
+            searchable: false,
+            small_cover_url: thumbs.0,
+            big_cover_url: thumbs.1,
+            service_url: Some(format!("{ORIGIN}/browse/{bid}")),
+            cursor: None,
+            track: None,
+        })
+    }
+
+    fn parse_artist_item(&self, o: &Value) -> Option<NodeItem> {
+        let bid = o
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+            .and_then(|b| j_str(b, "browseId"))?;
+        if !bid.starts_with("UC") {
+            return None;
+        }
+        let cols: Vec<&Value> = j_objs(o.get("flexColumns"))
+            .into_iter()
+            .filter_map(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+            .collect();
+        let name = Self::runs_text(cols.first().and_then(|c| c.get("text")));
+        if name.is_empty() {
+            return None;
+        }
+        let th = Self::best_thumbs(
+            o.get("thumbnail")
+                .and_then(|t| t.get("musicThumbnailRenderer"))
+                .and_then(|m| m.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+        );
+        Some(NodeItem {
+            id: bid.to_string(),
+            service_id: "ytm".into(),
+            path: format!("ytm/artist-{bid}"),
+            name,
+            summary: None,
+            kind: NodeKind::Artist,
+            content_kind: NodeKind::Directory,
+            pageable: false,
+            searchable: false,
+            small_cover_url: th.0,
+            big_cover_url: th.1,
+            service_url: Some(format!("{ORIGIN}/channel/{bid}")),
+            cursor: None,
+            track: None,
+        })
+    }
+
+    fn parse_playlist_item(&self, o: &Value, two_row: bool) -> Option<NodeItem> {
+        let bid = o
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+            .and_then(|b| j_str(b, "browseId"))?;
+        let pid = bid.strip_prefix("VL").unwrap_or(bid);
+        if pid.is_empty() || pid == "LM" || bid.starts_with("UC") || bid.starts_with("MPREb_") {
+            return None;
+        }
+        let (title, sub, th) = if two_row {
+            let t = Self::runs_text(o.get("title"));
+            let s = Self::runs_text(o.get("subtitle"));
+            let th = Self::best_thumbs(
+                o.get("thumbnailRenderer")
+                    .and_then(|t| t.get("musicThumbnailRenderer"))
+                    .and_then(|m| m.get("thumbnail"))
+                    .and_then(|t| t.get("thumbnails")),
+            );
+            (t, if s.is_empty() { None } else { Some(s) }, th)
+        } else {
+            let cols: Vec<&Value> = j_objs(o.get("flexColumns"))
+                .into_iter()
+                .filter_map(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+                .collect();
+            let t = Self::runs_text(cols.first().and_then(|c| c.get("text")));
+            let s = Self::runs_text(cols.get(1).and_then(|c| c.get("text")));
+            let th = Self::best_thumbs(
+                o.get("thumbnail")
+                    .and_then(|t| t.get("musicThumbnailRenderer"))
+                    .and_then(|m| m.get("thumbnail"))
+                    .and_then(|t| t.get("thumbnails")),
+            );
+            (t, if s.is_empty() { None } else { Some(s) }, th)
+        };
+        if title.is_empty() {
+            return None;
+        }
+        Some(NodeItem {
+            id: pid.to_string(),
+            service_id: "ytm".into(),
+            path: format!("ytm/playlist-{pid}"),
+            name: title,
+            summary: sub,
+            kind: NodeKind::Playlist,
+            content_kind: NodeKind::Track,
+            pageable: true,
+            searchable: false,
+            small_cover_url: th.0,
+            big_cover_url: th.1,
+            service_url: Some(format!("{ORIGIN}/playlist?list={pid}")),
+            cursor: None,
+            track: None,
+        })
+    }
+
+    async fn resolve_direct_player(&self, video_id: &str, for_download: bool) -> Option<AudioSource> {
+        let clients = [
+            (
+                "ANDROID_VR",
+                "1.61.48",
+                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "28",
+                json!({"osName": "Android", "osVersion": "12L", "androidSdkVersion": 32}),
+            ),
+            (
+                "IOS",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                "5",
+                json!({"deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82"}),
+            ),
+            ("WEB_REMIX", WEB_VER, WEB_UA, "67", json!({})),
+        ];
+        let max_kbps = if for_download {
+            100_000
+        } else {
+            crate::audio::player::PLAYER.quality().max_kbps()
+        };
+        let mut hls_fallback: Option<AudioSource> = None;
+        for (name, ver, ua, cid, extra) in clients {
+            let mut client = json!({
+                "clientName": name,
+                "clientVersion": ver,
+                "hl": "ru",
+                "gl": "US"
+            });
+            if let (Some(cm), Some(em)) = (client.as_object_mut(), extra.as_object()) {
+                for (k, v) in em {
+                    cm.insert(k.clone(), v.clone());
+                }
+            }
+            let body = json!({
+                "context": { "client": client },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let Ok(resp) = HTTP_STATELESS
+                .post(format!("{API}/player"))
+                .query(&[("prettyPrint", "false")])
+                .header("User-Agent", ua)
+                .header("X-Youtube-Client-Name", cid)
+                .header("X-Youtube-Client-Version", ver)
+                .header("Origin", ORIGIN)
+                .json(&body)
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<Value>().await else { continue };
+            let Some(sd) = val.get("streamingData") else { continue };
+            // Исключаем WebM/Opus сразу внутри цикла, чтобы не заблокировать следующий клиент с M4A/AAC
+            let mut formats: Vec<&Value> = j_objs(sd.get("adaptiveFormats"))
+                .into_iter()
+                .filter(|f| {
+                    let mime = j_str(f, "mimeType").unwrap_or("");
+                    mime.starts_with("audio/")
+                        && !mime.contains("opus")
+                        && !mime.contains("webm")
+                        && j_str(f, "url").map(|u| !u.is_empty()).unwrap_or(false)
+                })
+                .collect();
+            if !formats.is_empty() {
+                formats.sort_by_key(|f| {
+                    let mime = j_str(f, "mimeType").unwrap_or("");
+                    let is_mp4 = if mime.contains("mp4") || mime.contains("aac") { 0 } else { 1 };
+                    let kbps = (j_i64(f, "bitrate").unwrap_or(0) / 1000) as u32;
+                    let over = if kbps <= max_kbps { 0 } else { 1 };
+                    (is_mp4, over, std::cmp::Reverse(kbps))
+                });
+                let best = formats[0];
+                let url = j_str(best, "url")?.to_string();
+                let mime = j_str(best, "mimeType").unwrap_or("");
+                let ext = if mime.contains("mp4") || mime.contains("aac") {
+                    "m4a"
+                } else {
+                    "mp3"
+                };
+                let kbps = ((j_i64(best, "bitrate").unwrap_or(128_000) / 1000) as u32).max(64);
+                return Some(AudioSource::new("ytm-direct", Some(url), ext, kbps, StreamContainer::Progressive));
+            }
+            if hls_fallback.is_none() {
+                if let Some(hls) = j_str(sd, "hlsManifestUrl").filter(|s| !s.is_empty()) {
+                    hls_fallback = Some(AudioSource::new("ytm-hls", Some(hls.to_string()), "m4a", 128, StreamContainer::Hls));
+                }
+            }
+        }
+        hls_fallback
+    }
+
+    async fn resolve_via_bridge(&self, track: &Track, for_download: bool) -> anyhow::Result<AudioSource> {
+        let artist = track.artists_str();
+        let q = if artist.is_empty() || artist == "YouTube Music" {
+            track.title.clone()
+        } else {
+            format!("{artist} {}", track.title)
+        };
+        let ref_t = crate::search::RefTrack {
+            artists: track.artist_names.clone(),
+            title: track.full_title(),
+            duration_ms: track.duration_ms,
+            picture: None,
+            rank: 0,
+            source: "ytm",
+        };
+        let want_title = crate::search::norm(&track.title);
+        for sid in ["ynd", "vk", "sc"] {
+            let Some(svc) = SERVICES.by_id(sid) else { continue };
+            let Some(root) = svc
+                .root_nodes()
+                .into_iter()
+                .find(|r| r.searchable && r.content_kind == NodeKind::Track)
+            else {
+                continue;
+            };
+            let sn = svc.specify_search(&root, &q);
+            if let Ok(items) = svc.get_node_content(&sn.path, Some(0)).await {
+                let cands: Vec<Track> = items
+                    .into_iter()
+                    .filter_map(|i| i.track)
+                    .filter(|t| !t.is_partial())
+                    .collect();
+                if cands.is_empty() {
+                    continue;
+                }
+                let groups = crate::search::group_tracks(&q, &cands, &[ref_t.clone()], false, &|_| None);
+                let matched = groups.into_iter().find(|g| {
+                    if g.original {
+                        return true;
+                    }
+                    let ct = crate::search::norm(&g.best.track.full_title());
+                    let title_ok = !want_title.is_empty() && (ct.contains(&want_title) || want_title.contains(&ct));
+                    let dur_ok = track.duration_ms <= 0
+                        || g.best.track.duration_ms <= 0
+                        || (track.duration_ms - g.best.track.duration_ms).abs() < 15_000;
+                    title_ok && dur_ok && g.score >= 0.8
+                });
+                if let Some(g) = matched {
+                    if let Ok(src) = svc.resolve_best_source(&g.best.track, for_download).await {
+                        return Ok(src);
+                    }
+                }
+            }
+        }
+        anyhow::bail!("Не удалось получить аудиопоток YouTube Music")
+    }
+}
+
+impl MusicService for YtmService {
+    fn id(&self) -> &'static str {
+        "ytm"
+    }
+    fn name(&self) -> &'static str {
+        "YouTube Music"
+    }
+    fn is_logged(&self) -> bool {
+        self.sapisid().is_some()
+    }
+    fn login_info(&self) -> String {
+        if self.is_logged() {
+            self.prefs.string("auth.name").unwrap_or_else(|| "Google".into())
+        } else {
+            String::new()
+        }
+    }
+    fn supports_likes(&self) -> bool {
+        self.is_logged()
+    }
+
+    fn login_descriptor(&self) -> Option<LoginDescriptor> {
+        Some(LoginDescriptor {
+            web_label: Some("Открыть music.youtube.com"),
+            web_url_hint: Some(ORIGIN.into()),
+            help_text: "Поиск, чарты и новинки работают без входа. Для библиотеки и лайков вставьте заголовок Cookie с music.youtube.com (должен содержать SAPISID)",
+            variants: vec![CredentialVariant {
+                id: "cookie",
+                label: "Cookie",
+                fields: vec![CredentialField {
+                    id: "cookie",
+                    label: "Cookie с music.youtube.com",
+                    secure: true,
+                }],
+            }],
+        })
+    }
+
+    fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
+        Box::pin(async {
+            crate::platform::open_url(ORIGIN);
+            Ok(Some("Войдите на music.youtube.com и вставьте Cookie с SAPISID".into()))
+        })
+    }
+
+    fn credentials_login(
+        &self,
+        _variant_id: &str,
+        args: HashMap<String, String>,
+    ) -> BoxFut<'_, anyhow::Result<LoginStep>> {
+        Box::pin(async move {
+            let raw = args.get("cookie").cloned().unwrap_or_default().trim().to_string();
+            let sapisid = raw
+                .split(';')
+                .filter_map(|p| p.trim().split_once('='))
+                .find(|(k, _)| matches!(k.trim(), "SAPISID" | "__Secure-3PAPISID"))
+                .map(|(_, v)| v.trim().to_string())
+                .ok_or_else(|| anyhow::anyhow!("В Cookie не найден SAPISID"))?;
+            self.prefs.put_str("auth.cookie", raw);
+            self.prefs.put_str("auth.sapisid", sapisid);
+            // Проверяем реальную авторизацию через account/account_menu (не публичный browse)
+            let body = json!({ "context": Self::web_context() });
+            match self.post_api("account/account_menu", &body, &[]).await {
+                Ok(val) => {
+                    let mut hdrs = Vec::new();
+                    Self::find_all(&val, "activeAccountHeaderRenderer", &mut hdrs);
+                    if let Some(hdr) = hdrs.first() {
+                        let name = Self::runs_text(hdr.get("accountName"));
+                        let label = if name.trim().is_empty() {
+                            "YouTube Music".to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        self.prefs.put_str("auth.name", label);
+                        Ok(LoginStep::Success)
+                    } else {
+                        self.logout();
+                        anyhow::bail!("Cookie не авторизованы в YouTube Music (сессия устарела)")
+                    }
+                }
+                Err(e) => {
+                    self.logout();
+                    anyhow::bail!("Cookie не приняты YouTube Music: {e}")
+                }
+            }
+        })
+    }
+
+    fn logout(&self) {
+        for k in ["auth.cookie", "auth.sapisid", "auth.name"] {
+            self.prefs.remove(k);
+        }
+    }
+
+    fn root_nodes(&self) -> Vec<NodeItem> {
+        let mut out = vec![
+            NodeItem::root("ytm", "charts", "Чарты", NodeKind::Directory, NodeKind::Track, false, false),
+            NodeItem::root("ytm", "newReleases", "Новинки", NodeKind::Directory, NodeKind::Album, false, false),
+        ];
+        if self.is_logged() {
+            out.extend([
+                NodeItem::root("ytm", "myTracks", "Понравившиеся", NodeKind::Directory, NodeKind::Track, true, false),
+                NodeItem::root("ytm", "myPlaylists", "Плейлисты", NodeKind::Directory, NodeKind::Playlist, true, false),
+                NodeItem::root("ytm", "myAlbums", "Альбомы", NodeKind::Directory, NodeKind::Album, true, false),
+                NodeItem::root("ytm", "myArtists", "Исполнители", NodeKind::Directory, NodeKind::Artist, false, false),
+                NodeItem::root("ytm", "history", "История", NodeKind::Directory, NodeKind::Track, false, false),
+            ]);
+        }
+        out.extend([
+            NodeItem::root("ytm", "searchTracks", "Треки", NodeKind::Directory, NodeKind::Track, true, true),
+            NodeItem::root("ytm", "searchAlbums", "Альбомы", NodeKind::Directory, NodeKind::Album, true, true),
+            NodeItem::root("ytm", "searchArtists", "Исполнители", NodeKind::Directory, NodeKind::Artist, true, true),
+            NodeItem::root("ytm", "searchPlaylists", "Плейлисты", NodeKind::Directory, NodeKind::Playlist, true, true),
+        ]);
+        out
+    }
+
+    fn get_node(&self, path: &str) -> BoxFut<'_, anyhow::Result<NodeItem>> {
+        let path = path.to_string();
+        Box::pin(async move {
+            let rest = path.strip_prefix("ytm/").unwrap_or(&path);
+            if let Some(bid) = rest.strip_prefix("album-") {
+                let r = self.browse(bid, None).await?;
+                let mut h = Vec::new();
+                Self::find_all(&r, "musicResponsiveHeaderRenderer", &mut h);
+                if h.is_empty() {
+                    Self::find_all(&r, "musicDetailHeaderRenderer", &mut h);
+                }
+                let hdr = h.first().copied();
+                let title = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let th = Self::best_thumbs(
+                    hdr.and_then(|x| x.get("thumbnail"))
+                        .and_then(|t| t.get("musicThumbnailRenderer").or_else(|| t.get("croppedSquareThumbnailRenderer")))
+                        .and_then(|m| m.get("thumbnail"))
+                        .and_then(|t| t.get("thumbnails")),
+                );
+                return Ok(NodeItem {
+                    id: bid.to_string(),
+                    service_id: "ytm".into(),
+                    path: format!("ytm/album-{bid}"),
+                    name: if title.is_empty() { "Альбом".into() } else { title },
+                    summary: None,
+                    kind: NodeKind::Album,
+                    content_kind: NodeKind::Track,
+                    pageable: false,
+                    searchable: false,
+                    small_cover_url: th.0,
+                    big_cover_url: th.1,
+                    service_url: Some(format!("{ORIGIN}/browse/{bid}")),
+                    cursor: None,
+                    track: None,
+                });
+            }
+            if let Some(pid) = rest.strip_prefix("playlist-") {
+                let bid = if pid.starts_with("VL") { pid.to_string() } else { format!("VL{pid}") };
+                let r = self.browse(&bid, None).await?;
+                let mut h = Vec::new();
+                Self::find_all(&r, "musicResponsiveHeaderRenderer", &mut h);
+                if h.is_empty() {
+                    Self::find_all(&r, "musicDetailHeaderRenderer", &mut h);
+                }
+                let hdr = h.first().copied();
+                let title = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let clean = bid.strip_prefix("VL").unwrap_or(&bid).to_string();
+                let th = Self::best_thumbs(
+                    hdr.and_then(|x| x.get("thumbnail"))
+                        .and_then(|t| t.get("musicThumbnailRenderer").or_else(|| t.get("croppedSquareThumbnailRenderer")))
+                        .and_then(|m| m.get("thumbnail"))
+                        .and_then(|t| t.get("thumbnails")),
+                );
+                return Ok(NodeItem {
+                    id: clean.clone(),
+                    service_id: "ytm".into(),
+                    path: format!("ytm/playlist-{clean}"),
+                    name: if title.is_empty() { "Плейлист".into() } else { title },
+                    summary: None,
+                    kind: NodeKind::Playlist,
+                    content_kind: NodeKind::Track,
+                    pageable: true,
+                    searchable: false,
+                    small_cover_url: th.0,
+                    big_cover_url: th.1,
+                    service_url: Some(format!("{ORIGIN}/playlist?list={clean}")),
+                    cursor: None,
+                    track: None,
+                });
+            }
+            if let Some(aid) = rest.strip_prefix("artist-") {
+                if let Some(id) = aid.strip_suffix("/popular") {
+                    return Ok(NodeItem::root("ytm", &format!("artist-{id}/popular"), "Популярные треки", NodeKind::Directory, NodeKind::Track, false, false));
+                }
+                if let Some(id) = aid.strip_suffix("/albums") {
+                    return Ok(NodeItem::root("ytm", &format!("artist-{id}/albums"), "Альбомы", NodeKind::Directory, NodeKind::Album, false, false));
+                }
+                let r = self.browse(aid, None).await?;
+                let mut h = Vec::new();
+                for key in ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer", "musicHeaderRenderer"] {
+                    Self::find_all(&r, key, &mut h);
+                    if !h.is_empty() {
+                        break;
+                    }
+                }
+                let hdr = h.first().copied();
+                let name = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let th = Self::best_thumbs(
+                    hdr.and_then(|x| x.get("thumbnail").or_else(|| x.get("foregroundThumbnail")))
+                        .and_then(|t| t.get("musicThumbnailRenderer"))
+                        .and_then(|m| m.get("thumbnail"))
+                        .and_then(|t| t.get("thumbnails")),
+                );
+                return Ok(NodeItem {
+                    id: aid.to_string(),
+                    service_id: "ytm".into(),
+                    path: format!("ytm/artist-{aid}"),
+                    name: if name.is_empty() { "Исполнитель".into() } else { name },
+                    summary: None,
+                    kind: NodeKind::Artist,
+                    content_kind: NodeKind::Directory,
+                    pageable: false,
+                    searchable: false,
+                    small_cover_url: th.0,
+                    big_cover_url: th.1,
+                    service_url: Some(format!("{ORIGIN}/channel/{aid}")),
+                    cursor: None,
+                    track: None,
+                });
+            }
+            if let Some(vid) = rest.strip_prefix("radio-") {
+                let n = self.get_node(&format!("ytm/track-{vid}")).await?;
+                let t = n.track.ok_or_else(|| anyhow::anyhow!("Трек недоступен"))?;
+                return Ok(NodeItem {
+                    id: t.id.clone(),
+                    service_id: "ytm".into(),
+                    path: format!("ytm/radio-{}", t.id),
+                    name: format!("Волна: {}", t.title),
+                    summary: Some(t.artists_str()),
+                    kind: NodeKind::Radio,
+                    content_kind: NodeKind::Track,
+                    pageable: true,
+                    searchable: false,
+                    small_cover_url: t.small_cover_url,
+                    big_cover_url: t.big_cover_url,
+                    service_url: t.service_url,
+                    cursor: Some(t.id),
+                    track: None,
+                });
+            }
+            if let Some(vid) = rest.strip_prefix("track-") {
+                if let Some(id) = vid.strip_suffix("/similar") {
+                    return Ok(NodeItem::root("ytm", &format!("track-{id}/similar"), "Похожие треки", NodeKind::Directory, NodeKind::Track, false, false));
+                }
+                let r = self
+                    .post_api(
+                        "next",
+                        &json!({ "context": Self::web_context(), "videoId": vid, "playlistId": format!("RDAMVM{vid}") }),
+                        &[],
+                    )
+                    .await?;
+                let mut panels = Vec::new();
+                Self::find_all(&r, "playlistPanelVideoRenderer", &mut panels);
+                if let Some(t) = panels
+                    .into_iter()
+                    .find(|p| j_str(p, "videoId") == Some(vid))
+                    .and_then(|p| self.parse_panel_track(p))
+                {
+                    return Ok(NodeItem::from_track(t));
+                }
+                anyhow::bail!("Трек {vid} недоступен")
+            }
+            if let Some(n) = self.root_nodes().into_iter().find(|n| n.path == path || n.id == rest) {
+                return Ok(n);
+            }
+            anyhow::bail!("Раздел {path} не найден")
+        })
+    }
+
+    fn get_node_content(&self, path: &str, page: Option<usize>) -> BoxFut<'_, anyhow::Result<Vec<NodeItem>>> {
+        let path = path.to_string();
+        Box::pin(async move {
+            let rest = path.strip_prefix("ytm/").unwrap_or(&path);
+            let p = page.unwrap_or(0);
+
+            if rest == "charts" {
+                let r = self.browse("FEmusic_charts", None).await?;
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                let tracks: Vec<NodeItem> = rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_responsive_track(o, None, None, None))
+                    .filter(|t| seen.insert(t.id.clone()))
+                    .map(NodeItem::from_track)
+                    .collect();
+                return Ok(tracks);
+            }
+            if rest == "newReleases" {
+                let r = self.browse("FEmusic_new_releases_albums", None).await?;
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicTwoRowItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                let mut albums: Vec<NodeItem> = rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_album_item(o, true))
+                    .filter(|a| seen.insert(a.id.clone()))
+                    .collect();
+                if albums.is_empty() {
+                    let r2 = self.browse("FEmusic_explore", None).await?;
+                    let mut rows2 = Vec::new();
+                    Self::find_all(&r2, "musicTwoRowItemRenderer", &mut rows2);
+                    albums = rows2
+                        .into_iter()
+                        .filter_map(|o| self.parse_album_item(o, true))
+                        .filter(|a| seen.insert(a.id.clone()))
+                        .collect();
+                }
+                return Ok(albums);
+            }
+            if matches!(rest, "myTracks" | "myPlaylists" | "myAlbums" | "myArtists" | "history") {
+                let bid = match rest {
+                    "myTracks" => "FEmusic_liked_videos",
+                    "myPlaylists" => "FEmusic_liked_playlists",
+                    "myAlbums" => "FEmusic_liked_albums",
+                    "myArtists" => "FEmusic_library_corpus_track_artists",
+                    _ => "FEmusic_history",
+                };
+                let r = if p == 0 {
+                    let pref = format!("b:{bid}:");
+                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
+                    self.browse(bid, None).await?
+                } else {
+                    let Some(tok) = self.continuations.read().get(&format!("b:{bid}:{p}")).cloned() else {
+                        return Ok(Vec::new());
+                    };
+                    self.browse(bid, Some(&tok)).await?
+                };
+                if let Some(nt) = Self::next_token(&r) {
+                    self.continuations.write().insert(format!("b:{bid}:{}", p + 1), nt);
+                }
+                let mut seen = HashSet::new();
+                let mut resp = Vec::new();
+                let mut two = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut resp);
+                Self::find_all(&r, "musicTwoRowItemRenderer", &mut two);
+                return Ok(match rest {
+                    "myTracks" | "history" => resp
+                        .into_iter()
+                        .filter_map(|o| self.parse_responsive_track(o, None, None, None))
+                        .filter(|t| seen.insert(t.id.clone()))
+                        .map(NodeItem::from_track)
+                        .collect(),
+                    "myPlaylists" => two
+                        .into_iter()
+                        .filter_map(|o| self.parse_playlist_item(o, true))
+                        .chain(resp.into_iter().filter_map(|o| self.parse_playlist_item(o, false)))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                    "myAlbums" => two
+                        .into_iter()
+                        .filter_map(|o| self.parse_album_item(o, true))
+                        .chain(resp.into_iter().filter_map(|o| self.parse_album_item(o, false)))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                    _ => resp
+                        .into_iter()
+                        .filter_map(|o| self.parse_artist_item(o))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                });
+            }
+            if let Some((kind_key, enc_q)) = rest.split_once("/q/") {
+                let q = urlencoding::decode(enc_q).unwrap_or_default().to_string();
+                let param = match kind_key {
+                    "searchTracks" => PARAM_SONGS,
+                    "searchAlbums" => PARAM_ALBUMS,
+                    "searchArtists" => PARAM_ARTISTS,
+                    "searchPlaylists" => PARAM_PLAYLISTS,
+                    _ => PARAM_SONGS,
+                };
+                let ckey = format!("s:{kind_key}:{q}");
+                let r = if p == 0 {
+                    let pref = format!("{ckey}:");
+                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
+                    self.search_raw(&q, param, None).await?
+                } else {
+                    let Some(tok) = self.continuations.read().get(&format!("{ckey}:{p}")).cloned() else {
+                        return Ok(Vec::new());
+                    };
+                    self.search_raw(&q, param, Some(&tok)).await?
+                };
+                if let Some(nt) = Self::next_token(&r) {
+                    self.continuations.write().insert(format!("{ckey}:{}", p + 1), nt);
+                }
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                return Ok(match kind_key {
+                    "searchTracks" => rows
+                        .into_iter()
+                        .filter_map(|o| self.parse_responsive_track(o, None, None, None))
+                        .filter(|t| seen.insert(t.id.clone()))
+                        .map(NodeItem::from_track)
+                        .collect(),
+                    "searchAlbums" => rows
+                        .into_iter()
+                        .filter_map(|o| self.parse_album_item(o, false))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                    "searchArtists" => rows
+                        .into_iter()
+                        .filter_map(|o| self.parse_artist_item(o))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                    _ => rows
+                        .into_iter()
+                        .filter_map(|o| self.parse_playlist_item(o, false))
+                        .filter(|n| seen.insert(n.id.clone()))
+                        .collect(),
+                });
+            }
+            if let Some(bid) = rest.strip_prefix("album-") {
+                let r = self.browse(bid, None).await?;
+                let mut h = Vec::new();
+                Self::find_all(&r, "musicResponsiveHeaderRenderer", &mut h);
+                if h.is_empty() {
+                    Self::find_all(&r, "musicDetailHeaderRenderer", &mut h);
+                }
+                let hdr = h.first().copied();
+                let title = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let th = Self::best_thumbs(
+                    hdr.and_then(|x| x.get("thumbnail"))
+                        .and_then(|t| t.get("musicThumbnailRenderer").or_else(|| t.get("croppedSquareThumbnailRenderer")))
+                        .and_then(|m| m.get("thumbnail"))
+                        .and_then(|t| t.get("thumbnails")),
+                );
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
+                return Ok(rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_responsive_track(o, Some(bid), Some(&title), Some(&th)))
+                    .map(NodeItem::from_track)
+                    .collect());
+            }
+            if let Some(pid) = rest.strip_prefix("playlist-") {
+                let bid = if pid.starts_with("VL") { pid.to_string() } else { format!("VL{pid}") };
+                let r = if p == 0 {
+                    let pref = format!("b:{bid}:");
+                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
+                    self.browse(&bid, None).await?
+                } else {
+                    let Some(tok) = self.continuations.read().get(&format!("b:{bid}:{p}")).cloned() else {
+                        return Ok(Vec::new());
+                    };
+                    self.browse(&bid, Some(&tok)).await?
+                };
+                if let Some(nt) = Self::next_token(&r) {
+                    self.continuations.write().insert(format!("b:{bid}:{}", p + 1), nt);
+                }
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                return Ok(rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_responsive_track(o, None, None, None))
+                    .filter(|t| seen.insert(t.id.clone()))
+                    .map(NodeItem::from_track)
+                    .collect());
+            }
+            if let Some(vid) = rest.strip_prefix("track-").and_then(|s| s.strip_suffix("/similar")) {
+                let r = self
+                    .post_api(
+                        "next",
+                        &json!({ "context": Self::web_context(), "videoId": vid, "playlistId": format!("RDAMVM{vid}"), "isAudioOnly": true }),
+                        &[],
+                    )
+                    .await?;
+                let mut panels = Vec::new();
+                Self::find_all(&r, "playlistPanelVideoRenderer", &mut panels);
+                let mut seen = HashSet::new();
+                return Ok(panels
+                    .into_iter()
+                    .filter_map(|o| self.parse_panel_track(o))
+                    .filter(|t| t.id != vid && seen.insert(t.id.clone()))
+                    .map(NodeItem::from_track)
+                    .collect());
+            }
+            if let Some(aid) = rest.strip_prefix("artist-").and_then(|s| s.strip_suffix("/popular")) {
+                let r = self.browse(aid, None).await?;
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                return Ok(rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_responsive_track(o, None, None, None))
+                    .filter(|t| seen.insert(t.id.clone()))
+                    .map(NodeItem::from_track)
+                    .collect());
+            }
+            if let Some(aid) = rest.strip_prefix("artist-").and_then(|s| s.strip_suffix("/albums")) {
+                let r = self.browse(aid, None).await?;
+                let mut rows = Vec::new();
+                Self::find_all(&r, "musicTwoRowItemRenderer", &mut rows);
+                let mut seen = HashSet::new();
+                return Ok(rows
+                    .into_iter()
+                    .filter_map(|o| self.parse_album_item(o, true))
+                    .filter(|n| seen.insert(n.id.clone()))
+                    .collect());
+            }
+            if let Some(aid) = rest.strip_prefix("artist-") {
+                return Ok(vec![
+                    NodeItem::root("ytm", &format!("artist-{aid}/popular"), "Популярные треки", NodeKind::Directory, NodeKind::Track, false, false),
+                    NodeItem::root("ytm", &format!("artist-{aid}/albums"), "Альбомы", NodeKind::Directory, NodeKind::Album, false, false),
+                ]);
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    fn get_radio_next(&self, path: &str, cursor: Option<&str>) -> BoxFut<'_, anyhow::Result<RadioUpdate>> {
+        let seed = path.strip_prefix("ytm/radio-").unwrap_or("").to_string();
+        let fresh = cursor.is_none();
+        let cur = cursor.unwrap_or(&seed).to_string();
+        Box::pin(async move {
+            if fresh {
+                self.radio_seen.write().remove(&seed);
+            }
+            let r = self
+                .post_api(
+                    "next",
+                    &json!({ "context": Self::web_context(), "videoId": cur, "playlistId": format!("RDAMVM{cur}"), "isAudioOnly": true }),
+                    &[],
+                )
+                .await?;
+            let mut panels = Vec::new();
+            Self::find_all(&r, "playlistPanelVideoRenderer", &mut panels);
+            let tracks_raw: Vec<Track> = panels.into_iter().filter_map(|o| self.parse_panel_track(o)).collect();
+            let mut map = self.radio_seen.write();
+            let seen = map.entry(seed.clone()).or_insert_with(|| {
+                let mut h = HashSet::new();
+                h.insert(seed.clone());
+                h
+            });
+            let next: Vec<Track> = tracks_raw
+                .into_iter()
+                .filter(|t| seen.insert(t.id.clone()))
+                .take(15)
+                .collect();
+            let nc = next.last().map(|t| t.id.clone()).or(Some(cur));
+            Ok(RadioUpdate { cursor: nc, tracks: next })
+        })
+    }
+
+    fn related_paths(&self, node: &NodeItem) -> Vec<NamedPath> {
+        let mut out = Vec::new();
+        if let Some(t) = &node.track {
+            out.push(NamedPath {
+                name: "Волна по треку".into(),
+                kind: NodeKind::Radio,
+                service_id: "ytm".into(),
+                path: format!("ytm/radio-{}", t.id),
+            });
+            if let Some(aid) = &t.album_id {
+                out.push(NamedPath {
+                    name: t.album_name.clone().unwrap_or_else(|| "Альбом".into()),
+                    kind: NodeKind::Album,
+                    service_id: "ytm".into(),
+                    path: format!("ytm/album-{aid}"),
+                });
+            }
+            for (aid, aname) in t.artist_ids.iter().zip(t.artist_names.iter()) {
+                out.push(NamedPath {
+                    name: aname.clone(),
+                    kind: NodeKind::Artist,
+                    service_id: "ytm".into(),
+                    path: format!("ytm/artist-{aid}"),
+                });
+            }
+            out.push(NamedPath {
+                name: "Похожие треки".into(),
+                kind: NodeKind::Track,
+                service_id: "ytm".into(),
+                path: format!("ytm/track-{}/similar", t.id),
+            });
+        }
+        out
+    }
+
+    fn can_handle_url(&self, url: &str) -> bool {
+        WATCH_RE.is_match(url)
+            || SHORT_RE.is_match(url)
+            || PLAYLIST_RE.is_match(url)
+            || CHANNEL_RE.is_match(url)
+            || BROWSE_RE.is_match(url)
+    }
+
+    fn get_node_from_url(&self, url: &str) -> BoxFut<'_, anyhow::Result<NodeItem>> {
+        let url = url.to_string();
+        Box::pin(async move {
+            if let Some(c) = WATCH_RE.captures(&url).or_else(|| SHORT_RE.captures(&url)) {
+                return self.get_node(&format!("ytm/track-{}", &c[1])).await;
+            }
+            if let Some(c) = PLAYLIST_RE.captures(&url) {
+                return self.get_node(&format!("ytm/playlist-{}", &c[1])).await;
+            }
+            if let Some(c) = CHANNEL_RE.captures(&url) {
+                return self.get_node(&format!("ytm/artist-{}", &c[1])).await;
+            }
+            if let Some(c) = BROWSE_RE.captures(&url) {
+                let id = &c[1];
+                let pref = if id.starts_with("MPREb_") || id.starts_with("OLAK5uy_") {
+                    "album"
+                } else if id.starts_with("UC") {
+                    "artist"
+                } else {
+                    "playlist"
+                };
+                return self.get_node(&format!("ytm/{pref}-{id}")).await;
+            }
+            anyhow::bail!("Ссылка YouTube Music не распознана")
+        })
+    }
+
+    fn get_tracks_by_media_ids(&self, media_ids: &[String]) -> BoxFut<'_, anyhow::Result<Vec<Track>>> {
+        let ids: Vec<String> = media_ids.iter().map(|m| parse_media_id(m).1.to_string()).collect();
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for id in ids {
+                if let Ok(n) = self.get_node(&format!("ytm/track-{id}")).await {
+                    if let Some(t) = n.track {
+                        out.push(t);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_liked_tracks(&self) -> BoxFut<'_, anyhow::Result<Vec<Track>>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for p in 0..8 {
+                let items = self.get_node_content("ytm/myTracks", Some(p)).await?;
+                if items.is_empty() {
+                    break;
+                }
+                for it in items {
+                    if let Some(t) = it.track {
+                        out.push(t);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn set_like(&self, track: &Track, like: bool) -> BoxFut<'_, anyhow::Result<()>> {
+        let vid = track.id.clone();
+        Box::pin(async move {
+            let body = json!({
+                "context": Self::web_context(),
+                "target": { "videoId": vid }
+            });
+            self.post_api(if like { "like/like" } else { "like/removelike" }, &body, &[])
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn resolve_best_source(&self, track: &Track, for_download: bool) -> BoxFut<'_, anyhow::Result<AudioSource>> {
+        let track = track.clone();
+        Box::pin(async move {
+            if let Some(e) = crate::download::DOWNLOAD_INDEX.get(&track.media_id) {
+                let p = std::path::PathBuf::from(&e.path);
+                if p.is_file() {
+                    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("mp3");
+                    if let Ok(u) = url::Url::from_file_path(&p) {
+                        return Ok(AudioSource::new("local", Some(u.to_string()), ext, 320, StreamContainer::Progressive));
+                    }
+                }
+            }
+            if let Some(src) = self.resolve_direct_player(&track.id, for_download).await {
+                if src.ext != "opus" {
+                    return Ok(src);
+                }
+            }
+            self.resolve_via_bridge(&track, for_download).await
+        })
+    }
+
+    fn get_lyrics(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<Lyrics>>> {
+        let vid = track.id.clone();
+        Box::pin(async move {
+            let next = self
+                .post_api("next", &json!({ "context": Self::web_context(), "videoId": vid }), &[])
+                .await?;
+            let mut tabs = Vec::new();
+            Self::find_all(&next, "tabRenderer", &mut tabs);
+            let tab_bid = tabs
+                .into_iter()
+                .filter_map(|t| {
+                    t.get("endpoint")
+                        .and_then(|e| e.get("browseEndpoint"))
+                        .and_then(|b| j_str(b, "browseId"))
+                })
+                .find(|id| id.starts_with("MPLYt_"));
+            let Some(bid) = tab_bid else { return Ok(None); };
+            let page = self.browse(bid, None).await?;
+            let mut shelves = Vec::new();
+            Self::find_all(&page, "musicDescriptionShelfRenderer", &mut shelves);
+            let text = shelves
+                .first()
+                .map(|s| Self::runs_text(s.get("description")))
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(Lyrics::plain_only(text)))
+            }
+        })
+    }
+}

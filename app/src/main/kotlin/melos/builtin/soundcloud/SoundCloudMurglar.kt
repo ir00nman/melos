@@ -61,7 +61,7 @@ class SoundCloudMurglar(
 
     override val loginResolver = TokenLoginResolver(
         preferences, "Адрес страницы из браузера (или токен)",
-        "Поиск работает без входа. Вход — в окне Chromium: по почте, через Google, Apple или Facebook",
+        "Поиск работает без входа",
         webLabel = "Войти",
         webFlow = { web -> webAuth(web) },
         readInput = { raw -> codeFromInput(raw) },
@@ -228,13 +228,17 @@ class SoundCloudMurglar(
         val user = o["user"]
         val artwork = o.str("artwork_url") ?: o["tracks"].objects().firstOrNull()?.str("artwork_url") ?: user.str("avatar_url")
         val count = o.long("track_count")?.toInt() ?: 0
+        val permalink = o.str("permalink_url")?.let { base ->
+            val secret = o.str("secret_token")?.takeIf { it.isNotBlank() && !base.contains(it) }
+            if (secret != null) "${base.trimEnd('/')}/$secret" else base
+        }
         return if (o.bool("is_album")) FAlbum(
             id, o.str("title") ?: "?", listOfNotNull(user.long("id")?.toString()), listOfNotNull(user.str("username")), count,
             parseDate(o.str("release_date") ?: o.str("published_at")), art(artwork, "t200x200"), art(artwork, "t500x500"),
-            o.str("permalink_url"), type = when (o.str("set_type")) { "ep" -> AlbumType.EP; "single" -> AlbumType.SINGLE; "compilation" -> AlbumType.COMPILATION; else -> AlbumType.ALBUM }
+            permalink, type = when (o.str("set_type")) { "ep" -> AlbumType.EP; "single" -> AlbumType.SINGLE; "compilation" -> AlbumType.COMPILATION; else -> AlbumType.ALBUM }
         ) else FPlaylist(
             id, o.str("title") ?: "?", user.str("username"), count, art(artwork, "t200x200"), art(artwork, "t500x500"),
-            o.str("permalink_url"), user.long("id")?.toString() ?: ""
+            permalink, user.long("id")?.toString() ?: ""
         )
     }
 

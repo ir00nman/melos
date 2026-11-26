@@ -34,10 +34,10 @@ class Limiter(rate: Int, private val channels: Int, private val ceiling: Float =
             var peak = 0f
             for (c in 0 until channels) peak = maxOf(peak, abs(x[base + c]))
             val q = if (peak > ceiling) ceiling / peak else 1f
-            // скользящий минимум за L+1 (выходит отсчёт t−L)
+            // скользящий минимум за L+1 (выходит отсчёт t−L): сначала убираем устаревшие с головы, иначе при монотонном росте q перезапишем qHead
+            while (qLen > 0 && minIdx[qHead] <= t - W) { qHead = (qHead + 1) % W; qLen-- }
             while (qLen > 0 && minQ[(qHead + qLen - 1) % W] >= q) qLen--
             minQ[(qHead + qLen) % W] = q; minIdx[(qHead + qLen) % W] = t; qLen++
-            while (minIdx[qHead] <= t - W) { qHead = (qHead + 1) % W; qLen-- }
             val m = minQ[qHead]
             r = if (m < r) m else r + (m - r) * release                        // вниз — сразу, вверх — плавно
             avgSum += r - avgBuf[avgPos]; avgBuf[avgPos] = r; avgPos = (avgPos + 1) % L

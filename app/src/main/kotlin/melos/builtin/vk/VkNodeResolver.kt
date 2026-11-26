@@ -96,10 +96,16 @@ class VkNodeResolver(murglar: VkMurglar, messages: BuiltinMessages) :
 
     private suspend fun likeTrack(node: Node, like: Boolean) = murglar.like((node as FTrack).id, like)
 
-    override fun canGetNodeFromUrl(url: String) = Regex("""vk\.(com|ru)/audio-?\d+_\d+""").containsMatchIn(url)
+    private val trackUrlRe = Regex("""vk\.(?:com|ru)/audio(-?\d+_\d+(?:_[0-9a-f]+)?)""")
+    private val playlistUrlRe = Regex("""vk\.(?:com|ru)/(?:music/(?:playlist|album)/|audio_playlist)(-?\d+_\d+(?:_[0-9a-f]+)?)""")
+
+    override fun canGetNodeFromUrl(url: String) = trackUrlRe.containsMatchIn(url) || playlistUrlRe.containsMatchIn(url)
 
     override suspend fun getNodeFromUrl(url: String): Node {
-        val id = Regex("""audio(-?\d+_\d+(?:_[0-9a-f]+)?)""").find(url)?.groupValues?.get(1) ?: error("Ссылка не поддерживается")
+        playlistUrlRe.find(url)?.groupValues?.get(1)?.let { id ->
+            return playlistNode(id, unmappedPath())
+        }
+        val id = trackUrlRe.find(url)?.groupValues?.get(1) ?: error("Ссылка не поддерживается")
         return murglar.tracksByIds(listOf(id)).firstOrNull()?.convertTrack(unmappedPath()) ?: error("Трек недоступен")
     }
 

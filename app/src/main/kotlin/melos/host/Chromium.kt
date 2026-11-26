@@ -66,11 +66,13 @@ object Chromium {
         enableJS: Boolean, userAgent: String?, startUrl: String, domains: List<String>,
         resolver: WebViewProvider.UrlLoadPolicyResolver, inspector: WebViewProvider.RequestsInspector?,
         finishWhen: (() -> Boolean)?,
+        nextUrl: (() -> String)? = null,
+        initScript: String? = null,
     ): Boolean? = openLock.withLock {
         val bin = binary() ?: return null
         suspend fun controlled(): Outcome {
             val cdp = launch(bin)
-            return try { session(cdp, enableJS, userAgent, startUrl, domains, resolver, inspector, finishWhen) } finally { close(cdp) }
+            return try { session(cdp, enableJS, userAgent, startUrl, domains, resolver, inspector, finishWhen, nextUrl, initScript) } finally { close(cdp) }
         }
         when (controlled()) {
             Outcome.DONE -> true
@@ -78,7 +80,7 @@ object Chromium {
             Outcome.REJECTED -> {
                 Log.i("WebLogin", "Google отклонил окно под управлением — открываю обычное")
                 Toasts.longNotify("Google не пускает окно, которым управляет программа. Открываю обычное окно Chromium — войдите там, Melos заметит вход сам")
-                if (!plain(bin, startUrl, resolver)) return@withLock false
+                if (!plain(bin, nextUrl?.invoke() ?: startUrl, resolver)) return@withLock false
                 when (controlled()) {
                     Outcome.DONE -> true
                     Outcome.CLOSED -> false
@@ -112,6 +114,8 @@ object Chromium {
         cdp: Cdp, enableJS: Boolean, userAgent: String?, startUrl: String, domains: List<String>,
         resolver: WebViewProvider.UrlLoadPolicyResolver, inspector: WebViewProvider.RequestsInspector?,
         finishWhen: (() -> Boolean)?,
+        nextUrl: (() -> String)? = null,
+        initScript: String? = null,
     ): Outcome {
         val result = CompletableDeferred<Outcome>()
         val pages = ConcurrentHashMap<String, String>()          // сессия DevTools → вкладка
@@ -128,7 +132,7 @@ object Chromium {
         fun policy(url: String): UrlLoadPolicy =
             if (result.isCompleted) UrlLoadPolicy.DISCARD_LOAD
             else runCatching { resolver.resolveUrlLoadPolicy(url) }.getOrDefault(UrlLoadPolicy.ALLOW_LOAD)
-        suspend fun restart(sid: String) { cdp.call("Page.navigate", buildJsonObject { put("url", startUrl) }, sid) }
+        suspend fun restart(sid: String) { cdp.call("Page.navigate", buildJsonObject { put("url", nextUrl?.invoke() ?: startUrl) }, sid) }
 
         /** Переход главной страницы окна: решает плагин; отменённый адрес сайт не получит (код OAuth останется нашим). */
         suspend fun paused(p: JsonObject, sid: String) {
@@ -178,6 +182,10 @@ object Chromium {
                             pages[sid] = info.str("targetId")!!
                             userAgent?.let { ua -> cdp.call("Emulation.setUserAgentOverride", buildJsonObject { put("userAgent", ua) }, sid) }
                             if (!enableJS) cdp.call("Emulation.setScriptExecutionDisabled", buildJsonObject { put("value", true) }, sid)
+                            initScript?.let { script ->
+                                cdp.call("Page.enable", session = sid)
+                                cdp.call("Page.addScriptToEvaluateOnNewDocument", buildJsonObject { put("source", script) }, sid)
+                            }
                             // без инспектора ловим только страницы; с ним — все запросы (плагин читает ответы сайта)
                             cdp.call("Fetch.enable", buildJsonObject {
                                 put("patterns", buildJsonArray {
@@ -281,8 +289,8 @@ object Chromium {
             add("--user-data-dir=${profile.path}")
             if (debug) add("--remote-debugging-port=0")         // порт Chromium выберет сам и запишет в DevToolsActivePort
             add("--no-first-run"); add("--no-default-browser-check"); add("--disable-default-apps")
-            add("--window-size=520,760")
-            screen?.let { add("--window-position=${it.x + (it.width - 520) / 2},${it.y + (it.height - 760) / 2}") }
+            add("--window-size=600,800")
+            screen?.let { add("--window-position=${it.x + (it.width - 600) / 2},${it.y + (it.height - 800) / 2}") }
             if (Paths.isMac) add("--use-mock-keychain")         // без вопроса про связку ключей
             add("--disable-session-crashed-bubble"); add("--hide-crash-restore-bubble")   // без «Восстановить страницы?»
             add("--app=$url")                                   // окно без вкладок и адресной строки
@@ -374,8 +382,13 @@ object Chromium {
             else -> Triple("Linux_x64", "chrome-linux.zip", "Linux")
         }
         val store = "https://commondatastorage.googleapis.com/chromium-browser-snapshots"
-        fun get(url: String) = http.send(HttpRequest.newBuilder(URI(url)).build(), HttpResponse.BodyHandlers.ofString()).body()
-        fun exists(url: String) = http.send(HttpRequest.newBuilder(URI(url)).method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
+        fun get(url: String): String {
+            val r = http.send(HttpRequest.newBuilder(URI(url)).timeout(java.time.Duration.ofSeconds(20)).build(), HttpResponse.BodyHandlers.ofString())
+            check(r.statusCode() == 200) { "HTTP ${r.statusCode()}" }
+            return r.body()
+        }
+        fun exists(url: String) = http.send(HttpRequest.newBuilder(URI(url)).timeout(java.time.Duration.ofSeconds(15))
+            .method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
             HttpResponse.BodyHandlers.discarding()).statusCode() == 200
         val stable = runCatching {
             val pos = json.parseToJsonElement(get("https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=$dash&num=1"))
@@ -388,36 +401,49 @@ object Chromium {
         val url = "$store/$dir/$rev/$file"
         // качаем и распаковываем рядом, на место — только целиком: оборванная загрузка не оставит полу-Chromium
         val tmp = File(Paths.home, "chromium.download").apply { deleteRecursively(); mkdirs() }
-        val zip = File(tmp, "chrome.zip")
-        val resp = http.send(HttpRequest.newBuilder(URI(url)).build(), HttpResponse.BodyHandlers.ofInputStream())
-        check(resp.statusCode() == 200) { "HTTP ${resp.statusCode()}" }
-        val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
-        var got = 0L
         try {
-            downloadProgress.value = 0f
-            resp.body().use { input -> zip.outputStream().use { out ->
-                val buf = ByteArray(1 shl 16)
-                while (true) {
-                    val n = input.read(buf); if (n < 0) break
-                    out.write(buf, 0, n); got += n
-                    if (total > 0) downloadProgress.value = got.toFloat() / total
+            val zip = File(tmp, "chrome.zip")
+            val resp = http.send(HttpRequest.newBuilder(URI(url)).timeout(java.time.Duration.ofMinutes(20)).build(), HttpResponse.BodyHandlers.ofInputStream())
+            var got = 0L
+            val total = resp.headers().firstValueAsLong("content-length").orElse(-1)
+            try {
+                downloadProgress.value = 0f
+                resp.body().use { input ->
+                    check(resp.statusCode() == 200) { "HTTP ${resp.statusCode()}" }
+                    zip.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 16)
+                        while (true) {
+                            val n = input.read(buf); if (n < 0) break
+                            out.write(buf, 0, n); got += n
+                            if (total > 0) downloadProgress.value = got.toFloat() / total
+                        }
+                    }
                 }
-            } }
-        } finally { downloadProgress.value = null }
-        check(total <= 0 || got == total) { "загрузка оборвалась (${got / 1_048_576} из ${total / 1_048_576} МБ)" }
-        // на маке и в Linux — системной распаковкой: внутри приложения символьные ссылки и права на запуск
-        val unpack = when { Paths.isMac -> listOf("ditto", "-x", "-k", zip.path, tmp.path); Paths.isWindows -> null; else -> listOf("unzip", "-q", "-o", zip.path, "-d", tmp.path) }
-        if (unpack != null) check(ProcessBuilder(unpack).redirectErrorStream(true).start().waitFor() == 0) { "не распаковался" }
-        else java.util.zip.ZipFile(zip).use { z -> z.entries().asSequence().filter { !it.isDirectory }.forEach { e ->
-            val f = File(tmp, e.name).apply { parentFile.mkdirs() }
-            check(f.canonicalPath.startsWith(tmp.canonicalPath)) { "плохой архив" }
-            z.getInputStream(e).use { i -> f.outputStream().use { i.copyTo(it) } }
-        } }
-        zip.delete()
-        own.deleteRecursively()
-        check(tmp.renameTo(own)) { "не удалось положить Chromium в ${own.path}" }
-        Log.i("Chromium", "скачан: $url")
-        ownBinary() ?: error("в архиве нет Chromium")
+            } finally { downloadProgress.value = null }
+            check(total <= 0 || got == total) { "загрузка оборвалась (${got / 1_048_576} из ${total / 1_048_576} МБ)" }
+            // на маке и в Linux — системной распаковкой: внутри приложения символьные ссылки и права на запуск
+            val unpack = when { Paths.isMac -> listOf("ditto", "-x", "-k", zip.path, tmp.path); Paths.isWindows -> null; else -> listOf("unzip", "-q", "-o", zip.path, "-d", tmp.path) }
+            if (unpack != null) {
+                val p = ProcessBuilder(unpack).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                check(p.waitFor() == 0) { "не распаковался" }
+            } else {
+                val rootPrefix = tmp.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                java.util.zip.ZipFile(zip).use { z -> z.entries().asSequence().filter { !it.isDirectory }.forEach { e ->
+                    val f = File(tmp, e.name)
+                    check(f.canonicalPath.startsWith(rootPrefix)) { "плохой архив: ${e.name}" }
+                    f.parentFile?.mkdirs()
+                    z.getInputStream(e).use { i -> f.outputStream().use { i.copyTo(it) } }
+                } }
+            }
+            zip.delete()
+            own.deleteRecursively()
+            check(tmp.renameTo(own)) { "не удалось положить Chromium в ${own.path}" }
+            Log.i("Chromium", "скачан: $url")
+            ownBinary() ?: error("в архиве нет Chromium")
+        } catch (e: Throwable) {
+            tmp.deleteRecursively()
+            throw e
+        }
     }
 
     private fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
@@ -447,8 +473,10 @@ object Chromium {
                 put("id", id); put("method", method); put("params", params)
                 session?.let { put("sessionId", it) }
             }
-            sendLock.withLock { ws.sendText(msg.toString(), true).await() }
-            val r = try { withTimeout(15_000) { reply.await() } } finally { pending.remove(id) }
+            val r = try {
+                sendLock.withLock { ws.sendText(msg.toString(), true).await() }
+                withTimeout(15_000) { reply.await() }
+            } finally { pending.remove(id) }
             (r["error"] as? JsonObject)?.let { error("$method: ${(it["message"] as? JsonPrimitive)?.contentOrNull}") }
             return r["result"] as? JsonObject ?: JsonObject(emptyMap())
         }
@@ -478,7 +506,19 @@ object Chromium {
             scope.launch { runCatching { onEvent(method, p, session) }.onFailure { Log.w("WebLogin", "$method: ${it.message}") } }
         }
 
-        override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String?): CompletionStage<*>? { closed.complete(Unit); return null }
-        override fun onError(webSocket: WebSocket, error: Throwable) { closed.complete(Unit) }
+        private fun failPending(cause: Throwable) {
+            val entries = pending.values.toList()
+            pending.clear()
+            entries.forEach { it.completeExceptionally(cause) }
+        }
+
+        override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String?): CompletionStage<*>? {
+            failPending(IllegalStateException("CDP closed ($statusCode)"))
+            closed.complete(Unit); return null
+        }
+        override fun onError(webSocket: WebSocket, error: Throwable) {
+            failPending(error)
+            closed.complete(Unit)
+        }
     }
 }

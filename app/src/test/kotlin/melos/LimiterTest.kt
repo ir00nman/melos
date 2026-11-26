@@ -30,6 +30,18 @@ class LimiterTest {
         for (i in d until 4096) for (c in 0..1) assertEquals(src[(i - d) * 2 + c], x[i * 2 + c], 1e-6f)
     }
 
+    @Test fun neverExceedsCeilingOnMonotoneDecay() {
+        // монотонно затухающий пик длиннее окна упреждения — проверка, что кольцевая очередь не затирает голову
+        val frames = rate / 10
+        val x = FloatArray(frames * 2) { i ->
+            val f = i / 2
+            val env = 3f - 1.5f * f / frames
+            if (f % 2 == 0) env else -env
+        }
+        Limiter(rate, 2).process(x, frames)
+        assertTrue(x.maxOf { abs(it) } <= 0.977f + 1e-5f, "пик на спаде ${x.maxOf { abs(it) }}")
+    }
+
     @Test fun peakOfAdjacentBoostsExceedsSingleBand() {
         val p = PcmEqualizer.peakDb(listOf(8f, 12f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 8f))
         assertTrue(p in 12.5f..16f, "пик $p")

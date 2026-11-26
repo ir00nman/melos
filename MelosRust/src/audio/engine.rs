@@ -1,0 +1,1642 @@
+use crate::audio::analyzer::ANALYZER;
+use crate::audio::eq::{PcmEqualizer, VLC_UNITY_PREAMP};
+use crate::audio::limiter::Limiter;
+use crate::core::{now_ms, HTTP, RUNTIME};
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use parking_lot::Mutex;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::HeapRb;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+static MONO_EPOCH: once_cell::sync::Lazy<Instant> = once_cell::sync::Lazy::new(Instant::now);
+
+#[inline]
+fn mono_us() -> i64 {
+    MONO_EPOCH.elapsed().as_micros() as i64
+}
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeckStatus {
+    Idle,
+    Opening,
+    Buffering,
+    Playing,
+    Paused,
+    Stopped,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EqParams {
+    pub enabled: bool,
+    pub vlc_preamp: f32,
+    pub amps: [f32; 10],
+}
+
+impl Default for EqParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vlc_preamp: VLC_UNITY_PREAMP,
+            amps: [0.0; 10],
+        }
+    }
+}
+
+/// Progressive HTTP + Seekable Reader backed by a background download buffer so seeking works smoothly.
+struct StreamingBuffer {
+    data: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    total_len: Arc<AtomicU64>,
+    defer_seek: bool,
+    pos: u64,
+}
+
+impl StreamingBuffer {
+    fn from_http(url: String, ext_hint: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let defer_seek = matches!(
+            ext_hint.to_ascii_lowercase().as_str(),
+            "m4a" | "mp4" | "mkv" | "webm"
+        );
+        let data = Arc::new(Mutex::new(Vec::with_capacity(256 * 1024)));
+        let done = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let total_len = Arc::new(AtomicU64::new(0));
+
+        let d2 = data.clone();
+        let dn2 = done.clone();
+        let fl2 = failed.clone();
+        let tl2 = total_len.clone();
+        let c2 = cancel.clone();
+
+        RUNTIME.spawn(async move {
+            use futures_util::StreamExt;
+            let res = HTTP
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(600))
+                .send()
+                .await;
+            let Ok(resp) = res else {
+                fl2.store(true, Ordering::Release);
+                dn2.store(true, Ordering::Release);
+                return;
+            };
+            if !resp.status().is_success() {
+                fl2.store(true, Ordering::Release);
+                dn2.store(true, Ordering::Release);
+                return;
+            }
+            if let Some(len) = resp.content_length() {
+                tl2.store(len, Ordering::Release);
+            }
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if c2.load(Ordering::Relaxed) {
+                    *d2.lock() = Vec::new();
+                    break;
+                }
+                match chunk {
+                    Ok(bytes) => {
+                        d2.lock().extend_from_slice(&bytes);
+                    }
+                    Err(_) => {
+                        fl2.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            if c2.load(Ordering::Relaxed) {
+                *d2.lock() = Vec::new();
+            }
+            let final_len = d2.lock().len() as u64;
+            tl2.store(final_len, Ordering::Release);
+            dn2.store(true, Ordering::Release);
+        });
+
+        // Wait for initial header bytes (~16 KB or done) so symphonia probe succeeds immediately
+        let start = now_ms();
+        while !done.load(Ordering::Acquire) && data.lock().len() < 16384 {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
+            if now_ms() - start > 15_000 {
+                anyhow::bail!("timeout");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if failed.load(Ordering::Acquire) && data.lock().is_empty() {
+            anyhow::bail!("HTTP stream failed");
+        }
+        Ok(Self {
+            data,
+            done,
+            failed,
+            cancel,
+            total_len,
+            defer_seek,
+            pos: 0,
+        })
+    }
+
+    fn from_hls(url: String, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let data = Arc::new(Mutex::new(Vec::with_capacity(256 * 1024)));
+        let done = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let total_len = Arc::new(AtomicU64::new(0));
+
+        let d2 = data.clone();
+        let dn2 = done.clone();
+        let fl2 = failed.clone();
+        let tl2 = total_len.clone();
+        let c2 = cancel.clone();
+
+        RUNTIME.spawn(async move {
+            if download_hls_segments(&url, &d2, &c2).await.is_err() {
+                fl2.store(true, Ordering::Release);
+            }
+            if c2.load(Ordering::Relaxed) {
+                *d2.lock() = Vec::new();
+            }
+            let len = d2.lock().len() as u64;
+            tl2.store(len, Ordering::Release);
+            dn2.store(true, Ordering::Release);
+        });
+
+        let start = now_ms();
+        while !done.load(Ordering::Acquire) && data.lock().len() < 16384 {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
+            if now_ms() - start > 15_000 {
+                anyhow::bail!("HLS timeout");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if failed.load(Ordering::Acquire) && data.lock().is_empty() {
+            anyhow::bail!("HLS stream failed");
+        }
+        Ok(Self {
+            data,
+            done,
+            failed,
+            cancel,
+            total_len,
+            defer_seek: true,
+            pos: 0,
+        })
+    }
+}
+
+impl Read for StreamingBuffer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
+            {
+                let g = self.data.lock();
+                let pos = self.pos as usize;
+                if pos < g.len() {
+                    let n = (g.len() - pos).min(buf.len());
+                    buf[..n].copy_from_slice(&g[pos..pos + n]);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+            }
+            if self.done.load(Ordering::Acquire) {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "stream failed",
+                    ));
+                }
+                return Ok(0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl Seek for StreamingBuffer {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let len = {
+            let tl = self.total_len.load(Ordering::Acquire);
+            if tl > 0 { tl } else { self.data.lock().len() as u64 }
+        };
+        let next = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::Current(d) => self.pos as i64 + d,
+            SeekFrom::End(d) => len as i64 + d,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "neg seek"));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for StreamingBuffer {
+    fn is_seekable(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+            || (self.total_len.load(Ordering::Acquire) > 0 && !self.defer_seek)
+    }
+    fn byte_len(&self) -> Option<u64> {
+        let tl = self.total_len.load(Ordering::Acquire);
+        if tl > 0 { Some(tl) } else { None }
+    }
+}
+
+/// Скачивает и распаковывает HLS (.m3u8) в буфер аудио (для скачивания и анализа треков).
+pub async fn fetch_hls_audio(m3u8_url: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<Vec<u8>> {
+    let buf = Arc::new(Mutex::new(Vec::with_capacity(256 * 1024)));
+    download_hls_segments(m3u8_url, &buf, cancel).await?;
+    let out = std::mem::take(&mut *buf.lock());
+    Ok(out)
+}
+
+/// Извлекает значение атрибута в кавычках (например `URI="..."`, `BYTERANGE="..."`) из HLS-тега.
+fn hls_quoted_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn parse_hls_byterange(spec: &str, default_offset: u64) -> Option<(u64, u64)> {
+    let spec = spec.trim();
+    if let Some((len_s, off_s)) = spec.split_once('@') {
+        let len = len_s.trim().parse::<u64>().ok()?;
+        let off = off_s.trim().parse::<u64>().ok()?;
+        Some((off, len))
+    } else {
+        let len = spec.parse::<u64>().ok()?;
+        Some((default_offset, len))
+    }
+}
+
+/// Pure-Rust HLS (.m3u8) fetcher: master audio/bandwidth selection, AES-128 CBC, fMP4 `#EXT-X-MAP`,
+/// `#EXT-X-BYTERANGE`, и точный MPEG-TS audio PID demuxer.
+async fn download_hls_segments(
+    m3u8_url: &str,
+    out: &Arc<Mutex<Vec<u8>>>,
+    cancel: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let base = url::Url::parse(m3u8_url)?;
+    let resp = HTTP.get(m3u8_url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("HLS playlist HTTP {}", resp.status().as_u16());
+    }
+    let mut playlist_text = resp.text().await?;
+    let mut base_url = base.clone();
+
+    if playlist_text.contains("#EXT-X-STREAM-INF") || playlist_text.contains("#EXT-X-MEDIA:") {
+        let lines: Vec<&str> = playlist_text.lines().map(str::trim).collect();
+        // 1. Сначала ищем выделенную аудиодорожку (#EXT-X-MEDIA:TYPE=AUDIO,...,URI="...")
+        let mut chosen_uri: Option<String> = None;
+        for &line in &lines {
+            if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+                if let Some(uri) = hls_quoted_attr(line, "URI") {
+                    if line.contains("DEFAULT=YES") || chosen_uri.is_none() {
+                        chosen_uri = Some(uri.to_string());
+                        if line.contains("DEFAULT=YES") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Иначе выбираем вариант #EXT-X-STREAM-INF с максимальным BANDWIDTH
+        if chosen_uri.is_none() && playlist_text.contains("#EXT-X-STREAM-INF") {
+            let mut best_bw: u64 = 0;
+            let mut i = 0;
+            while i < lines.len() {
+                if lines[i].starts_with("#EXT-X-STREAM-INF:") {
+                    let bw = lines[i]
+                        .find("BANDWIDTH=")
+                        .and_then(|pos| {
+                            let s = &lines[i][pos + 10..];
+                            let end = s.find(',').unwrap_or(s.len());
+                            s[..end].trim().parse::<u64>().ok()
+                        })
+                        .unwrap_or(0);
+                    let mut j = i + 1;
+                    while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
+                        j += 1;
+                    }
+                    if j < lines.len() && (chosen_uri.is_none() || bw >= best_bw) {
+                        best_bw = bw;
+                        chosen_uri = Some(lines[j].to_string());
+                    }
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if let Some(sub) = chosen_uri {
+            let sub_url = base_url.join(&sub)?;
+            let sr = HTTP.get(sub_url.as_str()).send().await?;
+            if !sr.status().is_success() {
+                anyhow::bail!("HLS variant HTTP {}", sr.status().as_u16());
+            }
+            playlist_text = sr.text().await?;
+            base_url = sub_url;
+        }
+    }
+
+    let mut key_bytes: Option<[u8; 16]> = None;
+    let mut explicit_iv: Option<[u8; 16]> = None;
+    let mut media_seq: u64 = 0;
+    let mut pending_byterange: Option<(u64, u64)> = None;
+    let mut last_br_end: u64 = 0;
+
+    for line in playlist_text.lines().map(str::trim) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_seq = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            if let Some((off, len)) = parse_hls_byterange(rest, last_br_end) {
+                pending_byterange = Some((off, len));
+                last_br_end = off.saturating_add(len);
+            }
+        } else if line.starts_with("#EXT-X-MAP:") {
+            // fMP4 init-сегмент (SoundCloud AAC HLS / YTM HLS)
+            if let Some(uri) = hls_quoted_attr(line, "URI") {
+                let init_url = base_url.join(uri)?;
+                let mut req = HTTP.get(init_url.as_str());
+                if let Some(br) = hls_quoted_attr(line, "BYTERANGE") {
+                    if let Some((off, len)) = parse_hls_byterange(br, 0) {
+                        if len > 0 {
+                            req = req.header("Range", format!("bytes={off}-{}", off + len - 1));
+                        }
+                    }
+                }
+                let ir = req.send().await?;
+                if !ir.status().is_success() {
+                    anyhow::bail!("HLS init HTTP {}", ir.status().as_u16());
+                }
+                let init_bytes = ir.bytes().await?;
+                if init_bytes.is_empty() {
+                    anyhow::bail!("HLS empty init segment");
+                }
+                out.lock().extend_from_slice(&init_bytes);
+            }
+        } else if line.starts_with("#EXT-X-KEY:") {
+            if line.contains("METHOD=NONE") {
+                key_bytes = None;
+                explicit_iv = None;
+            } else if line.contains("METHOD=AES-128") {
+                if let Some(uri) = hls_quoted_attr(line, "URI") {
+                    let key_url = base_url.join(uri)?;
+                    let kr = HTTP.get(key_url.as_str()).send().await?;
+                    if !kr.status().is_success() {
+                        anyhow::bail!("HLS key HTTP {}", kr.status().as_u16());
+                    }
+                    let kb = kr.bytes().await?;
+                    if kb.len() != 16 {
+                        anyhow::bail!("HLS invalid AES-128 key length: {}", kb.len());
+                    }
+                    let mut k = [0u8; 16];
+                    k.copy_from_slice(&kb);
+                    key_bytes = Some(k);
+                }
+                let lower = line.to_ascii_lowercase();
+                explicit_iv = lower.find("iv=0x").and_then(|pos| {
+                    let h = &line[pos + 5..];
+                    let end = h.find(',').unwrap_or(h.len());
+                    let decoded = hex::decode(h[..end].trim()).ok()?;
+                    if decoded.len() == 16 {
+                        let mut iv = [0u8; 16];
+                        iv.copy_from_slice(&decoded);
+                        Some(iv)
+                    } else {
+                        None
+                    }
+                });
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let seg_url = base_url.join(line)?;
+            let mut req = HTTP.get(seg_url.as_str());
+            if let Some((off, len)) = pending_byterange.take() {
+                if len > 0 {
+                    req = req.header("Range", format!("bytes={off}-{}", off + len - 1));
+                }
+            }
+            let sr = req.send().await?;
+            if !sr.status().is_success() {
+                anyhow::bail!("HLS segment HTTP {}", sr.status().as_u16());
+            }
+            let mut seg = sr.bytes().await?.to_vec();
+            if let Some(key) = key_bytes {
+                let iv = explicit_iv.unwrap_or_else(|| {
+                    let mut b = [0u8; 16];
+                    b[8..16].copy_from_slice(&media_seq.to_be_bytes());
+                    b
+                });
+                let dec = Aes128CbcDec::new(&key.into(), &iv.into())
+                    .decrypt_padded_mut::<Pkcs7>(&mut seg)
+                    .map_err(|_| anyhow::anyhow!("HLS AES-128 decrypt failed"))?;
+                let n = dec.len();
+                seg.truncate(n);
+            }
+            media_seq += 1;
+            let audio = if seg.len() >= 188 && seg[0] == 0x47 && (seg.len() < 376 || seg[188] == 0x47) {
+                extract_ts_audio(&seg)
+            } else {
+                seg
+            };
+            if !audio.is_empty() {
+                out.lock().extend_from_slice(&audio);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_ts_audio(ts: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ts.len());
+    let mut audio_pid: Option<u16> = None;
+    let mut i = 0;
+    while i + 188 <= ts.len() {
+        if ts[i] != 0x47 {
+            i += 1;
+            continue;
+        }
+        let pkt = &ts[i..i + 188];
+        i += 188;
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1f) as u16) << 8) | (pkt[2] as u16);
+        if pid < 0x0020 || pid == 0x1fff {
+            continue;
+        }
+        let afc = (pkt[3] >> 4) & 0x03;
+        if (afc & 0x01) == 0 {
+            continue;
+        }
+        let mut off = 4usize;
+        if (afc & 0x02) != 0 {
+            if off >= 188 { continue; }
+            off += 1 + pkt[off] as usize;
+        }
+        if off >= 188 {
+            continue;
+        }
+        if pusi {
+            if off + 9 <= 188 && pkt[off] == 0 && pkt[off + 1] == 0 && pkt[off + 2] == 1 {
+                let sid = pkt[off + 3];
+                if (0xC0..=0xDF).contains(&sid) {
+                    // Фиксируем аудио-PID, чтобы игнорировать PMT/ID3/видео в продолжениях пакетов
+                    if audio_pid.is_none() {
+                        audio_pid = Some(pid);
+                    }
+                    if audio_pid == Some(pid) {
+                        let hdr_len = pkt[off + 8] as usize;
+                        off += 9 + hdr_len;
+                        if off < 188 {
+                            out.extend_from_slice(&pkt[off..188]);
+                        }
+                    }
+                }
+            }
+        } else if audio_pid == Some(pid) {
+            out.extend_from_slice(&pkt[off..188]);
+        }
+    }
+    out
+}
+
+// ── Single Deck (Decoder + Resampler + EQ + Limiter + Analyzer -> RingBuf) ──
+
+struct DeckShared {
+    status: Mutex<DeckStatus>,
+    clock_seq: AtomicU64,
+    seek_base_ms: AtomicI64,
+    buf_start_us: AtomicI64,
+    last_cb_us: AtomicI64,
+    hw_lat_us: AtomicI64,
+    pushed_us: AtomicI64,
+    limiter_delay_us: AtomicI64,
+    length_ms: AtomicI64,
+    paused: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    seek_req_ms: AtomicI64, // -1 = none
+    flush_rb: AtomicBool,
+    gain_bits: AtomicU32,   // linear gain 0.0..2.0 (volume * replaygain * crossfade)
+    smooth_gain_bits: AtomicU32, // callback-only smoothed gain
+    last_l_bits: AtomicU32,      // callback-only de-click hold sample L
+    last_r_bits: AtomicU32,      // callback-only de-click hold sample R
+    rate_bits: AtomicU32,        // playback speed 0.75..2.0
+    eq_params: Mutex<(u64, EqParams)>,
+    feed_analyzer: AtomicBool,
+    finished: AtomicBool,
+    errored: AtomicBool,
+}
+
+impl DeckShared {
+    fn new(feed_analyzer: bool, start_ms: i64) -> Arc<Self> {
+        Arc::new(Self {
+            status: Mutex::new(DeckStatus::Idle),
+            clock_seq: AtomicU64::new(0),
+            seek_base_ms: AtomicI64::new(start_ms.max(0)),
+            buf_start_us: AtomicI64::new(0),
+            last_cb_us: AtomicI64::new(0),
+            hw_lat_us: AtomicI64::new(0),
+            pushed_us: AtomicI64::new(0),
+            limiter_delay_us: AtomicI64::new(5_000),
+            length_ms: AtomicI64::new(0),
+            paused: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+            seek_req_ms: AtomicI64::new(-1),
+            flush_rb: AtomicBool::new(false),
+            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            smooth_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            last_l_bits: AtomicU32::new(0.0f32.to_bits()),
+            last_r_bits: AtomicU32::new(0.0f32.to_bits()),
+            rate_bits: AtomicU32::new(1.0f32.to_bits()),
+            eq_params: Mutex::new((0, EqParams::default())),
+            feed_analyzer: AtomicBool::new(feed_analyzer),
+            finished: AtomicBool::new(false),
+            errored: AtomicBool::new(false),
+        })
+    }
+
+    #[inline]
+    fn clock_commit(&self, buf_start_us: i64, cb_us: i64, hw_lat_us: i64) {
+        self.clock_seq.fetch_add(1, Ordering::Release);
+        self.buf_start_us.store(buf_start_us, Ordering::Relaxed);
+        self.last_cb_us.store(cb_us, Ordering::Relaxed);
+        self.hw_lat_us.store(hw_lat_us, Ordering::Relaxed);
+        self.clock_seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn clock_resume(&self, now_us: i64) {
+        self.clock_seq.fetch_add(1, Ordering::Release);
+        if self.last_cb_us.load(Ordering::Relaxed) > 0 {
+            self.buf_start_us.store(self.pushed_us.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.last_cb_us.store(now_us, Ordering::Relaxed);
+        }
+        self.clock_seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn clock_reset(&self, base_ms: i64, _cb_ms: i64) {
+        self.clock_seq.fetch_add(1, Ordering::Release);
+        self.seek_base_ms.store(base_ms, Ordering::Relaxed);
+        self.buf_start_us.store(0, Ordering::Relaxed);
+        self.last_cb_us.store(0, Ordering::Relaxed);
+        self.hw_lat_us.store(0, Ordering::Relaxed);
+        self.pushed_us.store(0, Ordering::Relaxed);
+        self.clock_seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn clock_snapshot(&self) -> (i64, i64, i64, i64) {
+        for _ in 0..8 {
+            let s1 = self.clock_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let base = self.seek_base_ms.load(Ordering::Relaxed);
+            let buf_start = self.buf_start_us.load(Ordering::Relaxed);
+            let last_cb = self.last_cb_us.load(Ordering::Relaxed);
+            let hw_lat = self.hw_lat_us.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.clock_seq.load(Ordering::Relaxed) == s1 {
+                return (base, buf_start, last_cb, hw_lat);
+            }
+        }
+        (
+            self.seek_base_ms.load(Ordering::Relaxed),
+            self.buf_start_us.load(Ordering::Relaxed),
+            self.last_cb_us.load(Ordering::Relaxed),
+            self.hw_lat_us.load(Ordering::Relaxed),
+        )
+    }
+
+    fn audible_time_ms_at(&self, now_us: i64, playing: bool) -> i64 {
+        let (base_ms, buf_start_us, last_cb_us, hw_lat_us) = self.clock_snapshot();
+        if last_cb_us <= 0 {
+            return base_ms.max(0);
+        }
+        let speed = self.rate() as f64;
+        let elapsed_us = if playing {
+            (now_us - last_cb_us).clamp(0, 60_000)
+        } else {
+            0
+        };
+        let track_us = base_ms * 1000
+            + buf_start_us
+            - self.limiter_delay_us.load(Ordering::Relaxed)
+            + (((elapsed_us - hw_lat_us) as f64) * speed).round() as i64;
+        (track_us / 1000).max(0)
+    }
+
+    fn set_gain(&self, g: f32) {
+        self.gain_bits.store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
+    fn set_initial_gain(&self, g: f32) {
+        let bits = g.clamp(0.0, 2.0).to_bits();
+        self.gain_bits.store(bits, Ordering::Relaxed);
+        self.smooth_gain_bits.store(bits, Ordering::Relaxed);
+    }
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    }
+    fn set_rate(&self, r: f32) {
+        self.rate_bits.store(r.clamp(0.5, 2.5).to_bits(), Ordering::Relaxed);
+    }
+    fn rate(&self) -> f32 {
+        f32::from_bits(self.rate_bits.load(Ordering::Relaxed))
+    }
+}
+
+pub struct DeckHandle {
+    shared: Arc<DeckShared>,
+    consumer: Arc<Mutex<ringbuf::HeapCons<f32>>>,
+}
+
+impl DeckHandle {
+    pub fn status(&self) -> DeckStatus {
+        *self.shared.status.lock()
+    }
+    pub fn time_ms(&self) -> i64 {
+        self.audible_time_ms()
+    }
+    pub fn audible_time_ms(&self) -> i64 {
+        let playing = !self.shared.paused.load(Ordering::Relaxed) && self.status() == DeckStatus::Playing;
+        self.shared.audible_time_ms_at(mono_us(), playing)
+    }
+    pub fn length_ms(&self) -> i64 {
+        self.shared.length_ms.load(Ordering::Relaxed)
+    }
+    pub fn set_paused(&self, p: bool) {
+        self.shared.paused.store(p, Ordering::Relaxed);
+        if p && self.shared.feed_analyzer.load(Ordering::Relaxed) {
+            ANALYZER.flush();
+        }
+        let mut st = self.shared.status.lock();
+        if p && *st == DeckStatus::Playing {
+            *st = DeckStatus::Paused;
+        } else if !p && *st == DeckStatus::Paused {
+            *st = DeckStatus::Playing;
+            self.shared.clock_resume(mono_us());
+        }
+    }
+    pub fn seek(&self, ms: i64) {
+        self.shared.seek_req_ms.store(ms.max(0), Ordering::Release);
+    }
+    pub fn set_gain(&self, linear_gain: f32) {
+        self.shared.set_gain(linear_gain);
+    }
+    pub fn set_rate(&self, rate: f32) {
+        self.shared.set_rate(rate);
+    }
+    pub fn set_eq(&self, eq: EqParams) {
+        let mut g = self.shared.eq_params.lock();
+        g.0 += 1;
+        g.1 = eq;
+    }
+    pub fn set_feed_analyzer(&self, on: bool) {
+        self.shared.feed_analyzer.store(on, Ordering::Relaxed);
+    }
+    pub fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
+    }
+    pub fn is_errored(&self) -> bool {
+        self.shared.errored.load(Ordering::Acquire)
+    }
+    pub fn stop(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
+        *self.shared.status.lock() = DeckStatus::Stopped;
+    }
+}
+
+/// Dual-deck pure-Rust audio mixer & CoreAudio/WASAPI output stream.
+pub struct AudioMixer {
+    out_rate: u32,
+    out_channels: usize,
+    _stream: Option<cpal::Stream>,
+    active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
+}
+
+// cpal::Stream is !Send on some targets, so we own it in a dedicated audio host thread or wrap safely.
+// Actually let's run the cpal stream inside a lightweight background thread so `AudioMixer` is cleanly Send+Sync!
+pub struct AudioEngine {
+    out_rate: Arc<AtomicU32>,
+    active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
+    ready: Arc<AtomicBool>,
+}
+
+fn build_cpal_stream(
+    device: &cpal::Device,
+    base_cfg: &cpal::SupportedStreamConfig,
+    buffer_size: cpal::BufferSize,
+    decks_cb: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
+    stream_lost: Arc<AtomicBool>,
+    silent: bool,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let rate = base_cfg.sample_rate().0;
+    let channels = base_cfg.channels() as usize;
+    let sample_fmt = base_cfg.sample_format();
+    let config = cpal::StreamConfig {
+        channels: base_cfg.channels(),
+        sample_rate: base_cfg.sample_rate(),
+        buffer_size,
+    };
+    let mut tap_prod = ANALYZER.attach_tap();
+    let mut tap_mono: Vec<f32> = Vec::with_capacity(2048);
+    let mix_frames = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+        out.fill(0.0);
+        let frames = out.len() / channels.max(1);
+        let cb_now = now_ms();
+        let cb_us = mono_us();
+        let ts = info.timestamp();
+        let fallback_us = (frames as i64 * 1_000_000) / rate.max(8000) as i64;
+        let hw_lat_us = ts
+            .playback
+            .duration_since(&ts.callback)
+            .map(|d| d.as_micros() as i64)
+            .filter(|&u| u > 0 && u < 500_000)
+            .unwrap_or(fallback_us);
+        let _ = ANALYZER.take_tap_flush();
+        tap_mono.clear();
+        if let Some(decks) = decks_cb.try_lock() {
+            for d in decks.iter() {
+                if d.shared.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(mut cons) = d.consumer.try_lock() {
+                    if d.shared.flush_rb.swap(false, Ordering::AcqRel) {
+                        while cons.try_pop().is_some() {}
+                    }
+                    if d.shared.paused.load(Ordering::Relaxed) {
+                        if !silent {
+                            let mut cur_gain = f32::from_bits(d.shared.smooth_gain_bits.load(Ordering::Relaxed));
+                            let mut ll = f32::from_bits(d.shared.last_l_bits.load(Ordering::Relaxed));
+                            let mut lr = f32::from_bits(d.shared.last_r_bits.load(Ordering::Relaxed));
+                            if ll.abs() > 1e-5 || lr.abs() > 1e-5 {
+                                for f in 0..frames {
+                                    ll *= 0.96;
+                                    lr *= 0.96;
+                                    cur_gain += (d.shared.gain() - cur_gain) * 0.008;
+                                    if channels >= 2 {
+                                        out[f * channels] += ll * cur_gain;
+                                        out[f * channels + 1] += lr * cur_gain;
+                                    } else if channels == 1 {
+                                        out[f] += (ll + lr) * 0.5 * cur_gain;
+                                    }
+                                }
+                                if ll.abs() <= 1e-5 { ll = 0.0; }
+                                if lr.abs() <= 1e-5 { lr = 0.0; }
+                                d.shared.smooth_gain_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
+                                d.shared.last_l_bits.store(ll.to_bits(), Ordering::Relaxed);
+                                d.shared.last_r_bits.store(lr.to_bits(), Ordering::Relaxed);
+                            }
+                        }
+                        continue;
+                    }
+                    let target_gain = d.shared.gain();
+                    let mut cur_gain = f32::from_bits(d.shared.smooth_gain_bits.load(Ordering::Relaxed));
+                    let mut last_l = f32::from_bits(d.shared.last_l_bits.load(Ordering::Relaxed));
+                    let mut last_r = f32::from_bits(d.shared.last_r_bits.load(Ordering::Relaxed));
+                    let feed = d.shared.feed_analyzer.load(Ordering::Relaxed);
+                    let mut consumed = 0usize;
+                    for f in 0..frames {
+                        cur_gain += (target_gain - cur_gain) * 0.008;
+                        let (l, r, got_sample) = if cons.occupied_len() >= 2 {
+                            let l = cons.try_pop().unwrap_or(0.0);
+                            let r = cons.try_pop().unwrap_or(l);
+                            consumed += 1;
+                            last_l = l;
+                            last_r = r;
+                            (l, r, true)
+                        } else {
+                            // Гладкое затухание при редком опустошении буфера вместо щелчка в 0.0
+                            last_l *= 0.96;
+                            last_r *= 0.96;
+                            if last_l.abs() < 1e-6 { last_l = 0.0; }
+                            if last_r.abs() < 1e-6 { last_r = 0.0; }
+                            (last_l, last_r, false)
+                        };
+                        if feed && got_sample {
+                            tap_mono.push((l + r) * 0.5);
+                        }
+                        if !silent {
+                            if channels >= 2 {
+                                out[f * channels] += l * cur_gain;
+                                out[f * channels + 1] += r * cur_gain;
+                            } else if channels == 1 {
+                                out[f] += (l + r) * 0.5 * cur_gain;
+                            }
+                        }
+                    }
+                    d.shared.smooth_gain_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
+                    d.shared.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
+                    d.shared.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
+                    if consumed > 0 {
+                        let speed = d.shared.rate() as f64;
+                        let delta_us = (consumed as f64 * 1_000_000.0 / rate as f64 * speed).round() as i64;
+                        let prev_pushed = d.shared.pushed_us.load(Ordering::Relaxed);
+                        d.shared.pushed_us.store(prev_pushed + delta_us, Ordering::Relaxed);
+                        d.shared.clock_commit(prev_pushed, cb_us, hw_lat_us);
+                    }
+                }
+            }
+        }
+        if !tap_mono.is_empty() {
+            let chunk_ms = (tap_mono.len() as i64 * 1000) / rate as i64;
+            let hw_lat_ms = (hw_lat_us + 500) / 1000;
+            let _ = tap_prod.push_slice(&tap_mono);
+            ANALYZER.notify_tap_play_end(cb_now + hw_lat_ms + chunk_ms);
+        }
+        for s in out.iter_mut() {
+            let x = if s.is_finite() { *s } else { 0.0 };
+            let ax = x.abs();
+            *s = if ax <= 0.98 {
+                x
+            } else {
+                x.signum() * (0.98 + 0.02 * ((ax - 0.98) / 0.02).tanh())
+            };
+        }
+    };
+
+    let err_flag_f32 = stream_lost.clone();
+    let err_flag_i16 = stream_lost.clone();
+    let err_flag_i32 = stream_lost.clone();
+    let err_flag_u16 = stream_lost.clone();
+    let err_flag_def = stream_lost;
+
+    match sample_fmt {
+        cpal::SampleFormat::F32 => {
+            let mut m = mix_frames;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], info| m(data, info),
+                move |_| err_flag_f32.store(true, Ordering::Release),
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let mut m = mix_frames;
+            let mut scratch = Vec::<f32>::new();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [i16], info| {
+                    scratch.resize(data.len(), 0.0);
+                    m(&mut scratch, info);
+                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
+                        *o = (s * 32767.0).round() as i16;
+                    }
+                },
+                move |_| err_flag_i16.store(true, Ordering::Release),
+                None,
+            )
+        }
+        cpal::SampleFormat::I32 => {
+            let mut m = mix_frames;
+            let mut scratch = Vec::<f32>::new();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [i32], info| {
+                    scratch.resize(data.len(), 0.0);
+                    m(&mut scratch, info);
+                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
+                        *o = (s as f64 * 2_147_483_647.0).round() as i32;
+                    }
+                },
+                move |_| err_flag_i32.store(true, Ordering::Release),
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let mut m = mix_frames;
+            let mut scratch = Vec::<f32>::new();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [u16], info| {
+                    scratch.resize(data.len(), 0.0);
+                    m(&mut scratch, info);
+                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
+                        *o = ((s * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    }
+                },
+                move |_| err_flag_u16.store(true, Ordering::Release),
+                None,
+            )
+        }
+        _ => {
+            let mut m = mix_frames;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], info| m(data, info),
+                move |_| err_flag_def.store(true, Ordering::Release),
+                None,
+            )
+        }
+    }
+}
+
+impl AudioEngine {
+    pub fn new() -> Arc<Self> {
+        let active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_rate = Arc::new(AtomicU32::new(44100));
+        let ready = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
+        let decks_cb = active_decks.clone();
+        let rate_cb = out_rate.clone();
+        let ready_cb = ready.clone();
+
+        std::thread::Builder::new()
+            .name("melos-cpal".into())
+            .spawn(move || {
+                let mut init_tx = Some(tx);
+                let host = cpal::default_host();
+                let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
+
+                loop {
+                    let stream_lost = Arc::new(AtomicBool::new(false));
+                    let opened = host.default_output_device().and_then(|device| {
+                        let def_cfg = device.default_output_config().ok()?;
+                        let rate = def_cfg.sample_rate().0;
+                        let stream = build_cpal_stream(
+                            &device,
+                            &def_cfg,
+                            cpal::BufferSize::Default,
+                            decks_cb.clone(),
+                            stream_lost.clone(),
+                            silent,
+                        )
+                        .ok()?;
+                        Some((rate, stream))
+                    });
+
+                    match opened {
+                        Some((rate, stream)) => {
+                            rate_cb.store(rate, Ordering::Release);
+                            ready_cb.store(true, Ordering::Release);
+                            ANALYZER.set_sample_rate(rate);
+                            let _ = stream.play();
+                            if let Some(ch) = init_tx.take() {
+                                let _ = ch.send(Some(rate));
+                            }
+                            while !stream_lost.load(Ordering::Acquire) {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            ready_cb.store(false, Ordering::Release);
+                            drop(stream);
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                        }
+                        None => {
+                            ready_cb.store(false, Ordering::Release);
+                            if let Some(ch) = init_tx.take() {
+                                let _ = ch.send(None);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(700));
+                        }
+                    }
+                }
+            })
+            .expect("cpal thread");
+
+        let _ = rx.recv().ok().flatten();
+        Arc::new(Self {
+            out_rate,
+            active_decks,
+            ready,
+        })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    pub fn spawn_deck(
+        &self,
+        url: String,
+        ext_hint: String,
+        is_hls: bool,
+        start_ms: i64,
+        gain: f32,
+        rate: f32,
+        eq: EqParams,
+        feed_analyzer: bool,
+    ) -> Arc<DeckHandle> {
+        let out_rate = self.out_rate.clone();
+        let init_rate = out_rate.load(Ordering::Acquire).max(96_000);
+        let rb = HeapRb::<f32>::new((init_rate as usize) * 2); // >=1.0 s capacity даже при смене устройства на 96 кГц
+        let (mut prod, cons) = rb.split();
+        let shared = DeckShared::new(feed_analyzer, start_ms);
+        shared.set_initial_gain(gain);
+        shared.set_rate(rate);
+        *shared.eq_params.lock() = (1, eq);
+        *shared.status.lock() = DeckStatus::Opening;
+
+        let handle = Arc::new(DeckHandle {
+            shared: shared.clone(),
+            consumer: Arc::new(Mutex::new(cons)),
+        });
+        self.active_decks.lock().push(handle.clone());
+
+        let decks_ref = self.active_decks.clone();
+        let handle_weak = Arc::downgrade(&handle);
+        std::thread::Builder::new()
+            .name("melos-decode".into())
+            .spawn(move || {
+                let res = run_decoder(
+                    &url,
+                    &ext_hint,
+                    is_hls,
+                    start_ms,
+                    out_rate,
+                    &shared,
+                    &mut prod,
+                );
+                if res.is_err() && !shared.cancel.load(Ordering::Relaxed) {
+                    shared.errored.store(true, Ordering::Release);
+                    *shared.status.lock() = DeckStatus::Error;
+                } else if !shared.cancel.load(Ordering::Relaxed) {
+                    // Дожидаемся естественного доигрывания ring buffer (время двигается точно в аудио-колбэке cpal)
+                    while !prod.is_empty() && !shared.cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                    }
+                    if !shared.cancel.load(Ordering::Relaxed) {
+                        shared.finished.store(true, Ordering::Release);
+                        *shared.status.lock() = DeckStatus::Stopped;
+                    }
+                }
+                if let Some(h) = handle_weak.upgrade() {
+                    decks_ref.lock().retain(|x| !Arc::ptr_eq(x, &h));
+                }
+            })
+            .ok();
+
+        handle
+    }
+
+    pub fn remove_deck(&self, deck: &Arc<DeckHandle>) {
+        deck.stop();
+        self.active_decks.lock().retain(|x| !Arc::ptr_eq(x, deck));
+    }
+
+    /// Останавливает и удаляет абсолютно все активные деки (исключает «зомби»-воспроизведение старого трека).
+    pub fn stop_all_decks(&self) {
+        let mut decks = self.active_decks.lock();
+        for d in decks.iter() {
+            d.stop();
+        }
+        decks.clear();
+    }
+
+    /// Останавливает и удаляет все деки, кроме указанной (гарантирует ровно один играющий трек вне кроссфейда).
+    pub fn stop_all_except(&self, keep: &Arc<DeckHandle>) {
+        let mut decks = self.active_decks.lock();
+        decks.retain(|x| {
+            if Arc::ptr_eq(x, keep) {
+                true
+            } else {
+                x.stop();
+                false
+            }
+        });
+    }
+
+    /// Ставит на паузу или снимает с паузы все активные деки в микшере.
+    pub fn set_all_paused(&self, paused: bool) {
+        let decks = self.active_decks.lock();
+        for d in decks.iter() {
+            d.set_paused(paused);
+        }
+    }
+}
+
+const RESAMP_HALF_TAPS: usize = 16;
+const RESAMP_TAPS: usize = RESAMP_HALF_TAPS * 2;
+const RESAMP_PHASES: usize = 128;
+
+/// Continuous polyphase Blackman-Harris windowed-Sinc stereo resampler (with bit-exact 1:1 bypass).
+struct StereoResampler {
+    fifo_l: Vec<f32>,
+    fifo_r: Vec<f32>,
+    pos: f64,
+    cutoff: f64,
+    table: Vec<f32>, // (RESAMP_PHASES + 1) * RESAMP_TAPS
+}
+
+impl StereoResampler {
+    fn new() -> Self {
+        Self {
+            fifo_l: Vec::with_capacity(8192),
+            fifo_r: Vec::with_capacity(8192),
+            pos: RESAMP_HALF_TAPS as f64,
+            cutoff: -1.0,
+            table: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fifo_l.clear();
+        self.fifo_r.clear();
+        self.pos = RESAMP_HALF_TAPS as f64;
+    }
+
+    fn ensure_table(&mut self, cutoff: f64) {
+        if (self.cutoff - cutoff).abs() <= 1e-4 && !self.table.is_empty() {
+            return;
+        }
+        self.cutoff = cutoff;
+        self.table.resize((RESAMP_PHASES + 1) * RESAMP_TAPS, 0.0);
+        let pi = std::f64::consts::PI;
+        for p in 0..=RESAMP_PHASES {
+            let frac = p as f64 / RESAMP_PHASES as f64;
+            let row = &mut self.table[p * RESAMP_TAPS..(p + 1) * RESAMP_TAPS];
+            let mut sum = 0.0f64;
+            let mut wtmp = [0.0f64; RESAMP_TAPS];
+            for k in 0..RESAMP_TAPS {
+                let dx = (k as f64 - (RESAMP_HALF_TAPS as f64 - 1.0)) - frac;
+                let sinc = if dx.abs() < 1e-8 {
+                    cutoff
+                } else {
+                    (pi * cutoff * dx).sin() / (pi * dx)
+                };
+                let u = ((dx + RESAMP_HALF_TAPS as f64) / RESAMP_TAPS as f64).clamp(0.0, 1.0);
+                let win = 0.35875
+                    - 0.48829 * (2.0 * pi * u).cos()
+                    + 0.14128 * (4.0 * pi * u).cos()
+                    - 0.01168 * (6.0 * pi * u).cos();
+                let w = sinc * win;
+                wtmp[k] = w;
+                sum += w;
+            }
+            let inv = if sum.abs() > 1e-9 { 1.0 / sum } else { 1.0 };
+            for k in 0..RESAMP_TAPS {
+                row[k] = (wtmp[k] * inv) as f32;
+            }
+        }
+    }
+
+    fn push_and_process(
+        &mut self,
+        interleaved: &[f32],
+        chs: usize,
+        in_rate: u32,
+        out_rate: u32,
+        speed: f64,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        let frames = interleaved.len() / chs.max(1);
+        if frames == 0 {
+            return;
+        }
+        let step = (in_rate as f64 / out_rate.max(1) as f64) * speed;
+        if in_rate == out_rate && (speed - 1.0).abs() < 1e-6 && self.fifo_l.is_empty() {
+            out.reserve(frames * 2);
+            if chs >= 2 {
+                for f in 0..frames {
+                    out.push(interleaved[f * chs]);
+                    out.push(interleaved[f * chs + 1]);
+                }
+            } else {
+                for &s in &interleaved[..frames] {
+                    out.push(s);
+                    out.push(s);
+                }
+            }
+            return;
+        }
+        if self.fifo_l.is_empty() {
+            self.fifo_l.resize(RESAMP_HALF_TAPS, 0.0);
+            self.fifo_r.resize(RESAMP_HALF_TAPS, 0.0);
+            self.pos = RESAMP_HALF_TAPS as f64;
+        }
+        self.fifo_l.reserve(frames);
+        self.fifo_r.reserve(frames);
+        if chs >= 2 {
+            for f in 0..frames {
+                self.fifo_l.push(interleaved[f * chs]);
+                self.fifo_r.push(interleaved[f * chs + 1]);
+            }
+        } else {
+            for &s in &interleaved[..frames] {
+                self.fifo_l.push(s);
+                self.fifo_r.push(s);
+            }
+        }
+
+        let cutoff = (0.92 / step.max(1.0)).min(0.95);
+        self.ensure_table(cutoff);
+        let len = self.fifo_l.len();
+        let max_est = ((len as f64 - self.pos) / step).ceil().max(0.0) as usize + 4;
+        out.reserve(max_est * 2);
+
+        while (self.pos.floor() as usize) + RESAMP_HALF_TAPS < len {
+            let center = self.pos.floor() as usize;
+            let frac = (self.pos - center as f64) as f32;
+            let ph_f = frac * RESAMP_PHASES as f32;
+            let p0 = (ph_f as usize).min(RESAMP_PHASES - 1);
+            let t = ph_f - p0 as f32;
+            let r0 = &self.table[p0 * RESAMP_TAPS..(p0 + 1) * RESAMP_TAPS];
+            let r1 = &self.table[(p0 + 1) * RESAMP_TAPS..(p0 + 2) * RESAMP_TAPS];
+            let base = center + 1 - RESAMP_HALF_TAPS;
+            let sl = &self.fifo_l[base..base + RESAMP_TAPS];
+            let sr = &self.fifo_r[base..base + RESAMP_TAPS];
+            let mut acc_l = 0.0f32;
+            let mut acc_r = 0.0f32;
+            for k in 0..RESAMP_TAPS {
+                let w = r0[k] + (r1[k] - r0[k]) * t;
+                acc_l += sl[k] * w;
+                acc_r += sr[k] * w;
+            }
+            out.push(acc_l);
+            out.push(acc_r);
+            self.pos += step;
+        }
+
+        let drop_n = (self.pos.floor() as usize).saturating_sub(RESAMP_HALF_TAPS);
+        if drop_n >= 256 {
+            self.fifo_l.drain(..drop_n);
+            self.fifo_r.drain(..drop_n);
+            self.pos -= drop_n as f64;
+        }
+    }
+}
+
+fn run_decoder(
+    url: &str,
+    ext_hint: &str,
+    is_hls: bool,
+    start_ms: i64,
+    out_rate: Arc<AtomicU32>,
+    shared: &Arc<DeckShared>,
+    prod: &mut ringbuf::HeapProd<f32>,
+) -> anyhow::Result<()> {
+    let use_hls = is_hls || url.contains(".m3u8");
+    let source: Box<dyn MediaSource> = if let Ok(u) = url::Url::parse(url) {
+        if u.scheme() == "file" {
+            let p = u.to_file_path().map_err(|_| anyhow::anyhow!("bad file path"))?;
+            Box::new(File::open(p)?)
+        } else if use_hls {
+            Box::new(StreamingBuffer::from_hls(url.to_string(), shared.cancel.clone())?)
+        } else {
+            Box::new(StreamingBuffer::from_http(url.to_string(), ext_hint, shared.cancel.clone())?)
+        }
+    } else {
+        Box::new(File::open(url)?)
+    };
+
+    let mss = MediaSourceStream::new(source, Default::default());
+    let mut hint = Hint::new();
+    if !ext_hint.is_empty() && !use_hls {
+        hint.with_extension(ext_hint);
+    }
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions {
+            enable_gapless: true,
+            ..Default::default()
+        },
+        &MetadataOptions::default(),
+    )?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow::anyhow!("No audio track"))?
+        .clone();
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let src_rate = track.codec_params.sample_rate.unwrap_or(44100);
+    if let Some(n_frames) = track.codec_params.n_frames {
+        let len_ms = (n_frames as f64 / src_rate as f64 * 1000.0) as i64;
+        shared.length_ms.store(len_ms, Ordering::Relaxed);
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())?;
+
+    let mut sync_base_on_next_pkt = start_ms > 50;
+    if start_ms > 50 {
+        let secs = (start_ms / 1000) as u64;
+        let frac = (start_ms % 1000) as f64 / 1000.0;
+        let _ = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::new(secs, frac),
+                track_id: Some(track_id),
+            },
+        );
+    }
+
+    let mut cur_out_rate = out_rate.load(Ordering::Acquire).max(8000);
+    let mut eq = PcmEqualizer::new(cur_out_rate, 2);
+    let mut last_eq_ver = 0u64;
+    let mut limiter = Limiter::new(cur_out_rate, 2);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf_spec: Option<symphonia::core::audio::SignalSpec> = None;
+    let mut resampled: Vec<f32> = Vec::with_capacity(8192);
+    let mut resampler = StereoResampler::new();
+
+    if !shared.paused.load(Ordering::Relaxed) {
+        *shared.status.lock() = DeckStatus::Playing;
+    } else {
+        *shared.status.lock() = DeckStatus::Paused;
+    }
+
+    loop {
+        let latest_rate = out_rate.load(Ordering::Acquire).max(8000);
+        if latest_rate != cur_out_rate {
+            cur_out_rate = latest_rate;
+            eq = PcmEqualizer::new(cur_out_rate, 2);
+            last_eq_ver = 0;
+            limiter = Limiter::new(cur_out_rate, 2);
+        }
+        // Целевой запас буфера ~400 мс (в кольце >=1.0 с): защищает от щелчков недобуферизации и не влияет на задержку анимаций
+        let target_buf_samples = (cur_out_rate as usize * 2 * 2) / 5;
+
+        if shared.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        // Handle pending seek
+        let req_seek = shared.seek_req_ms.swap(-1, Ordering::AcqRel);
+        if req_seek >= 0 {
+            let secs = (req_seek / 1000) as u64;
+            let frac = (req_seek % 1000) as f64 / 1000.0;
+            if format
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::Time {
+                        time: Time::new(secs, frac),
+                        track_id: Some(track_id),
+                    },
+                )
+                .is_ok()
+            {
+                decoder.reset();
+                eq.reset();
+                limiter.reset();
+                resampler.reset();
+                shared.flush_rb.store(true, Ordering::Release);
+                // Дожидаемся сброса ring-buffer в cpal callback, чтобы не отбросить новые кадры после перемотки
+                let flush_start = now_ms();
+                while shared.flush_rb.load(Ordering::Acquire)
+                    && !shared.cancel.load(Ordering::Relaxed)
+                    && now_ms() - flush_start < 150
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                shared.clock_reset(req_seek, now_ms());
+                sync_base_on_next_pkt = true;
+                if shared.feed_analyzer.load(Ordering::Relaxed) {
+                    ANALYZER.flush();
+                }
+            }
+        }
+
+        if shared.paused.load(Ordering::Relaxed) || prod.occupied_len() > target_buf_samples {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            continue;
+        }
+
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(symphonia::core::errors::Error::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(symphonia::core::errors::Error::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => {
+                if shared.cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        if sync_base_on_next_pkt {
+            sync_base_on_next_pkt = false;
+            if let Some(tb) = time_base {
+                let ts = tb.calc_time(packet.ts());
+                let ms = (ts.seconds as i64) * 1000 + (ts.frac * 1000.0) as i64;
+                if ms >= 0 {
+                    shared.clock_reset(ms, now_ms());
+                }
+            }
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(e) => {
+                if shared.cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+        };
+        let spec = *decoded.spec();
+        let chs = spec.channels.count().max(1);
+        let in_rate = spec.rate;
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+        let needed_samples = frames * chs;
+        let recreate = sample_buf_spec != Some(spec)
+            || sample_buf
+                .as_ref()
+                .map(|sb| sb.capacity() < needed_samples)
+                .unwrap_or(true);
+        if recreate {
+            sample_buf = Some(SampleBuffer::new(decoded.capacity().max(frames) as u64, spec));
+            sample_buf_spec = Some(spec);
+        }
+        let sb = sample_buf.as_mut().unwrap();
+        sb.copy_interleaved_ref(decoded);
+        let samples = sb.samples();
+
+        // Continuous windowed-Sinc resample to cur_out_rate * playback_speed (zero packet-boundary clicks or aliasing hiss)
+        let speed = shared.rate() as f64;
+        resampler.push_and_process(samples, chs, in_rate, cur_out_rate, speed, &mut resampled);
+
+        // Apply EQ if version changed
+        {
+            let g = shared.eq_params.lock();
+            if g.0 != last_eq_ver {
+                last_eq_ver = g.0;
+                eq.set(g.1.enabled, g.1.vlc_preamp - VLC_UNITY_PREAMP, &g.1.amps);
+            }
+        }
+        eq.process(&mut resampled);
+        limiter.process(&mut resampled);
+
+        // Push to lock-free ring buffer strictly in stereo pairs (even counts) so L/R never swap
+        let mut pushed = 0usize;
+        while pushed < resampled.len() {
+            if shared.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let avail = prod.vacant_len() & !1;
+            let rem = resampled.len() - pushed;
+            let chunk = rem.min(avail) & !1;
+            if chunk >= 2 {
+                let n = prod.push_slice(&resampled[pushed..pushed + chunk]);
+                pushed += n;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_is_continuous_across_callbacks_and_accounts_for_hw_latency() {
+        let d = DeckShared::new(true, 1000);
+        assert_eq!(d.audible_time_ms_at(50_000, true), 1000);
+
+        let chunk_us = 10_000;
+        let hw_lat_us = 12_000;
+        let cb1 = 100_000;
+        d.pushed_us.store(chunk_us, Ordering::Relaxed);
+        d.clock_commit(0, cb1, hw_lat_us);
+
+        // Before first audio reaches speaker, audible clock stays anchored at 1000 - (5ms + 12ms) = 983ms
+        assert_eq!(d.audible_time_ms_at(cb1, true), 983);
+
+        // Right at boundary cb1 + chunk_us, old snapshot and new snapshot match seamlessly
+        let cb2 = cb1 + chunk_us;
+        let before_commit = d.audible_time_ms_at(cb2, true);
+        let prev = d.pushed_us.load(Ordering::Relaxed);
+        d.pushed_us.store(prev + chunk_us, Ordering::Relaxed);
+        d.clock_commit(prev, cb2, hw_lat_us);
+        let after_commit = d.audible_time_ms_at(cb2, true);
+        assert_eq!(before_commit, 993);
+        assert_eq!(after_commit, before_commit);
+
+        d.clock_reset(42_000, 0);
+        assert_eq!(d.audible_time_ms_at(cb2 + 5000, true), 42_000);
+    }
+
+    #[test]
+    fn resampler_48k_to_44k1_has_no_boundary_clicks_or_aliasing() {
+        let mut rs = StereoResampler::new();
+        let in_rate = 48_000u32;
+        let out_rate = 44_100u32;
+        let freq = 1000.0f64;
+        let total_in = 48_000usize;
+        let mut input = Vec::with_capacity(total_in * 2);
+        for n in 0..total_in {
+            let v = (2.0 * std::f64::consts::PI * freq * (n as f64 / in_rate as f64)).sin() as f32;
+            input.push(v);
+            input.push(-v);
+        }
+
+        // Process in irregular packet chunks (576 frames) to exercise packet boundary continuity
+        let mut out_all = Vec::new();
+        let mut tmp = Vec::new();
+        let pkt_frames = 576usize;
+        let mut off = 0usize;
+        while off < total_in {
+            let n = pkt_frames.min(total_in - off);
+            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, 1.0, &mut tmp);
+            out_all.extend_from_slice(&tmp);
+            off += n;
+        }
+
+        let out_frames = out_all.len() / 2;
+        assert!(out_frames > 40_000, "out_frames={out_frames}");
+        // Skip initial 32-tap transient; verify exact sine tracking without any boundary clicks
+        let mut max_err = 0.0f64;
+        for m in 40..out_frames {
+            let t = m as f64 / out_rate as f64;
+            let expected = (2.0 * std::f64::consts::PI * freq * t).sin();
+            let err_l = (out_all[m * 2] as f64 - expected).abs();
+            let err_r = (out_all[m * 2 + 1] as f64 + expected).abs();
+            max_err = max_err.max(err_l).max(err_r);
+        }
+        assert!(max_err < 0.002, "max_err={max_err}");
+    }
+
+    #[test]
+    fn resampler_same_rate_is_bit_exact() {
+        let mut rs = StereoResampler::new();
+        let input = vec![0.123f32, -0.456, 0.789, -0.012, 0.5, 0.25];
+        let mut out = Vec::new();
+        rs.push_and_process(&input, 2, 44100, 44100, 1.0, &mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resampler_44k1_to_48k_has_no_boundary_clicks_or_aliasing() {
+        let mut rs = StereoResampler::new();
+        let in_rate = 44_100u32;
+        let out_rate = 48_000u32;
+        let freq = 1000.0f64;
+        let total_in = 44_100usize;
+        let mut input = Vec::with_capacity(total_in * 2);
+        for n in 0..total_in {
+            let v = (2.0 * std::f64::consts::PI * freq * (n as f64 / in_rate as f64)).sin() as f32;
+            input.push(v);
+            input.push(-v);
+        }
+
+        let mut out_all = Vec::new();
+        let mut tmp = Vec::new();
+        let pkt_frames = 576usize;
+        let mut off = 0usize;
+        while off < total_in {
+            let n = pkt_frames.min(total_in - off);
+            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, 1.0, &mut tmp);
+            out_all.extend_from_slice(&tmp);
+            off += n;
+        }
+
+        let out_frames = out_all.len() / 2;
+        assert!(out_frames > 44_000, "out_frames={out_frames}");
+        let mut max_err = 0.0f64;
+        for m in 40..out_frames {
+            let t = m as f64 / out_rate as f64;
+            let expected = (2.0 * std::f64::consts::PI * freq * t).sin();
+            let err_l = (out_all[m * 2] as f64 - expected).abs();
+            let err_r = (out_all[m * 2 + 1] as f64 + expected).abs();
+            max_err = max_err.max(err_l).max(err_r);
+        }
+        assert!(max_err < 0.002, "max_err={max_err}");
+    }
+}

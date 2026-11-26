@@ -32,6 +32,9 @@ object TrackMatch {
             val plus = (Services.byId("ynd")?.murglar as? YandexMurglar)?.hasPlus == true
             return if (plus) Version(track, sid, 1411, "FLAC") else Version(track, sid, 192, "MP3 192")
         }
+        if (sid == "spotify") {
+            return Version(track, sid, 160, "Spotify")
+        }
         if (sid == "vk") {
             // VK качество не сообщает — измеряем сами (VkMurglar.measure); пока не измерено — «MP3» без числа, в середине
             val k = (Services.byId("vk")?.murglar as? melos.builtin.vk.VkMurglar)?.measuredKbps(track.id)
@@ -50,14 +53,25 @@ object TrackMatch {
     /** Средний битрейт VBR (258) — к ближайшему привычному (256). */
     private fun standard(k: Int) = listOf(96, 128, 160, 192, 224, 256, 320).minBy { abs(it - k) }
 
-    /** Площадки с официальным каталогом лейблов — выше перезаливов SoundCloud. */
-    private fun rank(serviceId: String) = when (serviceId) { "ynd" -> 0; "vk" -> 1; "sc" -> 3; else -> 2 }
+    /** Предпочитаемый сервис пользователя: выигрывает при равном качестве в унифицированном поиске. */
+    @Volatile var preferredServiceId: String = "ynd"
+
+    /** Площадки с официальным каталогом лейблов — выше перезаливов SoundCloud; предпочитаемый сервис всегда первый. */
+    private fun rank(serviceId: String) = when {
+        serviceId == preferredServiceId -> -1
+        serviceId == "ynd" -> 0
+        serviceId == "ytm" -> 1
+        serviceId == "spotify" -> 1
+        serviceId == "vk" -> 2
+        serviceId == "sc" -> 4
+        else -> 3
+    }
 
     /**
-     * Версия из каталога лейбла, а не загрузка пользователя: в Яндексе — всё; в VK — только трек альбома
+     * Версия из каталога лейбла, а не загрузка пользователя: в Яндексе, YouTube Music и Spotify — всё; в VK — только трек альбома
      * (пользовательские загрузки VK без альбома и обложки); SoundCloud — сплошь загрузки, не считаем.
      */
-    private fun official(v: Version) = v.serviceId == "ynd" || (v.serviceId == "vk" && v.track.albumId != null)
+    private fun official(v: Version) = v.serviceId == "ynd" || v.serviceId == "ytm" || v.serviceId == "spotify" || (v.serviceId == "vk" && v.track.albumId != null)
 
 
     /** Пометки «версии»: трек с ними — уже не тот, что искали (если их нет в запросе). */
@@ -75,10 +89,14 @@ object TrackMatch {
     // скобки, которые к самому треку отношения не имеют
     private val NOISE = Regex("(?U)[(\\[]\\s*(official|lyrics?|lyric video|audio|video|music video|hq|hd|4k|explicit|clean|premiere|original mix|original|remaster(ed)?( \\d{4})?|\\d{4} remaster(ed)?|mono|stereo|free download|radio edit|single version|album version|radio version)[^)\\]]*[)\\]]")
     private val FEAT = Regex("(?U)[(\\[]\\s*(feat|ft|featuring|with|при участии|при уч)\\.?\\s[^)\\]]*[)\\]]|\\s(feat|ft|featuring)\\.?\\s.*$")
+    private val NON_ALNUM = Regex("(?U)[^\\p{L}\\p{N}]+")
+    private val WS = Regex("\\s+")
+    private val ARTIST_SEP = Regex("(?iU)\\s*(,|&|/|\\bx\\b|×|\\bfeat\\.?|\\bft\\.?|\\band\\b|\\bи\\b)\\s*")
+    private val ALL_TAGS = Regex("(?U)\\b(" + TAGS.values.flatten().sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")\\b")
 
     fun norm(s: String): String = s.lowercase().replace('ё', 'е')
         .replace(NOISE, " ").replace(FEAT, " ")
-        .replace(Regex("(?U)[^\\p{L}\\p{N}]+"), " ").trim()
+        .replace(NON_ALNUM, " ").trim()
 
     private fun tokens(s: String) = norm(s).split(' ').filter { it.isNotEmpty() }
 
@@ -91,12 +109,11 @@ object TrackMatch {
     private fun core(title: String, artists: List<String>): String {
         var t = norm(title.replace(SHORT, " "))
         for (a in artists.map(::norm).filter { it.isNotEmpty() }) if (t.startsWith("$a ")) t = t.removePrefix("$a ").trim()
-        for (words in TAGS.values) for (w in words) t = t.replace(Regex("(?U)\\b${Regex.escape(w)}\\b"), " ")
-        return t.replace(Regex("\\s+"), " ").trim()
+        return t.replace(ALL_TAGS, " ").replace(WS, " ").trim()
     }
 
     private fun artists(names: List<String>): Set<String> = names
-        .flatMap { it.split(Regex("(?iU)\\s*(,|&|/|\\bx\\b|×|\\bfeat\\.?|\\bft\\.?|\\band\\b|\\bи\\b)\\s*")) }
+        .flatMap { it.split(ARTIST_SEP) }
         .map(::norm).filter { it.isNotEmpty() }.toSet()
 
     /** Тот же исполнитель — и с опечаткой загрузившего («Allan Walker», «Alan Walke»). */
@@ -106,12 +123,16 @@ object TrackMatch {
     private fun typo(x: String, y: String): Boolean {
         val n = minOf(x.length, y.length)
         if (n < 5 || abs(x.length - y.length) > 2) return false
-        val d = Array(x.length + 1) { IntArray(y.length + 1) }
-        for (i in 0..x.length) d[i][0] = i
-        for (j in 0..y.length) d[0][j] = j
-        for (i in 1..x.length) for (j in 1..y.length)
-            d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + if (x[i - 1] == y[j - 1]) 0 else 1)
-        return d[x.length][y.length] <= if (n >= 9) 2 else 1
+        var prev = IntArray(y.length + 1) { it }
+        var cur = IntArray(y.length + 1)
+        for (i in 1..x.length) {
+            cur[0] = i
+            val cx = x[i - 1]
+            for (j in 1..y.length)
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + if (cx == y[j - 1]) 0 else 1)
+            val tmp = prev; prev = cur; cur = tmp
+        }
+        return prev[y.length] <= if (n >= 9) 2 else 1
     }
 
     private fun sameLength(a: Long, b: Long) = a <= 0 || b <= 0 || abs(a - b) <= maxOf(4000L, minOf(a, b) * 3 / 100)
@@ -147,9 +168,11 @@ object TrackMatch {
     fun missingOriginal(query: String, refs: List<Reference.Ref>, groups: List<Group>): Reference.Ref? {
         val q = tokens(query).toSet()
         val qTags = tags(query)
+        val hasAuthors = authors(query, refs).isNotEmpty()
         val want = refs.sortedBy { it.rank }.firstOrNull { r ->
-            tags(r.title) == qTags && core(r.title, r.artists).split(' ').filter { it.isNotEmpty() }.all { it in q } &&
-                (artists(r.artists).isEmpty() || artists(r.artists).any { a -> a.split(' ').all { it in q } } || authors(query, refs).isNotEmpty())
+            val cTokens = core(r.title, r.artists).split(' ').filter { it.isNotEmpty() }
+            cTokens.isNotEmpty() && tags(r.title) == qTags && cTokens.all { it in q } &&
+                (hasAuthors || artists(r.artists).let { it.isEmpty() || it.any { a -> a.split(' ').all { it in q } } })
         } ?: return null
         val w = item(null, want.title, null, want.artists, want.durationMs)
         return want.takeIf { groups.none { g -> g.versions.any { v -> sameTrack(w, item(null, v.track.title, v.track.subtitle, v.track.artistNames, v.track.durationMs)) } } }

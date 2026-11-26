@@ -25,9 +25,17 @@ class DropDetectorTest {
         }
     }
 
-    @Test fun detectsMidAndHighFrequencyEntryWithoutBass() {
+    @Test fun entryFromSilenceIsNotADrop() {
+        // v8: вход музыки из тишины (окно «до» ниже p90 − 28 дБ) дропом не считается
         val result = DropDetector.detect(bars, spectrum { frame, band ->
             if (band < 6) 0 else if (frame * SPEC_MS < 32_000) 8 else 230
+        })
+        assertTrue(result.drops.isEmpty(), "вход из тишины не дроп: ${result.drops}")
+    }
+
+    @Test fun detectsMidAndHighFrequencyEntryWithoutBass() {
+        val result = DropDetector.detect(bars, spectrum { frame, band ->
+            if (band < 6) 0 else if (frame * SPEC_MS < 32_000) 150 else 235
         })
         assertTrue(result.drops.any { it in 30_000L..34_000L }, "дроп без баса: ${result.drops}")
         assertEquals(result.drops.size, result.dropEnds.size)

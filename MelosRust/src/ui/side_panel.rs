@@ -1,0 +1,591 @@
+use crate::audio::player::PLAYER;
+use crate::core::now_ms;
+use crate::library::Library;
+use crate::ui::brain::smooth01;
+use crate::ui::icons::{Ic, IconAtlas};
+use crate::ui::images::ImageCache;
+use crate::ui::immersion::spring_step;
+use crate::ui::kit::{folder_tab_bar, search_input, FolderTab};
+use crate::ui::rows::track_row;
+use crate::ui::state::{LyricsTracker, NavState, PulseState, SideTab};
+use crate::ui::theme::{font_medium, lerp_c, mul_alpha, with_alpha, Look, Palette, R_LG, R_SM};
+use egui::{Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use std::sync::Arc;
+
+pub struct SidePanelState {
+    pub queue_filter: String,
+    pub dragging_idx: Option<usize>,
+    pub drag_dy: f32,
+    pub last_lyric_line: isize,
+    pub last_lyric_mid: String,
+    pub lyric_focus: f32,
+    pub lyric_focus_vel: f32,
+    pub lyric_focus_target: f32,
+    pub lyric_scroll_y: f32,
+    pub lyric_scroll_vel: f32,
+    pub lyric_scroll_target: f32,
+    pub lyric_scroll_init: bool,
+    pub lyric_manual_until: i64,
+    lyric_cache_key: (String, i32, i32),
+    lyric_galleys: Vec<(Arc<egui::Galley>, f32)>,
+    pub last_side_tab: SideTab,
+    pub last_queue_idx: isize,
+}
+
+impl SidePanelState {
+    pub fn new() -> Self {
+        Self {
+            queue_filter: String::new(),
+            dragging_idx: None,
+            drag_dy: 0.0,
+            last_lyric_line: -1,
+            last_lyric_mid: String::new(),
+            lyric_focus: -1.0,
+            lyric_focus_vel: 0.0,
+            lyric_focus_target: -1.0,
+            lyric_scroll_y: 0.0,
+            lyric_scroll_vel: 0.0,
+            lyric_scroll_target: 0.0,
+            lyric_scroll_init: false,
+            lyric_manual_until: 0,
+            lyric_cache_key: (String::new(), 0, 0),
+            lyric_galleys: Vec::new(),
+            last_side_tab: SideTab::Queue,
+            last_queue_idx: -1,
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        (self.lyric_focus - self.lyric_focus_target).abs() > 0.003
+            || self.lyric_focus_vel.abs() > 0.008
+            || (self.lyric_scroll_init
+                && ((self.lyric_scroll_y - self.lyric_scroll_target).abs() > 0.35
+                    || self.lyric_scroll_vel.abs() > 0.8))
+    }
+
+    fn reset_lyric_anim(&mut self) {
+        self.last_lyric_line = -1;
+        self.lyric_focus = -1.0;
+        self.lyric_focus_vel = 0.0;
+        self.lyric_focus_target = -1.0;
+        self.lyric_scroll_y = 0.0;
+        self.lyric_scroll_vel = 0.0;
+        self.lyric_scroll_target = 0.0;
+        self.lyric_scroll_init = false;
+        self.lyric_manual_until = 0;
+        self.lyric_cache_key.0.clear();
+        self.lyric_galleys.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_side_panel(
+    ui: &mut Ui,
+    rect: Rect,
+    p: &Palette,
+    look: &Look,
+    nav: &mut NavState,
+    pulse: &PulseState,
+    lyrics: &LyricsTracker,
+    st: &mut SidePanelState,
+    images: &mut ImageCache,
+    atlas: &mut IconAtlas,
+    chrome_alpha: f32,
+    closable: bool,
+    dt: f32,
+) {
+    if chrome_alpha <= 0.01 {
+        return;
+    }
+    // Блокируем прокликивание пустых областей панели сквозь неё в Brain
+    let _ = ui.interact(rect, Id::new("side_panel_bg"), Sense::click_and_drag());
+    // Заливаем ТОЛЬКО тело под 42px полосой вкладок (чтобы в стеклянном режиме не было тройного наложения альфы)
+    let card_col = mul_alpha(p.card, chrome_alpha);
+    let body_bg = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 42.0), rect.max);
+    ui.painter().rect_filled(
+        body_bg,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: R_LG as u8,
+            se: R_LG as u8,
+        },
+        card_col,
+    );
+
+    let queue = PLAYER.queue();
+    let q_badge = (!queue.is_empty()).then(|| queue.len().to_string());
+    let tabs = [
+        FolderTab {
+            id: SideTab::Lyrics,
+            label: "Текст",
+            icon: Ic::Lyrics,
+            badge: None,
+        },
+        FolderTab {
+            id: SideTab::Queue,
+            label: "Очередь",
+            icon: Ic::Queue,
+            badge: q_badge,
+        },
+    ];
+
+    let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    sp_ui.set_clip_rect(rect);
+    sp_ui.multiply_opacity(chrome_alpha);
+    let mut tab = nav.side_tab;
+    let mut closed = false;
+    if folder_tab_bar(
+        &mut sp_ui,
+        p,
+        atlas,
+        &tabs,
+        &mut tab,
+        if closable { Some(&mut closed) } else { None },
+    ) {
+        nav.set_side_tab(tab);
+    }
+    if closed {
+        nav.side_drawer = false;
+    }
+
+    if st.last_side_tab != nav.side_tab {
+        st.last_side_tab = nav.side_tab;
+        st.reset_lyric_anim();
+        st.last_queue_idx = -1;
+    }
+
+    let body_r = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, rect.top() + 50.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 8.0),
+    );
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_r));
+    body_ui.set_clip_rect(body_r);
+    body_ui.multiply_opacity(chrome_alpha);
+
+    match nav.side_tab {
+        SideTab::Lyrics => draw_lyrics_tab(&mut body_ui, p, lyrics, st, dt),
+        SideTab::Queue => draw_queue_tab(&mut body_ui, p, look, nav, pulse, st, images, atlas),
+    }
+}
+
+fn draw_lyrics_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    lyrics: &LyricsTracker,
+    st: &mut SidePanelState,
+    dt: f32,
+) {
+    if st.last_lyric_mid != lyrics.media_id {
+        st.last_lyric_mid = lyrics.media_id.clone();
+        st.reset_lyric_anim();
+    }
+    let track = PLAYER.current();
+    if track.is_none() {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                egui::RichText::new("Текст появится у играющего трека")
+                    .font(FontId::new(13.5, font_medium()))
+                    .color(p.muted),
+            );
+        });
+        return;
+    }
+    if lyrics.loading {
+        ui.centered_and_justified(|ui| {
+            ui.label(egui::RichText::new("Ищу текст…").color(p.muted));
+        });
+        return;
+    }
+    let Some(ref l) = lyrics.lyrics else {
+        ui.centered_and_justified(|ui| {
+            ui.label(egui::RichText::new("Текст не найден").color(p.muted));
+        });
+        return;
+    };
+
+    if let Some(ref lines) = l.synced {
+        let now_ms_val = now_ms();
+        let pos_ms = PLAYER.audible_time_ms() + 220;
+        let cur: isize = lines
+            .iter()
+            .rposition(|ln| ln.start_ms <= pos_ms)
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        let line_changed = cur != st.last_lyric_line;
+        st.last_lyric_line = cur;
+
+        let target_focus = cur as f32;
+        st.lyric_focus_target = target_focus;
+        if st.lyric_focus < -0.5 || (target_focus - st.lyric_focus).abs() > 4.0 {
+            st.lyric_focus = target_focus;
+            st.lyric_focus_vel = 0.0;
+        } else {
+            spring_step(
+                &mut st.lyric_focus,
+                &mut st.lyric_focus_vel,
+                target_focus,
+                9.5,
+                dt,
+            );
+            if (st.lyric_focus - target_focus).abs() < 0.001 && st.lyric_focus_vel.abs() < 0.003 {
+                st.lyric_focus = target_focus;
+                st.lyric_focus_vel = 0.0;
+            }
+        }
+
+        // При ручной прокрутке не мешаем пользователю в течение 2.5 сек
+        let viewport_rect = ui.available_rect_before_wrap();
+        let user_scrolling = ui.rect_contains_pointer(viewport_rect)
+            && ui.ctx().input(|i| i.raw_scroll_delta.y.abs() > 0.5);
+        if user_scrolling {
+            st.lyric_manual_until = now_ms_val + 2500;
+            st.lyric_scroll_vel = 0.0;
+        } else if line_changed && cur >= 0 && now_ms_val > st.lyric_manual_until {
+            st.lyric_manual_until = 0;
+        }
+        let auto_follow = cur >= 0 && now_ms_val >= st.lyric_manual_until;
+
+        // Постоянный шрифт и кэш вёрстки для всех строк — рамки, ширина и переносы строк никогда не прыгают
+        let avail_w = viewport_rect.width().max(80.0);
+        let wrap_w = (avail_w - 16.0).max(60.0);
+        let ppp = ui.ctx().pixels_per_point();
+        let cache_key = (
+            lyrics.media_id.clone(),
+            wrap_w.round() as i32,
+            (ppp * 100.0).round() as i32,
+        );
+        if st.lyric_cache_key != cache_key || st.lyric_galleys.len() != lines.len() {
+            st.lyric_cache_key = cache_key;
+            let font = FontId::new(15.5, font_medium());
+            st.lyric_galleys = lines
+                .iter()
+                .map(|line| {
+                    let txt = if line.text.trim().is_empty() {
+                        "♪"
+                    } else {
+                        line.text.as_str()
+                    };
+                    let g = ui
+                        .painter()
+                        .layout(txt.to_string(), font.clone(), Color32::WHITE, wrap_w);
+                    let row_h = g.size().y + 10.0;
+                    (g, row_h)
+                })
+                .collect();
+        }
+        let mut row_centers = Vec::with_capacity(st.lyric_galleys.len());
+        let mut y_acc = 32.0_f32;
+        for &(_, row_h) in &st.lyric_galleys {
+            row_centers.push(y_acc + row_h * 0.5);
+            y_acc += row_h + 2.0;
+        }
+        let total_content_h = y_acc + 64.0;
+        let max_scroll = (total_content_h - viewport_rect.height()).max(0.0);
+
+        if auto_follow {
+            let idx = (cur as usize).min(row_centers.len().saturating_sub(1));
+            let desired = (row_centers[idx] - viewport_rect.height() * 0.45).clamp(0.0, max_scroll);
+            st.lyric_scroll_target = desired;
+            if !st.lyric_scroll_init || (desired - st.lyric_scroll_y).abs() > viewport_rect.height() * 2.5 {
+                st.lyric_scroll_y = desired;
+                st.lyric_scroll_vel = 0.0;
+                st.lyric_scroll_init = true;
+            } else {
+                spring_step(
+                    &mut st.lyric_scroll_y,
+                    &mut st.lyric_scroll_vel,
+                    desired,
+                    8.0,
+                    dt,
+                );
+                if (st.lyric_scroll_y - desired).abs() < 0.25 && st.lyric_scroll_vel.abs() < 0.5 {
+                    st.lyric_scroll_y = desired;
+                    st.lyric_scroll_vel = 0.0;
+                }
+            }
+        }
+
+        let mut sa = ScrollArea::vertical()
+            .id_salt("side_lyrics_scroll")
+            .auto_shrink([false, false]);
+        if auto_follow && st.lyric_scroll_init {
+            sa = sa.vertical_scroll_offset(st.lyric_scroll_y);
+        }
+        let out = sa.show(ui, |ui| {
+            ui.add_space(32.0);
+            let row_w = ui.available_width();
+            for (i, (line, (galley, row_h))) in lines.iter().zip(st.lyric_galleys.iter()).enumerate() {
+                let dist = i as f32 - st.lyric_focus;
+                let ad = dist.abs();
+                let focus = smooth01(1.0 - ad);
+                let dim_alpha = if dist < 0.0 {
+                    (0.46 - 0.06 * (ad - 1.0).max(0.0)).clamp(0.20, 0.46)
+                } else {
+                    (0.54 - 0.07 * (ad - 1.0).max(0.0)).clamp(0.22, 0.54)
+                };
+                let muted_col = with_alpha(p.muted, dim_alpha);
+                let col = lerp_c(muted_col, p.acc, focus);
+
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, *row_h), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.hovered() && focus < 0.5 {
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(R_SM as u8),
+                        with_alpha(p.txt, 0.045),
+                    );
+                }
+                let pos = Pos2::new(
+                    r.center().x - galley.size().x * 0.5,
+                    r.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(pos, Arc::clone(galley), col);
+                if resp.clicked() {
+                    st.lyric_manual_until = 0;
+                    PLAYER.seek(line.start_ms);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(64.0);
+        });
+        if !auto_follow {
+            st.lyric_scroll_y = out.state.offset.y;
+            st.lyric_scroll_target = out.state.offset.y;
+            st.lyric_scroll_init = true;
+        }
+    } else {
+        ScrollArea::vertical()
+            .id_salt("side_lyrics_plain")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&l.plain)
+                                .font(FontId::new(14.0, font_medium()))
+                                .color(p.txt),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(32.0);
+            });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_queue_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    look: &Look,
+    nav: &mut NavState,
+    pulse: &PulseState,
+    st: &mut SidePanelState,
+    images: &mut ImageCache,
+    atlas: &mut IconAtlas,
+) {
+    let queue = PLAYER.queue();
+    let cur_idx = PLAYER.index();
+    if queue.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                egui::RichText::new("Очередь пуста")
+                    .font(FontId::new(13.5, font_medium()))
+                    .color(p.muted),
+            );
+        });
+        return;
+    }
+
+    let filter_id = Id::new("queue_filter");
+    let show_filter = queue.len() > 4 || !st.queue_filter.is_empty();
+    if show_filter {
+        let (fresp, _) = search_input(
+            ui,
+            p,
+            atlas,
+            filter_id,
+            &mut st.queue_filter,
+            "Фильтр в очереди",
+            36.0,
+        );
+        if nav.focus_filter_req && matches!(nav.current(), crate::ui::state::Screen::Home) {
+            fresp.request_focus();
+            nav.focus_filter_req = false;
+        }
+        let had_focus = fresp.has_focus()
+            || fresp.lost_focus()
+            || ui.ctx().memory(|m| m.had_focus_last_frame(filter_id));
+        if nav.clear_filter_req && had_focus {
+            st.queue_filter.clear();
+            ui.ctx().memory_mut(|m| m.surrender_focus(filter_id));
+            nav.clear_filter_req = false;
+        }
+        ui.add_space(6.0);
+    }
+
+    let q = st.queue_filter.trim().to_string();
+    let draggable = q.is_empty() && queue.len() > 1;
+    if !draggable || st.dragging_idx.map_or(false, |i| i >= queue.len()) {
+        st.dragging_idx = None;
+        st.drag_dy = 0.0;
+    }
+    let row_h = 52.0f32;
+    let visible: Vec<(usize, &crate::core::model::Track)> = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| q.is_empty() || Library::track_matches(t, &q))
+        .collect();
+
+    let scroll_to_cur = q.is_empty() && cur_idx >= 0 && cur_idx != st.last_queue_idx;
+    if cur_idx >= 0 {
+        st.last_queue_idx = cur_idx;
+    }
+
+    let mut drop_move: Option<(usize, usize)> = None;
+    let mut jump_to: Option<usize> = None;
+    let mut remove_idx: Option<usize> = None;
+
+    ScrollArea::vertical()
+        .id_salt("side_queue_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let target_slot: Option<usize> = st.dragging_idx.map(|from| {
+                let delta = (st.drag_dy / row_h).round() as isize;
+                (from as isize + delta).clamp(0, queue.len() as isize - 1) as usize
+            });
+
+            for &(orig_i, track) in &visible {
+                let past = (orig_i as isize) < cur_idx;
+                let is_dragged = st.dragging_idx == Some(orig_i);
+                let row_top = ui.cursor().top();
+                let is_vis = row_top + row_h >= ui.clip_rect().top() - 100.0
+                    && row_top <= ui.clip_rect().bottom() + 100.0;
+                if !is_vis && !(scroll_to_cur && orig_i as isize == cur_idx) && !is_dragged {
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+                    continue;
+                }
+
+                // Индикатор целевой позиции перетаскивания (работает и для прошлых, и для будущих треков)
+                if let (Some(from), Some(to)) = (st.dragging_idx, target_slot) {
+                    if to == orig_i && to < from {
+                        let y = ui.cursor().top();
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.min_rect().left() + 20.0, y),
+                                Pos2::new(ui.max_rect().right() - 6.0, y),
+                            ],
+                            egui::Stroke::new(2.0_f32, p.acc),
+                        );
+                    }
+                }
+
+                let row_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    // Ручка перетаскивания (или пустой слот 18 px, чтобы строки не прыгали при фильтрации)
+                    if draggable {
+                        let (hr, hresp) = ui.allocate_exact_size(Vec2::new(18.0, 44.0), Sense::drag());
+                        let hresp = hresp.on_hover_cursor(CursorIcon::Grab);
+                        if hresp.drag_started() {
+                            st.dragging_idx = Some(orig_i);
+                            st.drag_dy = 0.0;
+                        }
+                        if hresp.dragged() && st.dragging_idx == Some(orig_i) {
+                            st.drag_dy += hresp.drag_delta().y;
+                        }
+                        if hresp.drag_stopped() && st.dragging_idx == Some(orig_i) {
+                            if let Some(to) = target_slot {
+                                if to != orig_i {
+                                    drop_move = Some((orig_i, to));
+                                }
+                            }
+                            st.dragging_idx = None;
+                            st.drag_dy = 0.0;
+                        }
+                        if is_dragged {
+                            ui.painter().rect_filled(
+                                hr,
+                                CornerRadius::same(R_SM as u8),
+                                with_alpha(p.acc, 0.20),
+                            );
+                        }
+                        atlas.paint_icon(
+                            ui.ctx(),
+                            ui.painter(),
+                            hr.center(),
+                            13.0,
+                            Ic::Queue,
+                            if is_dragged {
+                                p.acc
+                            } else {
+                                with_alpha(p.muted, if past { 0.35 } else { 0.55 })
+                            },
+                        );
+                    } else if queue.len() > 1 {
+                        ui.add_space(18.0);
+                    }
+
+                    let act = track_row(
+                        ui,
+                        track,
+                        orig_i,
+                        p,
+                        look,
+                        pulse,
+                        images,
+                        atlas,
+                        true,
+                        true,
+                        false,
+                        true,
+                        if is_dragged {
+                            0.35
+                        } else if past {
+                            0.55
+                        } else {
+                            1.0
+                        },
+                        &q,
+                        None,
+                    );
+                    if act.play {
+                        jump_to = Some(orig_i);
+                    }
+                    if act.remove {
+                        remove_idx = Some(orig_i);
+                    }
+                });
+                if scroll_to_cur && orig_i as isize == cur_idx {
+                    row_resp.response.scroll_to_me(Some(egui::Align::Center));
+                }
+
+                if let (Some(from), Some(to)) = (st.dragging_idx, target_slot) {
+                    if to == orig_i && to > from {
+                        let y = ui.cursor().top();
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.min_rect().left() + 20.0, y),
+                                Pos2::new(ui.max_rect().right() - 6.0, y),
+                            ],
+                            egui::Stroke::new(2.0_f32, p.acc),
+                        );
+                    }
+                }
+            }
+            ui.add_space(16.0);
+        });
+
+    if st.dragging_idx.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        st.dragging_idx = None;
+        st.drag_dy = 0.0;
+    }
+    if let Some((from, to)) = drop_move {
+        PLAYER.move_item(from, to);
+    } else if let Some(idx) = jump_to {
+        PLAYER.jump(idx);
+    } else if let Some(idx) = remove_idx {
+        PLAYER.remove_at(idx);
+    }
+}

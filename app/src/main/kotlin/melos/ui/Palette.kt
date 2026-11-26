@@ -3,6 +3,9 @@ package melos.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
@@ -58,7 +62,7 @@ fun PaletteOverlay() {
         add(Cmd("История", Ic.clock) { Nav.go(Screen.History) })
         add(Cmd("Загрузки", Ic.download) { Nav.go(Screen.Downloads) })
         add(Cmd("Поиск", Ic.search) { Nav.go(Screen.Search()) })
-        Services.all.value.forEach { s -> add(Cmd(s.name, kind = "сервис") { Nav.selectSection(s.id) }) }
+        Services.all.value.filter { it.id !in HIDDEN_BUILTINS }.forEach { s -> add(Cmd(s.name, kind = "аккаунт") { Nav.sheet = Sheet.SETTINGS }) }
         roots.forEach { (sid, sname, n) -> add(Cmd(n.nodeName, kind = "$sname · ${tabLabel(n)}", run = { openNode(n) })) }
         melos.host.Pins.list.forEach { n -> add(Cmd(n.nodeName, Ic.pin, kind = "закреплённое", run = { openNode(n) })) }
     } }
@@ -68,20 +72,26 @@ fun PaletteOverlay() {
         words.all { it in hay }
     }.take(12)
 
-    Box(Modifier.fillMaxSize().background(p.scrim).clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, null) { Nav.palette = false },
+    Box(Modifier.fillMaxSize().background(p.scrim).clickable(remember { MutableInteractionSource() }, null) { Nav.palette = false },
         contentAlignment = Alignment.TopCenter) {
-        Card(Modifier.padding(top = 72.dp).width(560.dp), color = p.card2, pad = 8.dp) {
+        Card(Modifier.padding(top = 72.dp, start = 16.dp, end = 16.dp).widthIn(max = 560.dp).fillMaxWidth()
+            .border(1.dp, p.bd, R.lg).clickable(remember { MutableInteractionSource() }, null) {}, color = p.card2, pad = 8.dp) {
             Input(query, { query = it }, Modifier.fillMaxWidth().focusRequester(focus).onPreviewKeyEvent { e ->
                 if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when {
                     e.key == Key.Escape -> { Nav.palette = false; true }
-                    e.key == Key.Enter || e.key == Key.Enter -> { cmds.firstOrNull()?.let { it.run() }; Nav.palette = false; true }
+                    e.key == Key.Enter || e.key == Key.NumPadEnter -> { cmds.firstOrNull()?.let { it.run() }; Nav.palette = false; true }
                     else -> false
                 }
-            }, placeholder = "Команда, раздел или сервис — Enter открывает первое")
+            }, placeholder = "Команда, раздел или сервис")
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp).padding(top = 6.dp)) {
-                itemsIndexed(cmds) { _, c ->
-                    Row(Modifier.fillMaxWidth().clip(R.sm).lux(c.run, R.sm, bloom = false).padding(horizontal = 8.dp, vertical = 8.dp),
+                itemsIndexed(cmds) { idx, c ->
+                    val src = remember { MutableInteractionSource() }
+                    val hovered by src.collectIsHoveredAsState()
+                    val highlight = hovered || (idx == 0 && words.isNotEmpty())
+                    Row(Modifier.fillMaxWidth().lux({ c.run(); Nav.palette = false }, R.sm, bloom = false)
+                        .background(if (highlight) p.txt.copy(alpha = .06f) else androidx.compose.ui.graphics.Color.Transparent, R.sm)
+                        .hoverable(src).padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(Modifier.width(22.dp), contentAlignment = Alignment.Center) {
                             c.icon?.let { Icon(it, p.txt.copy(alpha = .8f), size = 16.dp) }

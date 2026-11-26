@@ -161,6 +161,14 @@ class YandexMurglar(
         return FArtist(id, o.str("name") ?: "?", cover(uri, 200), cover(uri, 1000), "https://music.yandex.ru/artist/$id")
     }
 
+    // Каноническая ссылка «Поделиться» в Яндекс Музыке — короткий playlistUuid; запасной вариант — users/<login|uid>/playlists/<kind>
+    internal fun playlistShareUrl(o: JsonObject, ownerUid: String, kind: String): String {
+        val uuid = o.str("playlistUuid")?.takeIf { it.isNotBlank() }
+        if (uuid != null) return "https://music.yandex.ru/playlists/$uuid"
+        val login = o["owner"].str("login")?.takeIf { it.isNotBlank() } ?: ownerUid
+        return "https://music.yandex.ru/users/$login/playlists/$kind"
+    }
+
     fun playlist(o: JsonObject): FPlaylist? {
         val owner = o["owner"].str("uid") ?: o.str("uid") ?: return null
         val kind = o.str("kind") ?: return null
@@ -168,7 +176,19 @@ class YandexMurglar(
         val uri = c.str("uri") ?: (c["itemsUri"] as? JsonArray)?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }
             ?: o.str("ogImage")
         return FPlaylist("${owner}_$kind", o.str("title") ?: "?", o["owner"].str("name"), o.int("trackCount") ?: 0,
-            cover(uri, 200), cover(uri, 1000), "https://music.yandex.ru/users/$owner/playlists/$kind", owner)
+            cover(uri, 200), cover(uri, 1000), playlistShareUrl(o, owner, kind), owner)
+    }
+
+    @Volatile private var likedUrlCache: Pair<String, String>? = null
+
+    /** Ссылка на плейлист «Мне нравится» (kind = 3) текущего пользователя в Яндекс Музыке. */
+    suspend fun likedPlaylistUrl(): String? {
+        val u = loginResolver.uid ?: return null
+        likedUrlCache?.takeIf { it.first == u }?.let { return it.second }
+        val url = runCatching { playlistInfo(u, "3").serviceUrl }.getOrNull()
+            ?: "https://music.yandex.ru/users/$u/playlists/3"
+        likedUrlCache = u to url
+        return url
     }
 
     suspend fun tracksByIds(ids: List<String>): List<FTrack> = ids.chunked(200).flatMap { chunk ->
@@ -226,6 +246,9 @@ class YandexMurglar(
 
     suspend fun playlistInfo(owner: String, kind: String) =
         playlist(api("/users/$owner/playlists/$kind", mapOf("rich-tracks" to "false")) as JsonObject) ?: error("Плейлист недоступен")
+
+    suspend fun playlistByUuid(uuid: String) =
+        playlist(api("/playlist/$uuid", mapOf("rich-tracks" to "false")) as JsonObject) ?: error("Плейлист недоступен")
 
     suspend fun artistInfo(id: String) = api("/artists/$id/brief-info")
 
