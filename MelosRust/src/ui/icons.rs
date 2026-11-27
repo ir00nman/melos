@@ -487,8 +487,8 @@ fn icon_svg(id: Ic) -> String {
         Ic::Hex => linear_svg(&["M19.5 12L15.75 18.5H8.25L4.5 12L8.25 5.5H15.75z"]),
         Ic::Pin => linear_svg(&["M9.6 3.5h4.8l-.6 5.6 2.8 2.8H7.4l2.8-2.8-.6-5.6z", "M12 11.9V20.5"]),
         Ic::Sidebar => linear_svg(&["M5.5 4.5h13a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z", "M9.5 4.5v15"]),
-        Ic::ArrowUpTop => linear_svg(&["M5 4.5h14", "M12 19.5V8.5", "M7.5 13L12 8.5L16.5 13"]),
-        Ic::ArrowDownBottom => linear_svg(&["M5 19.5h14", "M12 4.5v11", "M7.5 11L12 15.5L16.5 11"]),
+        Ic::ArrowUpTop => linear_svg(&["M12 19V5", "M6.5 10.5L12 5L17.5 10.5"]),
+        Ic::ArrowDownBottom => linear_svg(&["M12 5v14", "M6.5 13.5L12 19L17.5 13.5"]),
     }
 }
 

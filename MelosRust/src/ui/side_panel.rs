@@ -234,15 +234,18 @@ fn draw_lyrics_tab(
             }
         }
 
-        // При ручной прокрутке не мешаем пользователю в течение 2.5 сек
+        // При ручной прокрутке (колесо/тачпад/перетаскивание скроллбара) не мешаем пользователю 2.5 сек
         let viewport_rect = ui.available_rect_before_wrap();
-        let user_scrolling = ui.rect_contains_pointer(viewport_rect)
-            && ui.ctx().input(|i| i.raw_scroll_delta.y.abs() > 0.5);
+        let ptr_in = ui.rect_contains_pointer(viewport_rect);
+        let user_scrolling = ptr_in
+            && ui.ctx().input(|i| {
+                i.raw_scroll_delta.y.abs() > 0.5
+                    || i.smooth_scroll_delta.y.abs() > 0.5
+                    || i.pointer.primary_down()
+            });
         if user_scrolling {
             st.lyric_manual_until = now_ms_val + 2500;
             st.lyric_scroll_vel = 0.0;
-        } else if line_changed && cur >= 0 && now_ms_val > st.lyric_manual_until {
-            st.lyric_manual_until = 0;
         }
         let auto_follow = cur >= 0 && now_ms_val >= st.lyric_manual_until;
 
@@ -266,10 +269,15 @@ fn draw_lyrics_tab(
                     } else {
                         line.text.as_str()
                     };
-                    let g = ui
-                        .painter()
-                        .layout(txt.to_string(), font.clone(), Color32::WHITE, wrap_w);
-                    let row_h = g.size().y + 10.0;
+                    let mut job = egui::text::LayoutJob::simple(
+                        txt.to_string(),
+                        font.clone(),
+                        Color32::PLACEHOLDER,
+                        wrap_w,
+                    );
+                    job.halign = egui::Align::Center;
+                    let g = ui.painter().layout_job(job);
+                    let row_h = g.size().y + 12.0;
                     (g, row_h)
                 })
                 .collect();
@@ -278,11 +286,12 @@ fn draw_lyrics_tab(
         let mut y_acc = 32.0_f32;
         for &(_, row_h) in &st.lyric_galleys {
             row_centers.push(y_acc + row_h * 0.5);
-            y_acc += row_h + 2.0;
+            y_acc += row_h;
         }
         let total_content_h = y_acc + 64.0;
         let max_scroll = (total_content_h - viewport_rect.height()).max(0.0);
 
+        let mut drive_scroll = false;
         if auto_follow {
             let idx = (cur as usize).min(row_centers.len().saturating_sub(1));
             let desired = (row_centers[idx] - viewport_rect.height() * 0.45).clamp(0.0, max_scroll);
@@ -291,7 +300,8 @@ fn draw_lyrics_tab(
                 st.lyric_scroll_y = desired;
                 st.lyric_scroll_vel = 0.0;
                 st.lyric_scroll_init = true;
-            } else {
+                drive_scroll = true;
+            } else if (st.lyric_scroll_y - desired).abs() >= 0.25 || st.lyric_scroll_vel.abs() >= 0.5 {
                 spring_step(
                     &mut st.lyric_scroll_y,
                     &mut st.lyric_scroll_vel,
@@ -303,16 +313,21 @@ fn draw_lyrics_tab(
                     st.lyric_scroll_y = desired;
                     st.lyric_scroll_vel = 0.0;
                 }
+                drive_scroll = true;
+            } else if line_changed {
+                drive_scroll = true;
             }
         }
 
         let mut sa = ScrollArea::vertical()
             .id_salt("side_lyrics_scroll")
             .auto_shrink([false, false]);
-        if auto_follow && st.lyric_scroll_init {
+        if drive_scroll {
             sa = sa.vertical_scroll_offset(st.lyric_scroll_y);
         }
         let out = sa.show(ui, |ui| {
+            // Нулевой item_spacing.y гарантирует точное совпадение row_centers с реальными координатами строк
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(32.0);
             let row_w = ui.available_width();
             for (i, (line, (galley, row_h))) in lines.iter().zip(st.lyric_galleys.iter()).enumerate() {
@@ -337,21 +352,23 @@ fn draw_lyrics_tab(
                     );
                 }
                 let pos = Pos2::new(
-                    r.center().x - galley.size().x * 0.5,
-                    r.center().y - galley.size().y * 0.5,
+                    r.center().x - galley.rect.center().x,
+                    r.center().y - galley.rect.center().y,
                 );
-                ui.painter().galley(pos, Arc::clone(galley), col);
+                ui.painter()
+                    .galley_with_override_text_color(pos, Arc::clone(galley), col);
                 if resp.clicked() {
                     st.lyric_manual_until = 0;
                     PLAYER.seek(line.start_ms);
                 }
-                ui.add_space(2.0);
             }
             ui.add_space(64.0);
         });
-        if !auto_follow {
+        if !drive_scroll {
             st.lyric_scroll_y = out.state.offset.y;
-            st.lyric_scroll_target = out.state.offset.y;
+            if !auto_follow {
+                st.lyric_scroll_target = out.state.offset.y;
+            }
             st.lyric_scroll_init = true;
         }
     } else {
