@@ -764,9 +764,9 @@ impl MusicService for YtmService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Открыть music.youtube.com"),
+            web_label: Some("Войти через Chromium"),
             web_url_hint: Some(ORIGIN.into()),
-            help_text: "Поиск, чарты и новинки работают без входа. Для библиотеки и лайков вставьте заголовок Cookie с music.youtube.com (должен содержать SAPISID)",
+            help_text: "Для библиотеки и лайков войдите в Google в отдельном окне Chromium, затем откройте YouTube Music.",
             variants: vec![CredentialVariant {
                 id: "cookie",
                 label: "Cookie",
@@ -780,9 +780,10 @@ impl MusicService for YtmService {
     }
 
     fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
-        Box::pin(async {
-            crate::platform::open_url(ORIGIN);
-            Ok(Some("Войдите на music.youtube.com и вставьте Cookie с SAPISID".into()))
+        Box::pin(async move {
+            let cookie = crate::platform::chromium::login(ORIGIN, crate::platform::chromium::Capture::Youtube).await?;
+            self.credentials_login("cookie", HashMap::from([("cookie".into(), cookie)])).await?;
+            Ok(None)
         })
     }
 

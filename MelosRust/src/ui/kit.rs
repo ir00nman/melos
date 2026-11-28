@@ -560,6 +560,7 @@ pub fn seg<T: PartialEq + Copy>(
         + gap * (options.len().saturating_sub(1) as f32)
         + pad * 2.0;
 
+    let control_id = ui.next_auto_id();
     let mut draw_inner = |ui: &mut Ui, outer: Rect| {
         ui.painter()
             .rect_filled(outer, CornerRadius::same(11), p.chip);
@@ -570,7 +571,7 @@ pub fn seg<T: PartialEq + Copy>(
             let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
             let on = *selected == val;
             let resp = ui
-                .interact(rect, ui.id().with(("seg_opt", idx)), Sense::click())
+                .interact(rect, control_id.with(("seg_opt", idx)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let bg = if on {
                 p.acc
@@ -605,7 +606,7 @@ pub fn seg<T: PartialEq + Copy>(
         draw_inner(ui, outer);
     } else {
         egui::ScrollArea::horizontal()
-            .id_salt(ui.id().with(("seg_sc", options.len(), small)))
+            .id_salt(control_id.with("seg_sc"))
             .max_height(outer_h)
             .min_scrolled_height(outer_h)
             .auto_shrink([false, true])

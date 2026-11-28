@@ -655,9 +655,9 @@ impl MusicService for YandexService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Открыть вход Яндекс в браузере"),
+            web_label: Some("Войти через Chromium"),
             web_url_hint: Some(OAUTH_URL.to_string()),
-            help_text: "Откройте вход в браузере, скопируйте адрес страницы (с access_token=…) или OAuth-токен и вставьте ниже",
+            help_text: "Войдите в отдельном окне Chromium. Melos подключит аккаунт автоматически.",
             variants: vec![CredentialVariant {
                 id: "token",
                 label: "OAuth-токен",
@@ -671,9 +671,10 @@ impl MusicService for YandexService {
     }
 
     fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
-        Box::pin(async {
-            crate::platform::open_url(OAUTH_URL);
-            Ok(Some("Войдите в браузере и вставьте ссылку с access_token или токен в поле ниже".into()))
+        Box::pin(async move {
+            let token = crate::platform::chromium::login(OAUTH_URL, crate::platform::chromium::Capture::Yandex).await?;
+            self.validate_and_save_token(&token).await?;
+            Ok(None)
         })
     }
 

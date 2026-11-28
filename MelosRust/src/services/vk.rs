@@ -110,6 +110,9 @@ impl VkService {
             req = req
                 .header("Origin", format!("https://{d}"))
                 .header("Referer", format!("https://{d}/"));
+            if let Some(cookie) = self.prefs.string("auth.cookie") {
+                req = req.header("Cookie", cookie);
+            }
         } else {
             req = req.header("User-Agent", UA);
         }
@@ -481,9 +484,9 @@ impl MusicService for VkService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: None,
-            web_url_hint: None,
-            help_text: "Войдите по паролю VK или вставьте токен официального приложения",
+            web_label: Some("Войти через Chromium"),
+            web_url_hint: Some("https://vk.com/".into()),
+            help_text: "Войдите в VK в отдельном окне Chromium. Melos подключит аккаунт автоматически.",
             variants: vec![
                 CredentialVariant {
                     id: "password",
@@ -503,6 +506,28 @@ impl MusicService for VkService {
                     }],
                 },
             ],
+        })
+    }
+
+    fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
+        Box::pin(async move {
+            let raw = crate::platform::chromium::login("https://vk.com/", crate::platform::chromium::Capture::Vk).await?;
+            let session: Value = serde_json::from_str(&raw)?;
+            let domain = session["domain"].as_str().ok_or_else(|| anyhow::anyhow!("VK не выдал сессию"))?;
+            let cookie = session["cookie"].as_str().ok_or_else(|| anyhow::anyhow!("VK не выдал Cookie"))?;
+            self.prefs.put_str("auth.domain", domain);
+            self.prefs.put_str("auth.cookie", cookie);
+            let result = async {
+                let r = self.raw(&format!("https://login.{domain}/?act=web_token"),
+                    &[("version", "1".into()), ("app_id", "6287487".into())], true, true).await?;
+                let data = &r["data"];
+                let token = j_str(data, "access_token").ok_or_else(|| anyhow::anyhow!("VK не выдал токен. Попробуйте войти заново"))?;
+                self.save_token(token, true).await?;
+                if let Some(expires) = j_i64(data, "expires") { self.prefs.put_i64("auth.expires", expires); }
+                Ok(None)
+            }.await;
+            if result.is_err() { self.logout(); }
+            result
         })
     }
 
@@ -611,7 +636,7 @@ impl MusicService for VkService {
     }
 
     fn logout(&self) {
-        for k in ["auth.token", "auth.uid", "auth.name", "auth.web", "auth.expires", "auth.domain"] {
+        for k in ["auth.token", "auth.uid", "auth.name", "auth.web", "auth.expires", "auth.domain", "auth.cookie"] {
             self.prefs.remove(k);
         }
     }

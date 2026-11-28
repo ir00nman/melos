@@ -446,9 +446,9 @@ impl MusicService for SoundCloudService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через браузер"),
+            web_label: Some("Войти через Chromium"),
             web_url_hint: None,
-            help_text: "Поиск работает без входа. Для лайков и ленты нажмите «Войти через браузер» и вставьте адрес страницы callback (?code=…) или OAuth-токен",
+            help_text: "Поиск работает без входа. Для лайков и ленты войдите в отдельном окне Chromium.",
             variants: vec![CredentialVariant {
                 id: "token",
                 label: "Адрес / Токен",
@@ -464,8 +464,9 @@ impl MusicService for SoundCloudService {
     fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
         Box::pin(async move {
             let url = self.auth_url().await?;
-            crate::platform::open_url(&url);
-            Ok(Some("Войдите в SoundCloud в браузере и вставьте адрес с ?code=… ниже".into()))
+            let callback = crate::platform::chromium::login(&url, crate::platform::chromium::Capture::SoundCloud).await?;
+            self.credentials_login("token", HashMap::from([("token".into(), callback)])).await?;
+            Ok(None)
         })
     }
 

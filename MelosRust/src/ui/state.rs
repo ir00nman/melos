@@ -417,6 +417,7 @@ impl ImmersionState {
         &mut self,
         dt: f32,
         auto_enabled: bool,
+        native_fullscreen: bool,
         click_exit: bool,
         motion: bool,
         compact: bool,
@@ -484,8 +485,8 @@ impl ImmersionState {
             return;
         }
 
-        let idle = hold || (auto_enabled && now - self.last_activity_ms >= 2500) || self.manual;
-        if idle && click_exit && !self.locked {
+        let idle = native_fullscreen || hold || (auto_enabled && now - self.last_activity_ms >= 2500) || self.manual;
+        if idle && !native_fullscreen && click_exit && !self.locked {
             self.locked = true;
         }
         let target_depth = if idle { 1.0 } else { 0.0 };
@@ -494,7 +495,7 @@ impl ImmersionState {
             self.drop_level = 0.0;
             return;
         }
-        let rate = if idle { 1.6 } else { 10.0 };
+        let rate = if native_fullscreen || self.manual { 4.0 } else if idle { 1.6 } else { 10.0 };
         self.depth += (target_depth - self.depth) * (1.0 - (-dt * rate).exp());
         if self.depth < 0.002 && target_depth == 0.0 {
             self.depth = 0.0;
@@ -1453,6 +1454,7 @@ mod tests {
         imm.tick(
             0.05,
             false,
+            false,
             true,
             true,
             false,
@@ -1472,6 +1474,7 @@ mod tests {
         imm.tick(
             0.05,
             false,
+            false,
             true,
             true,
             false,
@@ -1489,6 +1492,7 @@ mod tests {
         // Manual enter_now also works when motion = false (fullscreen cannot be disabled)
         imm.tick(
             0.05,
+            false,
             false,
             true,
             false,
@@ -1508,6 +1512,7 @@ mod tests {
         assert!(imm.wake(true));
         imm.tick(
             0.05,
+            false,
             false,
             true,
             false,

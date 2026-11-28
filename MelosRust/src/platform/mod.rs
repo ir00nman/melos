@@ -1,3 +1,5 @@
+pub mod chromium;
+
 use crate::audio::engine::DeckStatus;
 use crate::audio::player::PLAYER;
 use crate::core::model::Track;

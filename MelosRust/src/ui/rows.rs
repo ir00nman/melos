@@ -4,7 +4,7 @@ use crate::core::model::{NodeItem, NodeKind, Track};
 use crate::core::{now_ms, toast_short, SETTINGS};
 use crate::download::{DownloadState, DOWNLOADS, DOWNLOAD_INDEX};
 use crate::library::LIBRARY;
-use crate::platform::{copy_to_clipboard, open_url, pick_folder};
+use crate::platform::{copy_to_clipboard, open_url};
 use crate::search::norm;
 use crate::services::SERVICES;
 use crate::ui::icons::{Ic, IconAtlas};
@@ -316,8 +316,7 @@ pub fn save_to_device(tracks: Vec<Track>) {
     if tracks.is_empty() {
         return;
     }
-    let start = crate::download::Downloads::folder();
-    if let Some(dir) = pick_folder(&start) {
+    if let Some(dir) = crate::download::Downloads::choose_folder_for_download() {
         let name = dir
             .file_name()
             .and_then(|s| s.to_str())

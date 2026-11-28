@@ -828,10 +828,12 @@ impl eframe::App for MelosApp {
         let overlay_open =
             self.nav.sheet.is_some() || self.nav.palette_open || self.nav.side_drawer;
         let raw_drop = self.pulse.drop.max(self.pulse.st_drop);
+        let native_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
         self.imm.tick(
             dt,
             self.look.immersion,
+            native_fullscreen,
             self.look.fullscreen_click_exit,
             self.look.motion,
             compact,
@@ -1440,6 +1442,7 @@ impl eframe::App for MelosApp {
             crate::core::SETTINGS.put_i64("win.w", w);
             crate::core::SETTINGS.put_i64("win.h", h);
         }
+        crate::platform::chromium::shutdown();
         PLAYER.shutdown();
         crate::core::SETTINGS.flush();
     }

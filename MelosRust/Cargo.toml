@@ -20,6 +20,8 @@ bytemuck = { version = "1.21", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "fs", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip", "deflate", "brotli", "stream"] }
 futures-util = "0.3"
+tokio-tungstenite = "0.28"
+tempfile = "3"
 
 # Audio decoding & playback (100% pure Rust, zero libVLC)
 symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "alac", "ogg", "vorbis", "pcm", "wav", "isomp4", "mkv", "adpcm"] }

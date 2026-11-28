@@ -10,7 +10,7 @@ use crate::services::{LoginStep, MusicService, SERVICES};
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::images::ImageCache;
 use crate::ui::kit::{
-    cap, icon_btn, pill, primary_btn, secondary_btn, seg, switch_row, text_trunc,
+    cap, icon_btn, primary_btn, secondary_btn, seg, switch_row, text_trunc,
 };
 use crate::ui::state::{post_ui, NavState, PulseState, UiCmd, MELOS_SECTION};
 use crate::ui::theme::{
@@ -345,68 +345,42 @@ impl SheetsState {
         let services = SERVICES.visible();
         let total_dl = self.total_dl_cached;
 
-        // 1) Сервисы (ТОЛЬКО кнопка «Добавить на главную» + «Войти/Выйти» + количество треков)
         if !services.is_empty() {
             sheet_card(ui, p, |ui| {
-                cap(ui, p, "Сервисы");
+                ui.spacing_mut().item_spacing.y = 4.0;
+                settings_heading(ui, p, "Сервисы");
                 ui.add_space(4.0);
-                for svc in &services {
-                    self.draw_service_row(ui, svc, p, look, nav, images, atlas, false);
+                for (i, svc) in services.iter().enumerate() {
+                    if i > 0 { settings_separator(ui, p); }
+                    ui.push_id(svc.id(), |ui| {
+                        self.draw_service_row(ui, svc, p, look, nav, images, atlas, false);
+                    });
                 }
-                ui.add_space(10.0);
-                cap(ui, p, "Предпочитаемый сервис");
-                ui.add_space(6.0);
+                settings_separator(ui, p);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    for svc in &services {
-                        let on = look.preferred_service == svc.id();
-                        let font = FontId::new(13.0, if on { font_semibold() } else { font_medium() });
-                        let g = ui
-                            .painter()
-                            .layout_no_wrap(svc.name().to_string(), font.clone(), p.txt);
-                        let has_logo = atlas.has_logo(svc.id());
-                        let w = g.size().x + if has_logo { 22.0 } else { 0.0 } + 24.0;
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let bg = if on {
-                            with_alpha(p.acc, if p.dark { 0.22 } else { 0.16 })
-                        } else if resp.hovered() {
-                            with_alpha(p.txt, if p.dark { 0.11 } else { 0.08 })
-                        } else {
-                            with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 })
-                        };
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(R_BTN as u8), bg);
-                        let mut x = r.left() + 12.0;
-                        if has_logo {
-                            atlas.paint_logo(
-                                ui.ctx(),
-                                ui.painter(),
-                                Pos2::new(x + 8.0, r.center().y),
-                                16.0,
-                                svc.id(),
-                                1.0,
-                            );
-                            x += 22.0;
-                        }
-                        ui.painter().text(
-                            Pos2::new(x, r.center().y),
-                            Align2::LEFT_CENTER,
-                            svc.name(),
-                            font,
-                            if on { p.txt } else { with_alpha(p.txt, 0.86) },
-                        );
-                        if resp.clicked() {
-                            look.preferred_service = svc.id().to_string();
-                            look.save();
-                        }
-                    }
+                    ui.label(egui::RichText::new("Сервис по умолчанию")
+                        .font(FontId::new(12.5, font_medium())).color(p.muted));
+                    let selected = services.iter().find(|s| s.id() == look.preferred_service)
+                        .map(|s| s.name()).unwrap_or("Выберите сервис");
+                    egui::ComboBox::from_id_salt("preferred_service")
+                        .selected_text(selected).width(180.0)
+                        .show_ui(ui, |ui| {
+                            for svc in &services {
+                                let on = look.preferred_service == svc.id();
+                                if ui.selectable_label(on, svc.name()).clicked() {
+                                    look.preferred_service = svc.id().to_string();
+                                    look.save();
+                                }
+                            }
+                        });
                 });
             });
         }
 
         // 2) Тема и Акцент
         sheet_card(ui, p, |ui| {
+            settings_heading(ui, p, "Оформление");
+            ui.add_space(4.0);
             cap(ui, p, "Тема");
             ui.add_space(6.0);
             let theme_opts: Vec<(ThemeMode, &str)> =
@@ -418,12 +392,12 @@ impl SheetsState {
             ui.add_space(12.0);
             cap(ui, p, "Акцент");
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 for &acc in &Accent::ALL {
                     let on = look.accent == acc;
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(acc.label());
                     let c = if p.dark { acc.dark() } else { acc.light() };
                     if on {
                         ui.painter()
@@ -625,6 +599,10 @@ impl SheetsState {
                 });
             });
             ui.add_space(6.0);
+            let folder_field_id = ui.make_persistent_id("downloads_folder_field");
+            if !ui.memory(|m| m.has_focus(folder_field_id)) {
+                self.dl_folder_text = Downloads::folder().to_string_lossy().to_string();
+            }
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 180.0).max(120.0);
                 let fill = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
@@ -637,10 +615,12 @@ impl SheetsState {
                         let resp = ui.add_sized(
                             Vec2::new(edit_w, 24.0),
                             TextEdit::singleline(&mut self.dl_folder_text)
+                                .id(folder_field_id)
                                 .frame(false)
                                 .font(FontId::new(13.0, FontFamily::Proportional)),
                         );
-                        if resp.changed() && !self.dl_folder_text.trim().is_empty() {
+                        if (resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                            && !self.dl_folder_text.trim().is_empty() {
                             Downloads::set_folder(PathBuf::from(self.dl_folder_text.trim()));
                         }
                     });
@@ -815,91 +795,47 @@ impl SheetsState {
         }
         let sub_text = sub_parts.join(" · ");
 
-        let row_h = 44.0;
+        let row_h = 48.0;
         let (row_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-
-        // 1) Сначала размещаем правые кнопки справа налево, чтобы точно знать доступную ширину под текст
-        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_r));
-        let buttons_left = right_ui
-            .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                // Правая кнопка: Войти / Выйти (скрываем «Войти»-переключатель, если форма входа уже принудительно открыта)
-                if logged {
-                    if can_login && service_action_btn(ui, p, atlas, "Выйти", None, false, true).clicked() {
-                        svc.logout();
-                        SERVICES.bump();
-                    }
-                } else if can_login && !always_expand_login {
-                    let lbl = if busy { "Жду входа…" } else { "Войти" };
-                    if service_action_btn(ui, p, atlas, lbl, Some(Ic::User), true, false).clicked() && !busy {
-                        if self.expanded_login.as_deref() == Some(sid.as_str()) {
-                            self.expanded_login = None;
-                        } else {
-                            self.expanded_login = Some(sid.clone());
-                        }
-                    }
-                }
-
-                // Единственная кнопка действия сервиса: «Добавить на главную» / «На главной»
-                let pin_lbl = if pinned {
-                    "На главной"
-                } else {
-                    "Добавить на главную"
-                };
-                let pin_ic = if pinned { Some(Ic::Check) } else { Some(Ic::Pin) };
-                if pill(ui, p, atlas, pin_lbl, pinned, pin_ic).clicked() {
-                    look.toggle_pinned_service(&sid);
-                    if pinned && nav.section == sid {
-                        nav.select_section(MELOS_SECTION.to_string());
-                    }
-                }
-                ui.cursor().right()
-            })
-            .inner;
-
-        // 2) Логотип и обрезанные по ширине название + подпись (без наезда на кнопки)
-        let mut text_x = row_r.left();
-        if atlas.has_logo(&sid) {
-            atlas.paint_logo(
-                ui.ctx(),
-                ui.painter(),
-                Pos2::new(text_x + 12.0, row_r.center().y),
-                22.0,
-                &sid,
-                1.0,
-            );
-            text_x += 32.0;
+        let layout = service_row_layout(row_r, can_login && (logged || !always_expand_login));
+        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(layout.actions)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)));
+        right_ui.spacing_mut().item_spacing.x = 6.0;
+        if logged && can_login {
+            if service_action_btn(&mut right_ui, p, atlas, "Выйти", None, false, true).clicked() {
+                svc.logout();
+                SERVICES.bump();
+            }
+        } else if can_login && !always_expand_login {
+            let lbl = if busy { "Вход…" } else { "Войти" };
+            let response = right_ui.add_enabled_ui(!busy, |ui| {
+                service_action_btn(ui, p, atlas, lbl, None, false, false)
+            }).inner;
+            if response.clicked() {
+                self.expanded_login = if self.expanded_login.as_deref() == Some(&sid) {
+                    None
+                } else { Some(sid.clone()) };
+            }
         }
-        let max_text_w = (buttons_left - text_x - 10.0).max(40.0);
-        if sub_text.is_empty() {
-            text_trunc(
-                ui.painter(),
-                Pos2::new(text_x, row_r.center().y),
-                Align2::LEFT_CENTER,
-                svc.name(),
-                FontId::new(14.0, font_medium()),
-                p.txt,
-                max_text_w,
-            );
-        } else {
-            text_trunc(
-                ui.painter(),
-                Pos2::new(text_x, row_r.center().y - 8.5),
-                Align2::LEFT_CENTER,
-                svc.name(),
-                FontId::new(14.0, font_medium()),
-                p.txt,
-                max_text_w,
-            );
-            text_trunc(
-                ui.painter(),
-                Pos2::new(text_x, row_r.center().y + 9.5),
-                Align2::LEFT_CENTER,
-                &sub_text,
-                FontId::new(12.0, FontFamily::Proportional),
-                p.muted,
-                max_text_w,
-            );
+        let pin_tip = if pinned { "Убрать с главной" } else { "Показывать на главной" };
+        if icon_btn(&mut right_ui, p, atlas, Ic::Pin, 32.0, 15.0, pinned,
+            Some(if pinned { p.acc } else { p.muted }), true, Some(pin_tip)).clicked() {
+            look.toggle_pinned_service(&sid);
+            if pinned && nav.section == sid {
+                nav.select_section(MELOS_SECTION.to_string());
+            }
+        }
+        let mut text_x = layout.text.left();
+        if atlas.has_logo(&sid) {
+            atlas.paint_logo(ui.ctx(), ui.painter(), Pos2::new(text_x + 13.0, row_r.center().y), 26.0, &sid, 1.0);
+            text_x += 38.0;
+        }
+        let max_text_w = (layout.text.right() - text_x).max(0.0);
+        text_trunc(ui.painter(), Pos2::new(text_x, row_r.center().y - if sub_text.is_empty() { 0.0 } else { 8.5 }),
+            Align2::LEFT_CENTER, svc.name(), FontId::new(13.5, font_medium()), p.txt, max_text_w);
+        if !sub_text.is_empty() {
+            text_trunc(ui.painter(), Pos2::new(text_x, row_r.center().y + 10.0), Align2::LEFT_CENTER,
+                &sub_text, FontId::new(11.5, FontFamily::Proportional), p.muted, max_text_w);
         }
 
         // Раскрывающаяся форма входа (OAuth в браузере + токен/логин + 2FA/капча)
@@ -923,9 +859,10 @@ impl SheetsState {
                             ui.add_space(6.0);
                         }
                         if let Some(w_lbl) = d.web_label {
-                            if secondary_btn(ui, p, atlas, w_lbl, Some(Ic::Link), false).clicked()
-                                && !busy
-                            {
+                            let response = ui.add_enabled_ui(!busy, |ui| {
+                                primary_btn(ui, p, atlas, if busy { "Жду входа в Chromium…" } else { w_lbl }, Some(Ic::Link))
+                            }).inner;
+                            if response.clicked() {
                                 self.busy_logins.insert(sid.clone(), true);
                                 let svc_c = svc.clone();
                                 let inc = self.login_incoming.clone();
@@ -945,6 +882,9 @@ impl SheetsState {
                             }
                         }
                         if !d.variants.is_empty() {
+                            let manual = d.web_label.is_none() || self.cred_step.contains_key(&sid);
+                            egui::CollapsingHeader::new("Ввести данные вручную")
+                                .id_salt(("manual_login", &sid)).default_open(manual).show(ui, |ui| {
                             let var_idx = self.cred_variant.entry(sid.clone()).or_insert(0);
                             let mut switched = false;
                             if d.variants.len() > 1 {
@@ -1144,6 +1084,7 @@ impl SheetsState {
                                     ctx_c.request_repaint();
                                 });
                             }
+                            });
                         }
                     });
             }
@@ -1697,6 +1638,27 @@ fn paint_rainbow_disc(painter: &egui::Painter, center: Pos2, rad: f32) {
     painter.add(Shape::mesh(m));
 }
 
+
+struct ServiceRowLayout { text: Rect, actions: Rect }
+
+fn service_row_layout(row: Rect, login: bool) -> ServiceRowLayout {
+    let action_w = if login { 110.0 } else { 32.0 };
+    let actions = Rect::from_min_max(Pos2::new(row.right() - action_w, row.top()), row.max);
+    ServiceRowLayout {
+        text: Rect::from_min_max(row.min, Pos2::new((actions.left() - 10.0).max(row.left()), row.bottom())),
+        actions,
+    }
+}
+
+fn settings_heading(ui: &mut Ui, p: &Palette, label: &str) {
+    ui.label(egui::RichText::new(label).font(FontId::new(14.0, font_semibold())).color(p.txt));
+}
+
+fn settings_separator(ui: &mut Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(0.5, with_alpha(p.txt, 0.08)));
+}
+
 fn service_action_btn(
     ui: &mut Ui,
     p: &Palette,
@@ -1706,7 +1668,7 @@ fn service_action_btn(
     primary: bool,
     danger: bool,
 ) -> egui::Response {
-    let font = FontId::new(13.5, font_semibold());
+    let font = FontId::new(12.5, font_medium());
     let ink = if primary {
         p.acc_ink
     } else if danger {
@@ -1718,7 +1680,7 @@ fn service_action_btn(
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), ink);
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 26.0, 33.0);
+    let size = Vec2::new(72.0_f32.max(galley.size().x + icon_w + 20.0), 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if primary {
@@ -1732,10 +1694,8 @@ fn service_action_btn(
             p.critical,
             if resp.hovered() {
                 if p.dark { 0.24 } else { 0.18 }
-            } else if p.dark {
-                0.16
             } else {
-                0.12
+                0.0
             },
         )
     } else {
@@ -1752,7 +1712,7 @@ fn service_action_btn(
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_BTN as u8), bg);
-    let mut x = rect.left() + 13.0;
+    let mut x = rect.center().x - (galley.size().x + icon_w) * 0.5;
     if let Some(ic) = icon {
         atlas.paint_icon(
             ui.ctx(),
@@ -1778,4 +1738,21 @@ fn sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
+}
+
+#[cfg(test)]
+mod settings_layout_tests {
+    use super::*;
+    #[test]
+    fn service_actions_leave_text_space_in_narrow_and_wide_sheets() {
+        for width in [180.0, 240.0, 320.0, 588.0] {
+            let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 54.0));
+            for login in [true, false] {
+                let layout = service_row_layout(row, login);
+                assert!(layout.text.right() < layout.actions.left());
+                assert!(layout.text.width() >= 60.0);
+                assert!(row.contains_rect(layout.actions));
+            }
+        }
+    }
 }

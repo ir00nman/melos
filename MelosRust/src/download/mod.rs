@@ -141,6 +141,20 @@ pub enum DownloadState {
     Failed { reason: String, title: String },
 }
 
+fn select_download_folder(
+    settings: &crate::core::JsonStore,
+    default: &Path,
+    pick: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(saved) = settings.string("downloads.folder").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(saved));
+    }
+    let selected = pick(default)?;
+    settings.put_str("downloads.folder", selected.to_string_lossy().to_string());
+    settings.flush();
+    Some(selected)
+}
+
 pub struct Downloads {
     states: RwLock<Vec<(String, DownloadState)>>,
     in_flight: Mutex<HashSet<String>>,
@@ -153,6 +167,15 @@ impl Downloads {
             .string("downloads.folder")
             .map(PathBuf::from)
             .unwrap_or_else(|| PATHS.default_downloads.clone())
+    }
+
+    pub fn choose_folder_for_download() -> Option<PathBuf> {
+        let was_unset = SETTINGS.string("downloads.folder").map_or(true, |s| s.trim().is_empty());
+        let dir = select_download_folder(&SETTINGS, &PATHS.default_downloads, crate::platform::pick_folder);
+        if was_unset && dir.is_some() {
+            crate::services::local::invalidate_local_index();
+        }
+        dir
     }
 
     pub fn set_folder(p: PathBuf) {
@@ -183,7 +206,7 @@ impl Downloads {
 
     pub fn download_many(&self, tracks: Vec<Track>, to: Option<PathBuf>) {
         let dir = if let Some(d) = to {
-            Self::set_folder(d.clone());
+            if Self::folder() != d { Self::set_folder(d.clone()); }
             d
         } else {
             Self::folder()
@@ -805,6 +828,31 @@ async fn write_tags(track: &Track, file: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_is_chosen_once_persisted_and_changed_from_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("settings.json");
+        let store = crate::core::JsonStore::open(file.clone());
+        let first = temp.path().join("first");
+        let selected = super::select_download_folder(&store, temp.path(), |_| Some(first.clone()));
+        assert_eq!(selected, Some(first.clone()));
+        let reopened = crate::core::JsonStore::open(file);
+        assert_eq!(super::select_download_folder(&reopened, temp.path(), |_| panic!("must not ask again")), Some(first));
+        let changed = temp.path().join("changed");
+        reopened.put_str("downloads.folder", changed.to_string_lossy());
+        assert_eq!(super::select_download_folder(&reopened, temp.path(), |_| panic!("settings folder must be used")), Some(changed));
+    }
+
+    #[test]
+    fn cancelling_first_folder_choice_does_not_save_a_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::core::JsonStore::open(temp.path().join("settings.json"));
+        assert!(super::select_download_folder(&store, temp.path(), |_| None).is_none());
+        assert!(store.string("downloads.folder").is_none());
+        let dest = temp.path().join("music");
+        assert_eq!(super::select_download_folder(&store, temp.path(), |_| Some(dest.clone())), Some(dest));
+    }
+
     use super::*;
 
     #[test]

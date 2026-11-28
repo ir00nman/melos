@@ -4,7 +4,7 @@ use crate::core::model::{NamedPath, NodeItem, NodeKind, Snap, Track};
 use crate::core::{now_ms, toast_error, toast_short, NetStatus, PageCache, RUNTIME};
 use crate::download::{DownloadState, DOWNLOADS, DOWNLOAD_INDEX};
 use crate::library::{Library, LIBRARY, SERVICE_LIKES};
-use crate::platform::{copy_to_clipboard, open_dir, open_url, pick_folder};
+use crate::platform::{copy_to_clipboard, open_dir, open_url};
 use crate::search::norm;
 use crate::services::local::LocalService;
 use crate::services::SERVICES;
@@ -2525,8 +2525,7 @@ impl ScreensState {
                                         .on_hover_text("Сохранить на устройство")
                                         .clicked()
                                     {
-                                        let start = crate::download::Downloads::folder();
-                                        if let Some(dir) = pick_folder(&start) {
+                                        if let Some(dir) = crate::download::Downloads::choose_folder_for_download() {
                                             let dir_name = dir
                                                 .file_name()
                                                 .and_then(|s| s.to_str())
@@ -2689,8 +2688,7 @@ impl ScreensState {
                                     )
                                     .clicked()
                                     {
-                                        let start = crate::download::Downloads::folder();
-                                        if let Some(dir) = pick_folder(&start) {
+                                        if let Some(dir) = crate::download::Downloads::choose_folder_for_download() {
                                             let dir_name = dir
                                                 .file_name()
                                                 .and_then(|v| v.to_str())
