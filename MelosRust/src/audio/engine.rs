@@ -992,20 +992,37 @@ impl AudioEngine {
                             silent,
                         )
                         .ok()?;
-                        Some((rate, stream))
+                        Some((rate, stream, device))
                     });
 
                     match opened {
-                        Some((rate, stream)) => {
+                        Some((rate, stream, _device)) => {
                             rate_cb.store(rate, Ordering::Release);
-                            ready_cb.store(true, Ordering::Release);
                             ANALYZER.set_sample_rate(rate);
-                            let _ = stream.play();
+                            let playing = stream.play().is_ok();
+                            ready_cb.store(playing, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
-                                let _ = ch.send(Some(rate));
+                                let _ = ch.send(playing.then_some(rate));
                             }
-                            while !stream_lost.load(Ordering::Acquire) {
-                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            if playing {
+                                while !stream_lost.load(Ordering::Acquire) {
+                                    std::thread::sleep(std::time::Duration::from_millis(250));
+                                    // WASAPI can keep playing through the old endpoint after
+                                    // Windows changes its default output.
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        use cpal::platform::DeviceInner::Wasapi;
+
+                                        let default = host.default_output_device();
+                                        let same_endpoint = matches!(
+                                            (_device.as_inner(), default.as_ref().map(cpal::Device::as_inner)),
+                                            (Wasapi(current), Some(Wasapi(next))) if next == current
+                                        );
+                                        if !same_endpoint {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             ready_cb.store(false, Ordering::Release);
                             drop(stream);
