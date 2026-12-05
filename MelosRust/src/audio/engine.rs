@@ -1,3 +1,6 @@
+mod vlc;
+pub(crate) use vlc::configure_vlc_plugins;
+
 use crate::audio::analyzer::ANALYZER;
 use crate::audio::eq::{PcmEqualizer, VLC_UNITY_PREAMP};
 use crate::audio::limiter::Limiter;
@@ -530,9 +533,20 @@ fn extract_ts_audio(ts: &[u8]) -> Vec<u8> {
 
 // ── Single Deck (Decoder + Resampler + EQ + Limiter + Analyzer -> RingBuf) ──
 
+#[derive(Clone, Debug)]
+pub struct AudioBackendInfo {
+    pub is_vlc: bool,
+    pub name: String,
+    pub detail: String,
+    pub vlc_path: Option<String>,
+    pub vlc_error: Option<String>,
+}
+
 struct DeckShared {
     status: Mutex<DeckStatus>,
     clock_seq: AtomicU64,
+    vlc_time_ms: AtomicI64,
+    vlc_time_at_us: AtomicI64,
     seek_base_ms: AtomicI64,
     buf_start_us: AtomicI64,
     last_cb_us: AtomicI64,
@@ -560,6 +574,8 @@ impl DeckShared {
         Arc::new(Self {
             status: Mutex::new(DeckStatus::Idle),
             clock_seq: AtomicU64::new(0),
+            vlc_time_ms: AtomicI64::new(-1),
+            vlc_time_at_us: AtomicI64::new(0),
             seek_base_ms: AtomicI64::new(start_ms.max(0)),
             buf_start_us: AtomicI64::new(0),
             last_cb_us: AtomicI64::new(0),
@@ -688,6 +704,22 @@ impl DeckHandle {
         self.audible_time_ms()
     }
     pub fn audible_time_ms(&self) -> i64 {
+        let vlc_time = self.shared.vlc_time_ms.load(Ordering::Relaxed);
+        if vlc_time >= 0 {
+            let playing = !self.shared.paused.load(Ordering::Relaxed)
+                && self.status() == DeckStatus::Playing;
+            if playing {
+                let at_us = self.shared.vlc_time_at_us.load(Ordering::Relaxed);
+                if at_us > 0 {
+                    let speed = self.shared.rate() as f64;
+                    let delta_us = (mono_us() - at_us).clamp(0, 350_000);
+                    let interp = vlc_time + ((delta_us as f64) * speed / 1000.0).round() as i64;
+                    let len = self.shared.length_ms.load(Ordering::Relaxed);
+                    return if len > 0 { interp.min(len) } else { interp };
+                }
+            }
+            return vlc_time;
+        }
         let playing = !self.shared.paused.load(Ordering::Relaxed) && self.status() == DeckStatus::Playing;
         self.shared.audible_time_ms_at(mono_us(), playing)
     }
@@ -704,7 +736,9 @@ impl DeckHandle {
             *st = DeckStatus::Paused;
         } else if !p && *st == DeckStatus::Paused {
             *st = DeckStatus::Playing;
-            self.shared.clock_resume(mono_us());
+            let now_u = mono_us();
+            self.shared.clock_resume(now_u);
+            self.shared.vlc_time_at_us.store(now_u, Ordering::Relaxed);
         }
     }
     pub fn seek(&self, ms: i64) {
@@ -747,6 +781,8 @@ pub struct AudioMixer {
 // cpal::Stream is !Send on some targets, so we own it in a dedicated audio host thread or wrap safely.
 // Actually let's run the cpal stream inside a lightweight background thread so `AudioMixer` is cleanly Send+Sync!
 pub struct AudioEngine {
+    use_vlc: bool,
+    silent: bool,
     out_rate: Arc<AtomicU32>,
     active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
     ready: Arc<AtomicBool>,
@@ -961,11 +997,98 @@ fn build_cpal_stream(
     }
 }
 
+fn open_cpal_output(
+    device: &cpal::Device,
+    decks_cb: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
+    stream_lost: Arc<AtomicBool>,
+    silent: bool,
+) -> Option<(u32, u16, cpal::Stream)> {
+    if let Ok(def_cfg) = device.default_output_config() {
+        let rate = def_cfg.sample_rate().0;
+        let chs = def_cfg.channels();
+        if let Ok(stream) = build_cpal_stream(
+            device,
+            &def_cfg,
+            cpal::BufferSize::Default,
+            decks_cb.clone(),
+            stream_lost.clone(),
+            silent,
+        ) {
+            return Some((rate, chs, stream));
+        }
+    }
+
+    // Fallback for Bluetooth headphones (Windows WASAPI A2DP/HFP) whose default mix format
+    // may be rejected by build_output_stream: try supported stereo/mono F32/I16/I32 configs.
+    let mut ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .ok()?
+        .collect();
+    ranges.sort_by_key(|r| {
+        let ch_rank = match r.channels() {
+            2 => 0u8,
+            1 => 1,
+            _ => 2,
+        };
+        let fmt_rank = match r.sample_format() {
+            cpal::SampleFormat::F32 => 0u8,
+            cpal::SampleFormat::I16 => 1,
+            cpal::SampleFormat::I32 => 2,
+            cpal::SampleFormat::U16 => 3,
+            _ => 4,
+        };
+        (ch_rank, fmt_rank)
+    });
+
+    for range in ranges {
+        let min_r = range.min_sample_rate().0;
+        let max_r = range.max_sample_rate().0;
+        let mut try_rates = Vec::with_capacity(3);
+        for target in [48_000u32, 44_100u32] {
+            if target >= min_r && target <= max_r && !try_rates.contains(&target) {
+                try_rates.push(target);
+            }
+        }
+        let clamped = 44_100u32.clamp(min_r, max_r);
+        if !try_rates.contains(&clamped) {
+            try_rates.push(clamped);
+        }
+        for sr in try_rates {
+            let cfg = range.with_sample_rate(cpal::SampleRate(sr));
+            let chs = cfg.channels();
+            if let Ok(stream) = build_cpal_stream(
+                device,
+                &cfg,
+                cpal::BufferSize::Default,
+                decks_cb.clone(),
+                stream_lost.clone(),
+                silent,
+            ) {
+                return Some((sr, chs, stream));
+            }
+        }
+    }
+    None
+}
+
 impl AudioEngine {
     pub fn new() -> Arc<Self> {
         let active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>> = Arc::new(Mutex::new(Vec::new()));
         let out_rate = Arc::new(AtomicU32::new(44100));
         let ready = Arc::new(AtomicBool::new(false));
+        let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
+        if vlc::available() {
+            ready.store(true, Ordering::Release);
+            return Arc::new(Self {
+                use_vlc: true,
+                silent,
+                out_rate,
+                active_decks,
+                ready,
+            });
+        }
+        crate::core::toast_long("VLC 3 не найден. Используется встроенный аудиовыход.");
+
         let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
         let decks_cb = active_decks.clone();
         let rate_cb = out_rate.clone();
@@ -976,27 +1099,21 @@ impl AudioEngine {
             .spawn(move || {
                 let mut init_tx = Some(tx);
                 let host = cpal::default_host();
-                let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
 
                 loop {
                     let stream_lost = Arc::new(AtomicBool::new(false));
                     let opened = host.default_output_device().and_then(|device| {
-                        let def_cfg = device.default_output_config().ok()?;
-                        let rate = def_cfg.sample_rate().0;
-                        let stream = build_cpal_stream(
+                        let (rate, chs, stream) = open_cpal_output(
                             &device,
-                            &def_cfg,
-                            cpal::BufferSize::Default,
                             decks_cb.clone(),
                             stream_lost.clone(),
                             silent,
-                        )
-                        .ok()?;
-                        Some((rate, stream, device))
+                        )?;
+                        Some((rate, chs, stream, device))
                     });
 
                     match opened {
-                        Some((rate, stream, _device)) => {
+                        Some((rate, _chs, stream, _device)) => {
                             rate_cb.store(rate, Ordering::Release);
                             ANALYZER.set_sample_rate(rate);
                             let playing = stream.play().is_ok();
@@ -1007,8 +1124,8 @@ impl AudioEngine {
                             if playing {
                                 while !stream_lost.load(Ordering::Acquire) {
                                     std::thread::sleep(std::time::Duration::from_millis(250));
-                                    // WASAPI can keep playing through the old endpoint after
-                                    // Windows changes its default output.
+                                    // WASAPI can keep playing through the old endpoint (or stale format)
+                                    // after Windows switches to/from Bluetooth headphones or changes profile.
                                     #[cfg(target_os = "windows")]
                                     {
                                         use cpal::platform::DeviceInner::Wasapi;
@@ -1018,7 +1135,14 @@ impl AudioEngine {
                                             (_device.as_inner(), default.as_ref().map(cpal::Device::as_inner)),
                                             (Wasapi(current), Some(Wasapi(next))) if next == current
                                         );
-                                        if !same_endpoint {
+                                        let format_still_ok = default
+                                            .as_ref()
+                                            .and_then(|d| d.default_output_config().ok())
+                                            .map(|c| {
+                                                c.sample_rate().0 == rate && c.channels() == _chs
+                                            })
+                                            .unwrap_or(false);
+                                        if !same_endpoint || !format_still_ok {
                                             break;
                                         }
                                     }
@@ -1026,14 +1150,14 @@ impl AudioEngine {
                             }
                             ready_cb.store(false, Ordering::Release);
                             drop(stream);
-                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            std::thread::sleep(std::time::Duration::from_millis(350));
                         }
                         None => {
                             ready_cb.store(false, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
                                 let _ = ch.send(None);
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(700));
+                            std::thread::sleep(std::time::Duration::from_millis(600));
                         }
                     }
                 }
@@ -1042,10 +1166,49 @@ impl AudioEngine {
 
         let _ = rx.recv().ok().flatten();
         Arc::new(Self {
+            use_vlc: false,
+            silent,
             out_rate,
             active_decks,
             ready,
         })
+    }
+
+    pub fn backend_info(&self) -> AudioBackendInfo {
+        if self.use_vlc {
+            if let vlc::VlcStatus::Available {
+                short_version,
+                path,
+                aout,
+            } = vlc::status()
+            {
+                return AudioBackendInfo {
+                    is_vlc: true,
+                    name: format!("VLC {short_version}"),
+                    detail: format!("libVLC · вывод {aout}"),
+                    vlc_path: Some(path.display().to_string()),
+                    vlc_error: None,
+                };
+            }
+        }
+        let native = if cfg!(target_os = "windows") {
+            "WASAPI"
+        } else if cfg!(target_os = "macos") {
+            "CoreAudio"
+        } else {
+            "системный"
+        };
+        let reason = match vlc::status() {
+            vlc::VlcStatus::Unavailable { reason } => Some(reason),
+            vlc::VlcStatus::Available { .. } => None,
+        };
+        AudioBackendInfo {
+            is_vlc: false,
+            name: format!("Встроенный ({native})"),
+            detail: "Резервный движок (VLC 3 не активен)".to_string(),
+            vlc_path: None,
+            vlc_error: reason,
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1079,20 +1242,21 @@ impl AudioEngine {
         });
         self.active_decks.lock().push(handle.clone());
 
+        let use_vlc = self.use_vlc;
+        let silent = self.silent;
         let decks_ref = self.active_decks.clone();
         let handle_weak = Arc::downgrade(&handle);
         std::thread::Builder::new()
             .name("melos-decode".into())
             .spawn(move || {
-                let res = run_decoder(
-                    &url,
-                    &ext_hint,
-                    is_hls,
-                    start_ms,
-                    out_rate,
-                    &shared,
-                    &mut prod,
-                );
+                let res = if use_vlc {
+                    shared.vlc_time_ms.store(start_ms.max(0), Ordering::Relaxed);
+                    vlc::play(&url, start_ms, &shared, silent)
+                } else {
+                    run_decoder(
+                        &url, &ext_hint, is_hls, start_ms, out_rate, &shared, &mut prod,
+                    )
+                };
                 if res.is_err() && !shared.cancel.load(Ordering::Relaxed) {
                     shared.errored.store(true, Ordering::Release);
                     *shared.status.lock() = DeckStatus::Error;

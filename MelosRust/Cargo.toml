@@ -1,6 +1,6 @@
 [package]
 name = "melos"
-version = "1.0.13"
+version = "1.0.14"
 edition = "2021"
 description = "Melos — native Rust music player"
 
@@ -22,8 +22,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 tokio-tungstenite = "0.28"
 tempfile = "3"
+libloading = "0.8"
 
-# Audio decoding & playback (100% pure Rust, zero libVLC)
+# Native audio analysis and fallback playback
 symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "alac", "ogg", "vorbis", "pcm", "wav", "isomp4", "mkv", "adpcm"] }
 cpal = "0.15"
 ringbuf = "0.4"

@@ -244,7 +244,7 @@ pub fn sort_pill(
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(p.card2)
+                    .fill(with_alpha(p.card2, 1.0))
                     .corner_radius(CornerRadius::same(R_MD as u8))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {

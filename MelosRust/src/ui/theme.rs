@@ -571,10 +571,13 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &Palette) {
     style.interaction.tooltip_delay = 0.35;
 
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
+    let popup_bg = with_alpha(p.card2, 1.0);
+    let hover_bg = with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 });
+    let field_bg = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
     v.panel_fill = p.bg;
-    v.window_fill = p.card2;
+    v.window_fill = popup_bg;
     v.faint_bg_color = p.chip;
-    v.extreme_bg_color = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
+    v.extreme_bg_color = field_bg;
     v.override_text_color = Some(p.txt);
     v.selection.bg_fill = with_alpha(p.acc, 0.32);
     v.selection.stroke = Stroke::NONE;
@@ -585,20 +588,20 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &Palette) {
         offset: [0, 8],
         blur: 20,
         spread: 0,
-        color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }),
+        color: from_straight_srgba(0, 0, 0, if p.dark { 110 } else { 40 }),
     };
     v.popup_shadow = v.window_shadow;
     v.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.txt);
-    v.widgets.inactive.bg_fill = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
-    v.widgets.inactive.weak_bg_fill = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
+    v.widgets.inactive.bg_fill = field_bg;
+    v.widgets.inactive.weak_bg_fill = field_bg;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.corner_radius = CornerRadius::same(R_BTN as u8);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.txt);
-    v.widgets.hovered.bg_fill = with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 });
-    v.widgets.hovered.weak_bg_fill = with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 });
+    v.widgets.hovered.bg_fill = hover_bg;
+    v.widgets.hovered.weak_bg_fill = hover_bg;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.hovered.corner_radius = CornerRadius::same(R_BTN as u8);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.txt);
@@ -607,8 +610,17 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &Palette) {
     v.widgets.active.bg_stroke = Stroke::NONE;
     v.widgets.active.corner_radius = CornerRadius::same(R_BTN as u8);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.txt);
+    v.widgets.open.bg_fill = hover_bg;
+    v.widgets.open.weak_bg_fill = hover_bg;
+    v.widgets.open.bg_stroke = Stroke::NONE;
+    v.widgets.open.corner_radius = CornerRadius::same(R_BTN as u8);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.txt);
     style.visuals = v;
-    ctx.set_style(style);
+    // Apply to both Dark and Light theme slots so OS ThemeChanged events on Windows
+    // can never expose unstyled default egui colors/borders/scrollbars.
+    let style = Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, Arc::clone(&style));
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 pub fn fmt_ms(ms: i64) -> String {

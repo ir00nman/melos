@@ -40,7 +40,7 @@ use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Ui, Vec2};
 
 #[cfg(windows)]
-fn set_windows_dark_titlebar(hwnd: usize, dark: bool) {
+fn sync_windows_chrome(hwnd: usize, dark: bool, bg: Color32, txt: Color32, dark_changed: bool) {
     if hwnd == 0 {
         return;
     }
@@ -49,32 +49,63 @@ fn set_windows_dark_titlebar(hwnd: usize, dark: bool) {
         fn DwmSetWindowAttribute(
             hwnd: isize,
             dw_attribute: u32,
-            pv_attribute: *const i32,
+            pv_attribute: *const u32,
             cb_attribute: u32,
         ) -> i32;
     }
-    let val: i32 = if dark { 1 } else { 0 };
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let dark_val: u32 = if dark { 1 } else { 0 };
+    let [br, bg_c, bb, _] = to_straight_srgba(bg);
+    let [tr, tg, tb, _] = to_straight_srgba(txt);
+    let caption_colorref: u32 = (br as u32) | ((bg_c as u32) << 8) | ((bb as u32) << 16);
+    let text_colorref: u32 = (tr as u32) | ((tg as u32) << 8) | ((tb as u32) << 16);
+
     unsafe {
-        // Windows 10 20H1+ / Windows 11 (20), fallback Windows 10 1903-1909 (19)
-        let hr = DwmSetWindowAttribute(
-            hwnd as isize,
-            20,
-            &val as *const i32,
-            std::mem::size_of::<i32>() as u32,
-        );
-        if hr != 0 {
-            let _ = DwmSetWindowAttribute(
+        if dark_changed {
+            // DWMWA_USE_IMMERSIVE_DARK_MODE: Windows 10 20H1+ / Windows 11 (20), fallback 1903-1909 (19)
+            let hr = DwmSetWindowAttribute(hwnd as isize, 20, &dark_val, 4);
+            if hr != 0 {
+                let _ = DwmSetWindowAttribute(hwnd as isize, 19, &dark_val, 4);
+            }
+        }
+        // Windows 11+: exact titlebar, text and border colors matching Melos p.bg (including cover tint)
+        let hr_cap = DwmSetWindowAttribute(hwnd as isize, 35, &caption_colorref, 4);
+        let _ = DwmSetWindowAttribute(hwnd as isize, 36, &text_colorref, 4);
+        let _ = DwmSetWindowAttribute(hwnd as isize, 34, &caption_colorref, 4);
+        if dark_changed && hr_cap != 0 {
+            // Windows 10 fallback: force non-client titlebar repaint on theme toggle
+            const SWP_NOSIZE: u32 = 0x0001;
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOZORDER: u32 = 0x0004;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            const SWP_FRAMECHANGED: u32 = 0x0020;
+            let _ = SetWindowPos(
                 hwnd as isize,
-                19,
-                &val as *const i32,
-                std::mem::size_of::<i32>() as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
     }
 }
 
 #[cfg(not(windows))]
-fn set_windows_dark_titlebar(_hwnd: usize, _dark: bool) {}
+fn sync_windows_chrome(_hwnd: usize, _dark: bool, _bg: Color32, _txt: Color32, _dark_changed: bool) {}
 
 struct MelosApp {
     look: Look,
@@ -102,6 +133,8 @@ struct MelosApp {
     last_track_id: String,
     last_cover_url: String,
     last_window_dark: Option<bool>,
+    last_win_chrome: Option<(bool, [u8; 3], [u8; 3])>,
+    last_bg: Color32,
     last_compact: bool,
     last_win_size: Vec2,
     last_pointer_pos: Option<Pos2>,
@@ -145,12 +178,22 @@ impl MelosApp {
                 .map(|t| t == egui::Theme::Dark)
                 .unwrap_or(true),
         };
+        let initial_bg = if initial_dark {
+            Color32::from_rgb(0x0A, 0x0A, 0x0A)
+        } else {
+            Color32::WHITE
+        };
+        let initial_txt = if initial_dark {
+            Color32::from_rgb(0xF7, 0xF7, 0xF7)
+        } else {
+            Color32::from_rgb(0x0E, 0x0E, 0x0E)
+        };
         cc.egui_ctx.set_theme(if initial_dark {
             egui::Theme::Dark
         } else {
             egui::Theme::Light
         });
-        set_windows_dark_titlebar(win_hwnd, initial_dark);
+        sync_windows_chrome(win_hwnd, initial_dark, initial_bg, initial_txt, true);
 
         let media_keys = MediaKeyBridge::new(hwnd);
 
@@ -180,6 +223,8 @@ impl MelosApp {
             last_track_id: String::new(),
             last_cover_url: String::new(),
             last_window_dark: None,
+            last_win_chrome: None,
+            last_bg: initial_bg,
             last_compact: false,
             last_win_size: Vec2::new(1280.0, 820.0),
             last_pointer_pos: None,
@@ -754,16 +799,26 @@ impl eframe::App for MelosApp {
             .map(|t| t == egui::Theme::Dark)
             .unwrap_or(true);
         let p = self.pal_anim.update(&self.look, system_dark, dt);
+        self.last_bg = p.bg;
+
+        let target_theme = if p.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let dark_changed = self.last_window_dark != Some(p.dark);
+        if dark_changed || ctx.theme() != target_theme {
+            self.last_window_dark = Some(p.dark);
+            ctx.set_theme(target_theme);
+        }
         apply_egui_style(ctx, &p);
 
-        if self.last_window_dark != Some(p.dark) {
-            self.last_window_dark = Some(p.dark);
-            set_windows_dark_titlebar(self.win_hwnd, p.dark);
-            ctx.set_theme(if p.dark {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            });
+        let [br, bg_c, bb, _] = to_straight_srgba(p.bg);
+        let [tr, tg, tb, _] = to_straight_srgba(p.txt);
+        let chrome_key = (p.dark, [br, bg_c, bb], [tr, tg, tb]);
+        if self.last_win_chrome != Some(chrome_key) {
+            self.last_win_chrome = Some(chrome_key);
+            sync_windows_chrome(self.win_hwnd, p.dark, p.bg, p.txt, dark_changed);
         }
 
         let win_rect = ctx.screen_rect();
@@ -858,27 +913,30 @@ impl eframe::App for MelosApp {
                 let full = ui.max_rect();
 
                 // Предварительно вычисляем геометрию Stage, чтобы центр Brain/обложки был актуален
-                // уже на первом проходе (Backdrop, ImmersionFx, PaletteWave) без лага в 1 кадр
+                // уже на первом проходе (Backdrop, ImmersionFx, PaletteWave) без лага в 1 кадр.
+                // Округляем границы панелей по физическим пикселям, чтобы на дробном DPI Windows (125%/150%) не было 1px швов.
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let snap_px = |v: f32| (v * ppp).round() / ppp;
                 let top_inset = if cfg!(target_os = "macos") { 32.0 } else { 36.0 };
                 let pad = 10.0;
                 let gap = 10.0;
                 let bar_h = 94.0;
-                let content_top = full.top() + top_inset;
+                let content_top = snap_px(full.top() + top_inset);
                 let bar_rect = Rect::from_min_max(
-                    Pos2::new(full.left() + pad, full.bottom() - pad - bar_h),
-                    Pos2::new(full.right() - pad, full.bottom() - pad),
+                    Pos2::new(snap_px(full.left() + pad), snap_px(full.bottom() - pad - bar_h)),
+                    Pos2::new(snap_px(full.right() - pad), snap_px(full.bottom() - pad)),
                 );
-                let main_bot = (bar_rect.top() - gap).max(content_top + 120.0);
+                let main_bot = snap_px((bar_rect.top() - gap).max(content_top + 120.0));
                 let side_w = if show_side_inline {
                     if full.width() < 1200.0 { 296.0 } else { 350.0 }
                 } else {
                     0.0
                 };
-                let right_limit = if show_side_inline {
+                let right_limit = snap_px(if show_side_inline {
                     full.right() - pad - side_w - gap
                 } else {
                     full.right() - pad
-                };
+                });
                 let sb_full_w = if full.width() < 760.0 {
                     176.0
                 } else if full.width() < 1100.0 {
@@ -896,13 +954,15 @@ impl eframe::App for MelosApp {
                         sb_full_w,
                     )
                 };
+                let sb_left = snap_px(full.left() + pad);
+                let sb_right = snap_px(sb_left + sb_w);
                 let sb_rect = Rect::from_min_max(
-                    Pos2::new(full.left() + pad, content_top),
-                    Pos2::new(full.left() + pad + sb_w, main_bot),
+                    Pos2::new(sb_left, content_top),
+                    Pos2::new(sb_right, main_bot),
                 );
                 let stage_rect = Rect::from_min_max(
-                    Pos2::new(sb_rect.right(), content_top),
-                    Pos2::new(right_limit.max(sb_rect.right() + 180.0), main_bot),
+                    Pos2::new(sb_right, content_top),
+                    Pos2::new(right_limit.max(sb_right + 180.0), main_bot),
                 );
                 if !compact {
                     self.imm.stage_rect = stage_rect;
@@ -1434,6 +1494,10 @@ impl eframe::App for MelosApp {
         }
     }
 
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.last_bg.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self) {
         self.nav.save_sync();
         let w = self.last_win_size.x.round() as i64;
@@ -1461,6 +1525,8 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    crate::audio::engine::configure_vlc_plugins();
+
     // Гарантируем поднятие Tokio-рантайма до старта UI
     let _ = &*RUNTIME;
 
@@ -1490,6 +1556,49 @@ fn main() -> eframe::Result<()> {
             .with_title_shown(false);
     }
 
+    #[cfg(target_os = "windows")]
+    let wgpu_setup = {
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+        // На Windows отдаём приоритет DX12 и форматам Bgra8Unorm/Rgba8Unorm (gamma framebuffer),
+        // чтобы альфа-смешивание стеклянных карточек, свечений и фонов совпадало 1-в-1 с Metal на macOS.
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+                .min_by_key(|a| {
+                    let info = a.get_info();
+                    let has_gamma_fb = surface.map_or(true, |s| {
+                        s.get_capabilities(a).formats.iter().any(|f| {
+                            matches!(
+                                f,
+                                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                            )
+                        })
+                    });
+                    let fb_rank = if has_gamma_fb { 0u8 } else { 1 };
+                    let dev_rank = match info.device_type {
+                        wgpu::DeviceType::IntegratedGpu => 0u8,
+                        wgpu::DeviceType::DiscreteGpu => 1,
+                        wgpu::DeviceType::VirtualGpu => 2,
+                        wgpu::DeviceType::Other => 3,
+                        wgpu::DeviceType::Cpu => 4,
+                    };
+                    let backend_rank = match info.backend {
+                        wgpu::Backend::Dx12 => 0u8,
+                        wgpu::Backend::Vulkan => 1,
+                        wgpu::Backend::Gl => 2,
+                        _ => 3,
+                    };
+                    (fb_rank, dev_rank, backend_rank)
+                })
+                .cloned()
+                .ok_or_else(|| "No compatible Windows GPU adapter found".to_string())
+        }));
+        egui_wgpu::WgpuSetup::CreateNew(setup)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let wgpu_setup = egui_wgpu::WgpuSetup::default();
+
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
@@ -1500,6 +1609,7 @@ fn main() -> eframe::Result<()> {
             // (двойная буферизация), из-за чего в полноэкранном режиме Direct-to-Display nextDrawable()
             // блокируется в ожидании сканирования и роняет FPS вдвое. None → дефолт wgpu (2 → 3 буфера).
             desired_maximum_frame_latency: None,
+            wgpu_setup,
             ..Default::default()
         },
         ..Default::default()

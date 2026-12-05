@@ -865,7 +865,8 @@ pub fn draw_seek(
                 Pos2::new(bar_rect.center().x, bar_rect.top() - 28.0),
                 Vec2::new(82.0, 32.0),
             );
-            tip_layer.rect_filled(tr, CornerRadius::same(R_BTN as u8), p.card2);
+            let tip_bg = with_alpha(p.card2, 1.0);
+            tip_layer.rect_filled(tr, CornerRadius::same(R_BTN as u8), tip_bg);
             tip_layer.text(
                 tr.center(),
                 Align2::CENTER_CENTER,
@@ -881,7 +882,8 @@ pub fn draw_seek(
                 Pos2::new(tx, bar_rect.top() - 18.0),
                 Vec2::new(50.0, 22.0),
             );
-            tip_layer.rect_filled(tr, CornerRadius::same(R_SM as u8), p.card2);
+            let tip_bg = with_alpha(p.card2, 1.0);
+            tip_layer.rect_filled(tr, CornerRadius::same(R_SM as u8), tip_bg);
             tip_layer.text(
                 tr.center(),
                 Align2::CENTER_CENTER,
@@ -921,7 +923,7 @@ fn draw_volume_popup(
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(p.card2)
+                .fill(with_alpha(p.card2, 1.0))
                 .corner_radius(CornerRadius::same(R_MD as u8))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -1011,7 +1013,7 @@ fn draw_speed_popup(
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(p.card2)
+                .fill(with_alpha(p.card2, 1.0))
                 .corner_radius(CornerRadius::same(R_MD as u8))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
@@ -1068,7 +1070,7 @@ fn draw_sleep_popup(
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(p.card2)
+                .fill(with_alpha(p.card2, 1.0))
                 .corner_radius(CornerRadius::same(R_MD as u8))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {

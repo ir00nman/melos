@@ -452,6 +452,53 @@ impl SheetsState {
         // 4) Звук и кроссфейд
         sheet_card(ui, p, |ui| {
             cap(ui, p, "Звук");
+            ui.add_space(6.0);
+            let backend = PLAYER.audio_backend_info();
+            ui.horizontal(|ui| {
+                let dot_col = if backend.is_vlc { p.ok } else { p.warn };
+                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                ui.label(
+                    egui::RichText::new("Аудиодвижок")
+                        .font(FontId::new(14.0, font_medium()))
+                        .color(p.txt),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !backend.is_vlc
+                        && secondary_btn(ui, p, atlas, "Скачать VLC", Some(Ic::Link), false)
+                            .clicked()
+                    {
+                        open_url("https://www.videolan.org/vlc/");
+                    }
+                    let pill_bg = with_alpha(dot_col, if p.dark { 0.16 } else { 0.12 });
+                    let pill = egui::Frame::NONE
+                        .fill(pill_bg)
+                        .corner_radius(CornerRadius::same(R_SM as u8))
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&backend.name)
+                                    .font(FontId::new(12.5, font_semibold()))
+                                    .color(dot_col),
+                            );
+                        });
+                    if let Some(ref lib_path) = backend.vlc_path {
+                        pill.response.on_hover_text(lib_path);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            let detail_text = match backend.vlc_error.as_deref() {
+                Some(err) => format!("{} · {}", backend.detail, err),
+                None => backend.detail,
+            };
+            ui.label(
+                egui::RichText::new(detail_text)
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(p.muted),
+            );
+            ui.add_space(6.0);
+            settings_separator(ui, p);
             ui.add_space(4.0);
             let mut norm = PLAYER.normalize();
             if switch_row(ui, p, "Выравнивать громкость", None, &mut norm) {
@@ -703,9 +750,12 @@ impl SheetsState {
             let st = UPDATER.state();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Melos {APP_VERSION}"))
-                        .font(FontId::new(13.0, FontFamily::Proportional))
-                        .color(p.muted),
+                    egui::RichText::new(format!(
+                        "Melos {APP_VERSION} · {}",
+                        PLAYER.audio_backend_info().name
+                    ))
+                    .font(FontId::new(13.0, FontFamily::Proportional))
+                    .color(p.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_btn(ui, p, atlas, "Релизы", Some(Ic::Link), false).clicked() {

@@ -893,10 +893,12 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
     on_close: Option<&mut bool>,
 ) -> bool {
     let mut changed = false;
-    let strip_bg = p.strip_bg();
+    let strip_bg = p.side_bg();
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let snap_px = |v: f32| (v * ppp).round() / ppp;
     let total_w = ui.available_width();
-    let h = 42.0;
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let h = snap_px(ui.cursor().top() + 42.0) - ui.cursor().top();
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h.max(36.0)), Sense::hover());
 
     let close_w = if on_close.is_some() { 38.0 } else { 0.0 };
     let tabs_w = (total_w - close_w).max(60.0);
@@ -909,8 +911,16 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
     // нижние углы неактивных половин скругляем на `ear` ровно по контуру вогнутого ушка активной вкладки,
     // а верхние внутренние уголки дополняем вогнутыми клиньями под `r_inner` активной вкладки.
     if let Some(active_idx) = tabs.iter().position(|t| *selected == t.id) {
-        let ax0 = bar_rect.left() + active_idx as f32 * tab_w;
-        let ax1 = ax0 + tab_w;
+        let ax0 = if active_idx == 0 {
+            bar_rect.left()
+        } else {
+            snap_px(bar_rect.left() + active_idx as f32 * tab_w)
+        };
+        let ax1 = if active_idx + 1 == n && close_w <= 0.0 {
+            bar_rect.right()
+        } else {
+            snap_px(bar_rect.left() + (active_idx + 1) as f32 * tab_w)
+        };
         let flush_left = active_idx == 0;
         let flush_right = active_idx + 1 == n && close_w <= 0.0;
 
@@ -970,10 +980,19 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
         let prev_on = idx > 0 && *selected == tabs[idx - 1].id;
         let flush_left = idx == 0;
         let flush_right = idx + 1 == n && close_w <= 0.0;
-        let x0 = bar_rect.left() + idx as f32 * tab_w;
+        let x0 = if flush_left {
+            bar_rect.left()
+        } else {
+            snap_px(bar_rect.left() + idx as f32 * tab_w)
+        };
+        let x1 = if flush_right {
+            bar_rect.right()
+        } else {
+            snap_px(bar_rect.left() + (idx + 1) as f32 * tab_w)
+        };
         let rect = Rect::from_min_max(
             Pos2::new(x0, bar_rect.top()),
-            Pos2::new(x0 + tab_w, bar_rect.bottom()),
+            Pos2::new(x1, bar_rect.bottom()),
         );
         let resp = ui
             .interact(rect, ui.id().with(("ftab", idx)), Sense::click())

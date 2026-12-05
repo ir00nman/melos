@@ -1,5 +1,5 @@
 use crate::audio::analyzer::ANALYZER;
-use crate::audio::engine::{AudioEngine, DeckHandle, DeckStatus, EqParams};
+use crate::audio::engine::{AudioBackendInfo, AudioEngine, DeckHandle, DeckStatus, EqParams};
 use crate::audio::eq::{VLC_PRESETS, VLC_UNITY_PREAMP};
 use crate::audio::track_analysis::TRACK_ANALYSIS;
 use crate::core::model::{NodeItem, Track};
@@ -540,6 +540,9 @@ impl Player {
 
     pub fn is_available(&self) -> bool {
         true
+    }
+    pub fn audio_backend_info(&self) -> AudioBackendInfo {
+        self.engine.backend_info()
     }
     pub fn revision(&self) -> u64 {
         self.rev.load(Ordering::Relaxed)

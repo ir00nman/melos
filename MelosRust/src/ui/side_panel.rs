@@ -100,8 +100,10 @@ pub fn draw_side_panel(
     // Блокируем прокликивание пустых областей панели сквозь неё в Brain
     let _ = ui.interact(rect, Id::new("side_panel_bg"), Sense::click_and_drag());
     // Заливаем ТОЛЬКО тело под 42px полосой вкладок (чтобы в стеклянном режиме не было тройного наложения альфы)
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let tab_bot = ((rect.top() + 42.0) * ppp).round() / ppp;
     let card_col = mul_alpha(p.card, chrome_alpha);
-    let body_bg = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 42.0), rect.max);
+    let body_bg = Rect::from_min_max(Pos2::new(rect.left(), tab_bot), rect.max);
     ui.painter().rect_filled(
         body_bg,
         CornerRadius {

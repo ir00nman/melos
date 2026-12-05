@@ -110,7 +110,8 @@ mkdir -p "$WORK_DIR/Melos" "$DIST_DIR"
 cp "$RAW_EXE" "$OUT_EXE"
 cp "$RAW_EXE" "$WORK_DIR/Melos/Melos.exe"
 cat > "$WORK_DIR/Melos/ПРОЧТИ.txt" <<'TXT'
-Melos для Windows x64 — портативный нативный плеер (один .exe без Java и VLC).
+Melos для Windows x64 — портативный плеер.
+Для вывода через VLC установите VLC 3 x64.
 
 Запуск: откройте Melos.exe двойным кликом.
 Настройки и кэш хранятся в %APPDATA%\Melos.
