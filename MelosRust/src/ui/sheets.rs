@@ -1290,13 +1290,33 @@ impl SheetsState {
                         UpdateState::Checking => {
                             ui.label(egui::RichText::new("Проверяю…").color(p.muted).size(13.0));
                         }
-                        UpdateState::Available { version, .. } => {
+                        UpdateState::Downloading { progress, .. } => {
+                            let pct = (progress * 100.0).round() as u32;
+                            ui.label(
+                                egui::RichText::new(format!("Скачиваю… {pct}%"))
+                                    .font(FontId::new(13.0, font_semibold()))
+                                    .color(p.acc),
+                            );
+                        }
+                        UpdateState::Installing { .. } => {
+                            ui.label(
+                                egui::RichText::new("Устанавливаю…")
+                                    .font(FontId::new(13.0, font_semibold()))
+                                    .color(p.acc),
+                            );
+                        }
+                        UpdateState::Available { version, asset_url, .. } => {
+                            let ic = if asset_url.is_some() {
+                                Ic::Download
+                            } else {
+                                Ic::Link
+                            };
                             if primary_btn(
                                 ui,
                                 p,
                                 atlas,
                                 &format!("Обновить до {version}"),
-                                Some(Ic::Link),
+                                Some(ic),
                             )
                             .clicked()
                             {

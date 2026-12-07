@@ -3,7 +3,7 @@ pub mod chromium;
 use crate::audio::engine::DeckStatus;
 use crate::audio::player::PLAYER;
 use crate::core::model::Track;
-use crate::core::{now_ms, toast_error, toast_short, HTTP, RUNTIME, SETTINGS};
+use crate::core::{now_ms, toast_error, toast_short, HTTP, PATHS, RUNTIME, SETTINGS};
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
@@ -100,13 +100,28 @@ pub fn copy_to_clipboard(text: &str) {
     let _ = ok;
 }
 
-// ── GitHub Release Checker (проверяет последний релиз и открывает страницу релизов в браузере) ──
+// ── GitHub Release Auto-Updater (скачивает и устанавливает обновление в 1 клик без браузера) ──
 
 #[derive(Clone, Debug)]
 pub enum UpdateState {
     Idle,
     Checking,
-    Available { version: String, release_url: String },
+    Available {
+        version: String,
+        release_url: String,
+        asset_name: Option<String>,
+        asset_url: Option<String>,
+        asset_size: u64,
+    },
+    Downloading {
+        version: String,
+        progress: f32,
+        downloaded: u64,
+        total: u64,
+    },
+    Installing {
+        version: String,
+    },
 }
 
 pub struct Updater {
@@ -119,11 +134,18 @@ impl Updater {
         self.state.read().clone()
     }
 
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            *self.state.read(),
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+        )
+    }
+
     pub fn dismiss(&self) {
         if let UpdateState::Available { version, .. } = self.state() {
             *self.dismissed.write() = Some(version);
+            *self.state.write() = UpdateState::Idle;
         }
-        *self.state.write() = UpdateState::Idle;
     }
 
     pub fn start_check(&self) {
@@ -145,12 +167,15 @@ impl Updater {
         }
         RUNTIME.spawn(async move {
             match check_github().await {
-                Ok(Some((ver, url))) => {
+                Ok(Some(info)) => {
                     let dis = UPDATER.dismissed.read().clone();
-                    if manual || dis.as_deref() != Some(ver.as_str()) {
+                    if manual || dis.as_deref() != Some(info.version.as_str()) {
                         *UPDATER.state.write() = UpdateState::Available {
-                            version: ver,
-                            release_url: url,
+                            version: info.version,
+                            release_url: info.release_url,
+                            asset_name: info.asset_name,
+                            asset_url: info.asset_url,
+                            asset_size: info.asset_size,
                         };
                     } else {
                         *UPDATER.state.write() = UpdateState::Idle;
@@ -172,15 +197,101 @@ impl Updater {
         });
     }
 
-    /// Открывает страницу нового релиза на GitHub в браузере.
+    /// Скачивает подходящий установщик/бинарник напрямую с GitHub и запускает установку с минимумом действий.
     pub fn apply_update(&self) {
-        let url = match self.state() {
-            UpdateState::Available { release_url, .. } if !release_url.is_empty() => release_url,
-            _ => LATEST_RELEASE_PAGE.to_string(),
+        let avail = match self.state() {
+            UpdateState::Available {
+                version,
+                release_url,
+                asset_name,
+                asset_url,
+                asset_size,
+            } => (version, release_url, asset_name, asset_url, asset_size),
+            UpdateState::Downloading { .. } | UpdateState::Installing { .. } => return,
+            _ => {
+                open_url(LATEST_RELEASE_PAGE);
+                return;
+            }
         };
-        self.dismiss();
-        open_url(&url);
-        toast_short("Страница релизов открыта в браузере");
+        let (version, release_url, asset_name, asset_url, asset_size) = avail;
+        let (Some(name), Some(dl_url)) = (asset_name.clone(), asset_url.clone()) else {
+            let url = if release_url.is_empty() {
+                LATEST_RELEASE_PAGE.to_string()
+            } else {
+                release_url
+            };
+            self.dismiss();
+            open_url(&url);
+            toast_short("Для этой платформы открыта страница релиза");
+            return;
+        };
+
+        *self.state.write() = UpdateState::Downloading {
+            version: version.clone(),
+            progress: 0.0,
+            downloaded: 0,
+            total: asset_size,
+        };
+
+        let restore_state = UpdateState::Available {
+            version: version.clone(),
+            release_url,
+            asset_name,
+            asset_url,
+            asset_size,
+        };
+
+        RUNTIME.spawn(async move {
+            let updates_dir = PATHS.cache.join("updates");
+            if let Err(e) = std::fs::create_dir_all(&updates_dir) {
+                *UPDATER.state.write() = restore_state;
+                toast_error(format!("Обновление: {e}"));
+                return;
+            }
+            let safe_name: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect();
+            let dest = updates_dir.join(if safe_name.is_empty() {
+                "melos-update".to_string()
+            } else {
+                safe_name
+            });
+
+            if let Err(e) = download_release_asset(&dl_url, &dest, &version, asset_size).await {
+                *UPDATER.state.write() = restore_state;
+                toast_error(format!("Скачивание обновления: {e}"));
+                return;
+            }
+
+            *UPDATER.state.write() = UpdateState::Installing {
+                version: version.clone(),
+            };
+            let dest_clone = dest.clone();
+            let name_clone = name.clone();
+            let ver_clone = version.clone();
+            let install_res = tokio::task::spawn_blocking(move || {
+                install_downloaded_asset(&dest_clone, &name_clone, &ver_clone)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("Сбой задачи установки: {e}")));
+
+            match install_res {
+                Ok(InstallOutcome::Relaunching) => {
+                    toast_short(format!("Устанавливаю Melos {version} и перезапускаю…"));
+                    QUIT_APP_REQ.store(true, Ordering::Release);
+                }
+                Ok(InstallOutcome::OpenedInstaller) => {
+                    *UPDATER.state.write() = UpdateState::Idle;
+                    *UPDATER.dismissed.write() = Some(version);
+                    toast_short("Установщик скачан и запущен");
+                }
+                Err(e) => {
+                    *UPDATER.state.write() = restore_state;
+                    toast_error(format!("Установка обновления: {e}"));
+                }
+            }
+        });
     }
 }
 
@@ -189,7 +300,97 @@ pub static UPDATER: Lazy<Updater> = Lazy::new(|| Updater {
     dismissed: RwLock::new(None),
 });
 
-async fn check_github() -> anyhow::Result<Option<(String, String)>> {
+struct ReleaseInfo {
+    version: String,
+    release_url: String,
+    asset_name: Option<String>,
+    asset_url: Option<String>,
+    asset_size: u64,
+}
+
+enum InstallOutcome {
+    Relaunching,
+    OpenedInstaller,
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".melos-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_system_deb_install() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let in_usr = exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin");
+    let writable = exe.parent().is_some_and(dir_is_writable);
+    let has_dpkg = Path::new("/usr/bin/dpkg").is_file() || Path::new("/bin/dpkg").is_file();
+    in_usr && !writable && has_dpkg
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_system_deb_install() -> bool {
+    false
+}
+
+fn pick_asset_for_platform(
+    assets: &[(String, String, u64)],
+    os: &str,
+    arch: &str,
+    system_deb_install: bool,
+) -> Option<(String, String, u64)> {
+    let find_first = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String, u64)> {
+        assets
+            .iter()
+            .find(|(name, url, _)| url.starts_with("https://") && pred(&name.to_ascii_lowercase()))
+            .cloned()
+    };
+
+    match os {
+        "macos" => {
+            // Предпочитаем .dmg: позволяет монтировать в фоне, заменить Melos.app и перезапустить в 1 клик
+            find_first(&|n| n.ends_with(".dmg") && !n.contains("kotlin"))
+                .or_else(|| find_first(&|n| n.ends_with(".pkg")))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("macos")))
+        }
+        "windows" => {
+            // Предпочитаем портативный .exe: заменяется на лету и сразу перезапускается без мастера установки
+            find_first(&|n| n.ends_with(".exe") && !n.contains("setup"))
+                .or_else(|| find_first(&|n| n.ends_with(".exe")))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("windows")))
+        }
+        "linux" => {
+            let (arch_tok, deb_arch) = match arch {
+                "aarch64" => ("aarch64", "arm64"),
+                _ => ("x86_64", "amd64"),
+            };
+            if system_deb_install {
+                find_first(&|n| n.ends_with(".deb") && n.contains(deb_arch))
+                    .or_else(|| find_first(&|n| n.ends_with(".tar.gz") && n.contains(arch_tok)))
+                    .or_else(|| find_first(&|n| n.ends_with(".appimage") && n.contains(arch_tok)))
+            } else {
+                find_first(&|n| n.ends_with(".tar.gz") && n.contains(arch_tok))
+                    .or_else(|| find_first(&|n| n.ends_with(".appimage") && n.contains(arch_tok)))
+                    .or_else(|| find_first(&|n| n.ends_with(".deb") && n.contains(deb_arch)))
+                    .or_else(|| find_first(&|n| n.ends_with(".tar.gz") && n.contains("linux")))
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn check_github() -> anyhow::Result<Option<ReleaseInfo>> {
     let resp = HTTP
         .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
@@ -217,7 +418,419 @@ async fn check_github() -> anyhow::Result<Option<(String, String)>> {
         .filter(|s| s.starts_with("https://"))
         .unwrap_or(LATEST_RELEASE_PAGE)
         .to_string();
-    Ok(Some((tag, url)))
+    let raw_assets: Vec<(String, String, u64)> = val
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.to_string();
+                    let dl = item.get("browser_download_url")?.as_str()?.to_string();
+                    let sz = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some((name, dl, sz))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let picked = pick_asset_for_platform(
+        &raw_assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_linux_system_deb_install(),
+    );
+    let (asset_name, asset_url, asset_size) = match picked {
+        Some((n, u, s)) => (Some(n), Some(u), s),
+        None => (None, None, 0),
+    };
+    Ok(Some(ReleaseInfo {
+        version: tag,
+        release_url: url,
+        asset_name,
+        asset_url,
+        asset_size,
+    }))
+}
+
+async fn download_release_asset(
+    url: &str,
+    dest: &Path,
+    version: &str,
+    expected_size: u64,
+) -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let resp = HTTP
+        .get(url)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP {}", resp.status().as_u16());
+    }
+    let total = resp.content_length().unwrap_or(expected_size);
+    let part = dest.with_extension(format!(
+        "{}.part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    let mut file = std::fs::File::create(&part)?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_ui_ms: i64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes)?;
+        downloaded += bytes.len() as u64;
+        let now = now_ms();
+        if now - last_ui_ms >= 50 || (total > 0 && downloaded >= total) {
+            last_ui_ms = now;
+            let progress = if total > 0 {
+                (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *UPDATER.state.write() = UpdateState::Downloading {
+                version: version.to_string(),
+                progress,
+                downloaded,
+                total,
+            };
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    if downloaded < 512 * 1024 {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!("Файл обновления повреждён или слишком мал ({downloaded} Б)");
+    }
+    let _ = std::fs::remove_file(dest);
+    std::fs::rename(&part, dest)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // .../Melos.app/Contents/MacOS/melos
+    let macos_dir = exe.parent()?;
+    let contents_dir = macos_dir.parent()?;
+    let app_bundle = contents_dir.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS")
+        && contents_dir.file_name().and_then(|s| s.to_str()) == Some("Contents")
+        && app_bundle.extension().and_then(|s| s.to_str()) == Some("app")
+    {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> anyhow::Result<InstallOutcome> {
+    use std::process::{Command, Stdio};
+
+    let lower = asset_name.to_ascii_lowercase();
+    if lower.ends_with(".dmg") {
+        if let Some(target_app) = current_macos_app_bundle() {
+            if target_app.parent().is_some_and(dir_is_writable) {
+                let pid = std::process::id();
+                let base = path.parent().unwrap_or_else(|| Path::new("/tmp"));
+                let mnt = base.join(format!("mnt-{pid}"));
+                let stage = base.join(format!("stage-{pid}"));
+                let _ = std::fs::remove_dir_all(&mnt);
+                let _ = std::fs::remove_dir_all(&stage);
+                std::fs::create_dir_all(&mnt)?;
+                std::fs::create_dir_all(&stage)?;
+
+                let attach_ok = Command::new("hdiutil")
+                    .args(["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint"])
+                    .arg(&mnt)
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !attach_ok {
+                    let _ = std::fs::remove_dir_all(&mnt);
+                    let _ = std::fs::remove_dir_all(&stage);
+                    let _ = open::that_detached(path);
+                    return Ok(InstallOutcome::OpenedInstaller);
+                }
+
+                let mounted_app = mnt.join("Melos.app");
+                let staged_app = stage.join("Melos.app");
+                let copied = mounted_app.is_dir()
+                    && Command::new("ditto")
+                        .arg(&mounted_app)
+                        .arg(&staged_app)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    && staged_app.join("Contents/MacOS/melos").is_file();
+
+                let _ = Command::new("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(&mnt)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = std::fs::remove_dir_all(&mnt);
+
+                if !copied {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    let _ = open::that_detached(path);
+                    return Ok(InstallOutcome::OpenedInstaller);
+                }
+
+                let _ = Command::new("xattr")
+                    .args(["-cr"])
+                    .arg(&staged_app)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                let script = r#"
+pid="$1"; src="$2"; dst="$3"; dmg="$4"; stg="$5"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+rm -rf "$dst" && ditto "$src" "$dst" && xattr -cr "$dst" 2>/dev/null || true
+rm -rf "$stg" "$dmg" 2>/dev/null || true
+open -a "$dst"
+"#;
+                Command::new("/bin/sh")
+                    .args(["-c", script, "melos-updater"])
+                    .arg(pid.to_string())
+                    .arg(&staged_app)
+                    .arg(&target_app)
+                    .arg(path)
+                    .arg(&stage)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                return Ok(InstallOutcome::Relaunching);
+            }
+        }
+    }
+
+    open::that_detached(path)?;
+    Ok(InstallOutcome::OpenedInstaller)
+}
+
+#[cfg(target_os = "windows")]
+fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> anyhow::Result<InstallOutcome> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let lower = asset_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") && !lower.contains("setup") {
+        let mut magic = [0u8; 2];
+        std::fs::File::open(path)?.read_exact(&mut magic)?;
+        if &magic != b"MZ" {
+            anyhow::bail!("Скачанный файл не является PE-программой");
+        }
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(dir) = cur_exe.parent() {
+                if dir_is_writable(dir) {
+                    let pid = std::process::id();
+                    let staged = dir.join(format!("Melos.update.{pid}.exe"));
+                    std::fs::copy(path, &staged)?;
+                    let _ = std::fs::remove_file(path);
+
+                    let bat = std::env::temp_dir().join(format!("melos-update-{pid}.cmd"));
+                    let cur_s = cur_exe.to_string_lossy().replace('"', "");
+                    let stg_s = staged.to_string_lossy().replace('"', "");
+                    let script = format!(
+                        "@echo off\r\nchcp 65001 >nul\r\nset \"PID={pid}\"\r\nset \"SRC={stg_s}\"\r\nset \"DST={cur_s}\"\r\nfor /L %%i in (1,1,60) do (\r\n  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul || goto :replace\r\n  ping -n 1 -w 250 127.0.0.1 >nul\r\n)\r\n:replace\r\nfor /L %%i in (1,1,30) do (\r\n  move /Y \"%SRC%\" \"%DST%\" >nul 2>nul && goto :launch\r\n  ping -n 1 -w 250 127.0.0.1 >nul\r\n)\r\n:launch\r\nstart \"\" \"%DST%\"\r\ndel \"%~f0\" >nul 2>nul\r\n"
+                    );
+                    std::fs::write(&bat, script)?;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    Command::new("cmd")
+                        .args(["/C"])
+                        .arg(&bat)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    return Ok(InstallOutcome::Relaunching);
+                }
+            }
+        }
+    }
+
+    open::that_detached(path)?;
+    Ok(InstallOutcome::OpenedInstaller)
+}
+
+#[cfg(target_os = "linux")]
+fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> anyhow::Result<InstallOutcome> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let lower = asset_name.to_ascii_lowercase();
+    let pid = std::process::id();
+    let has_pkexec = Command::new("pkexec")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+
+    if lower.ends_with(".tar.gz") {
+        let base = path.parent().unwrap_or_else(|| Path::new("/tmp"));
+        let stage = base.join(format!("stage-{pid}"));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        let ok = Command::new("tar")
+            .args(["-xzf"])
+            .arg(path)
+            .args(["-C"])
+            .arg(&stage)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let new_bin = stage.join("melos/melos");
+        if !ok || !new_bin.is_file() {
+            let _ = std::fs::remove_dir_all(&stage);
+            anyhow::bail!("Не удалось распаковать архив обновления");
+        }
+        let mut magic = [0u8; 4];
+        std::fs::File::open(&new_bin)?.read_exact(&mut magic)?;
+        if &magic != b"\x7fELF" {
+            let _ = std::fs::remove_dir_all(&stage);
+            anyhow::bail!("Некорректный бинарник в архиве обновления");
+        }
+        // Обновляем иконку в пользовательском меню, если установлена локально
+        if let Some(data_dir) = dirs::data_dir() {
+            let icon_dst = data_dir.join("icons/hicolor/512x512/apps/melos.png");
+            let icon_src = stage.join("melos/melos.png");
+            if icon_dst.is_file() && icon_src.is_file() {
+                let _ = std::fs::copy(&icon_src, &icon_dst);
+            }
+        }
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if cur_exe.parent().is_some_and(dir_is_writable) {
+                let script = r#"
+pid="$1"; src="$2"; dst="$3"; arc="$4"; stg="$5"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+install -m 0755 "$src" "$dst"
+rm -rf "$stg" "$arc" 2>/dev/null || true
+nohup "$dst" >/dev/null 2>&1 &
+"#;
+                Command::new("/bin/sh")
+                    .args(["-c", script, "melos-updater"])
+                    .arg(pid.to_string())
+                    .arg(&new_bin)
+                    .arg(&cur_exe)
+                    .arg(path)
+                    .arg(&stage)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                return Ok(InstallOutcome::Relaunching);
+            } else if has_pkexec {
+                let script = r#"
+pid="$1"; src="$2"; dst="$3"; arc="$4"; stg="$5"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+pkexec install -m 0755 "$src" "$dst"
+rm -rf "$stg" "$arc" 2>/dev/null || true
+nohup "$dst" >/dev/null 2>&1 &
+"#;
+                Command::new("/bin/sh")
+                    .args(["-c", script, "melos-updater"])
+                    .arg(pid.to_string())
+                    .arg(&new_bin)
+                    .arg(&cur_exe)
+                    .arg(path)
+                    .arg(&stage)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                return Ok(InstallOutcome::Relaunching);
+            }
+        }
+        open_dir(&stage);
+        return Ok(InstallOutcome::OpenedInstaller);
+    }
+
+    if lower.ends_with(".deb") && has_pkexec {
+        let script = r#"
+pid="$1"; deb="$2"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+pkexec dpkg -i "$deb"
+rm -f "$deb" 2>/dev/null || true
+nohup melos >/dev/null 2>&1 &
+"#;
+        Command::new("/bin/sh")
+            .args(["-c", script, "melos-updater"])
+            .arg(pid.to_string())
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(InstallOutcome::Relaunching);
+    }
+
+    if lower.ends_with(".appimage") {
+        let _ = Command::new("chmod").args(["+x"]).arg(path).status();
+        if let Some(appimage_dst) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+            if appimage_dst.parent().is_some_and(dir_is_writable) {
+                let script = r#"
+pid="$1"; src="$2"; dst="$3"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+mv -f "$src" "$dst" && chmod +x "$dst"
+nohup "$dst" >/dev/null 2>&1 &
+"#;
+                Command::new("/bin/sh")
+                    .args(["-c", script, "melos-updater"])
+                    .arg(pid.to_string())
+                    .arg(path)
+                    .arg(&appimage_dst)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                return Ok(InstallOutcome::Relaunching);
+            }
+        }
+    }
+
+    open::that_detached(path)?;
+    Ok(InstallOutcome::OpenedInstaller)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn install_downloaded_asset(path: &Path, _asset_name: &str, _version: &str) -> anyhow::Result<InstallOutcome> {
+    open::that_detached(path)?;
+    Ok(InstallOutcome::OpenedInstaller)
 }
 
 fn is_newer(tag: &str, cur: &str) -> bool {
@@ -440,7 +1053,7 @@ impl MediaKeyBridge {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{is_newer, pick_asset_for_platform};
 
     #[test]
     fn semver_comparison_handles_releases_and_prereleases() {
@@ -450,5 +1063,33 @@ mod tests {
         assert!(!is_newer("1.0.11", "1.0.12"));
         assert!(is_newer("1.0.12", "1.0.12-beta1"));
         assert!(!is_newer("1.0.12-beta1", "1.0.12"));
+    }
+
+    #[test]
+    fn release_asset_picker_selects_direct_installers_per_os() {
+        let assets = vec![
+            ("Melos.dmg".into(), "https://example.com/Melos.dmg".into(), 8_000_000),
+            ("Melos.pkg".into(), "https://example.com/Melos.pkg".into(), 8_000_000),
+            ("Melos-windows-x64.exe".into(), "https://example.com/Melos-windows-x64.exe".into(), 20_000_000),
+            ("Melos-windows-x64.zip".into(), "https://example.com/Melos-windows-x64.zip".into(), 9_000_000),
+            ("Melos-linux-x86_64.tar.gz".into(), "https://example.com/Melos-linux-x86_64.tar.gz".into(), 12_000_000),
+            ("melos_amd64.deb".into(), "https://example.com/melos_amd64.deb".into(), 9_000_000),
+        ];
+        assert_eq!(
+            pick_asset_for_platform(&assets, "macos", "aarch64", false).map(|a| a.0),
+            Some("Melos.dmg".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "windows", "x86_64", false).map(|a| a.0),
+            Some("Melos-windows-x64.exe".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "linux", "x86_64", false).map(|a| a.0),
+            Some("Melos-linux-x86_64.tar.gz".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "linux", "x86_64", true).map(|a| a.0),
+            Some("melos_amd64.deb".to_string())
+        );
     }
 }

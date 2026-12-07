@@ -722,43 +722,111 @@ impl MelosApp {
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(w - 24.0);
-                        if let UpdateState::Available { version, .. } = st {
-                            ui.horizontal(|ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                self.atlas.paint_icon(
-                                    ctx,
-                                    ui.painter(),
-                                    ir.center(),
-                                    16.0,
-                                    Ic::Refresh,
-                                    p.acc,
-                                );
+                        match st {
+                            UpdateState::Available { version, asset_url, .. } => {
+                                ui.horizontal(|ui| {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    self.atlas.paint_icon(
+                                        ctx,
+                                        ui.painter(),
+                                        ir.center(),
+                                        16.0,
+                                        Ic::Refresh,
+                                        p.acc,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("Доступна Melos {version}"))
+                                            .font(FontId::new(14.5, font_semibold()))
+                                            .color(p.txt),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let (btn_lbl, btn_ic) = if asset_url.is_some() {
+                                        ("Обновить", Ic::Download)
+                                    } else {
+                                        ("Открыть релиз", Ic::Link)
+                                    };
+                                    if primary_btn(
+                                        ui,
+                                        p,
+                                        &mut self.atlas,
+                                        btn_lbl,
+                                        Some(btn_ic),
+                                    )
+                                    .clicked()
+                                    {
+                                        UPDATER.apply_update();
+                                    }
+                                    if secondary_btn(ui, p, &mut self.atlas, "Позже", None, false)
+                                        .clicked()
+                                    {
+                                        UPDATER.dismiss();
+                                    }
+                                });
+                            }
+                            UpdateState::Downloading {
+                                version,
+                                progress,
+                                downloaded,
+                                total,
+                            } => {
+                                let pct = (progress * 100.0).round() as u32;
+                                let status_line = if total > 0 {
+                                    format!(
+                                        "Скачиваю Melos {version}… {pct}% ({:.1} / {:.1} МБ)",
+                                        downloaded as f64 / 1_048_576.0,
+                                        total as f64 / 1_048_576.0,
+                                    )
+                                } else {
+                                    format!(
+                                        "Скачиваю Melos {version}… {:.1} МБ",
+                                        downloaded as f64 / 1_048_576.0,
+                                    )
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!("Доступна Melos {version}"))
-                                        .font(FontId::new(14.5, font_semibold()))
+                                    egui::RichText::new(status_line)
+                                        .font(FontId::new(13.5, font_semibold()))
                                         .color(p.txt),
                                 );
-                            });
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                if primary_btn(
-                                    ui,
-                                    p,
-                                    &mut self.atlas,
-                                    "Открыть релиз",
-                                    Some(Ic::Link),
-                                )
-                                .clicked()
-                                {
-                                    UPDATER.apply_update();
-                                }
-                                if secondary_btn(ui, p, &mut self.atlas, "Позже", None, false)
-                                    .clicked()
-                                {
-                                    UPDATER.dismiss();
-                                }
-                            });
+                                ui.add_space(8.0);
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 6.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_r,
+                                    CornerRadius::same(3),
+                                    with_alpha(p.txt, if p.dark { 0.14 } else { 0.10 }),
+                                );
+                                let fill_w = (bar_r.width() * progress.clamp(0.02, 1.0)).max(6.0);
+                                let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height()));
+                                ui.painter()
+                                    .rect_filled(fill_r, CornerRadius::same(3), p.acc);
+                            }
+                            UpdateState::Installing { version } => {
+                                ui.horizontal(|ui| {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    self.atlas.paint_icon(
+                                        ctx,
+                                        ui.painter(),
+                                        ir.center(),
+                                        16.0,
+                                        Ic::Refresh,
+                                        p.acc,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Устанавливаю Melos {version}…"
+                                        ))
+                                        .font(FontId::new(14.0, font_semibold()))
+                                        .color(p.txt),
+                                    );
+                                });
+                            }
+                            _ => {}
                         }
                     });
             });
@@ -1533,6 +1601,7 @@ impl eframe::App for MelosApp {
             || !self.pulse.bursts.is_empty()
             || !self.pulse.ripples.is_empty()
             || dl_running
+            || UPDATER.is_busy()
             || self.brain.is_animating()
             || self.sidebar_anim.is_animating()
             || self.pal_anim.is_animating()
