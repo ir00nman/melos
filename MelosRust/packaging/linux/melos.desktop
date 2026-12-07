@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Melos
+GenericName=Music Player
+GenericName[ru]=Музыкальный плеер
+Comment=Native music player for Yandex Music, VK, SoundCloud, YouTube Music and local files
+Comment[ru]=Музыкальный плеер для Яндекс Музыки, VK, SoundCloud, YouTube Music и локальной медиатеки
+Exec=melos %U
+Icon=melos
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;yandex;vk;soundcloud;youtube;flac;mp3;
+StartupWMClass=melos
+StartupNotify=true

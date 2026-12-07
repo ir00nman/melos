@@ -584,6 +584,23 @@ impl YtmService {
         })
     }
 
+    async fn probe_stream_url(url: &str, ua: &str, range: bool) -> bool {
+        let mut req = HTTP_STATELESS
+            .get(url)
+            .header("User-Agent", ua)
+            .timeout(std::time::Duration::from_secs(4));
+        if range {
+            req = req.header("Range", "bytes=0-1");
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                code == 200 || code == 206
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn resolve_direct_player(&self, video_id: &str, for_download: bool) -> Option<AudioSource> {
         let clients = [
             (
@@ -607,7 +624,8 @@ impl YtmService {
         } else {
             crate::audio::player::PLAYER.quality().max_kbps()
         };
-        let mut hls_fallback: Option<AudioSource> = None;
+        let allow_opus = !for_download && crate::audio::engine::vlc_available();
+        let mut hls_fallback: Option<(String, &'static str)> = None;
         for (name, ver, ua, cid, extra) in clients {
             let mut client = json!({
                 "clientName": name,
@@ -644,43 +662,75 @@ impl YtmService {
             }
             let Ok(val) = resp.json::<Value>().await else { continue };
             let Some(sd) = val.get("streamingData") else { continue };
-            // Исключаем WebM/Opus сразу внутри цикла, чтобы не заблокировать следующий клиент с M4A/AAC
+            // WebM/Opus разрешаем только для VLC (не для Symphonia/скачивания) и с более низким приоритетом, чем M4A/AAC
             let mut formats: Vec<&Value> = j_objs(sd.get("adaptiveFormats"))
                 .into_iter()
                 .filter(|f| {
                     let mime = j_str(f, "mimeType").unwrap_or("");
+                    let is_opus = mime.contains("opus") || mime.contains("webm");
                     mime.starts_with("audio/")
-                        && !mime.contains("opus")
-                        && !mime.contains("webm")
+                        && (allow_opus || !is_opus)
                         && j_str(f, "url").map(|u| !u.is_empty()).unwrap_or(false)
                 })
                 .collect();
             if !formats.is_empty() {
                 formats.sort_by_key(|f| {
                     let mime = j_str(f, "mimeType").unwrap_or("");
-                    let is_mp4 = if mime.contains("mp4") || mime.contains("aac") { 0 } else { 1 };
+                    let fmt_rank = if mime.contains("mp4") || mime.contains("aac") {
+                        0
+                    } else if mime.contains("opus") || mime.contains("webm") {
+                        2
+                    } else {
+                        1
+                    };
                     let kbps = (j_i64(f, "bitrate").unwrap_or(0) / 1000) as u32;
                     let over = if kbps <= max_kbps { 0 } else { 1 };
-                    (is_mp4, over, std::cmp::Reverse(kbps))
+                    (fmt_rank, over, std::cmp::Reverse(kbps))
                 });
-                let best = formats[0];
-                let url = j_str(best, "url")?.to_string();
-                let mime = j_str(best, "mimeType").unwrap_or("");
-                let ext = if mime.contains("mp4") || mime.contains("aac") {
-                    "m4a"
-                } else {
-                    "mp3"
-                };
-                let kbps = ((j_i64(best, "bitrate").unwrap_or(128_000) / 1000) as u32).max(64);
-                return Some(AudioSource::new("ytm-direct", Some(url), ext, kbps, StreamContainer::Progressive));
+                // Проверяем доступность URL с тем же User-Agent: Google часто отдаёт 403 без poToken
+                for cand in formats.into_iter().take(2) {
+                    let Some(url) = j_str(cand, "url").filter(|u| !u.is_empty()) else {
+                        continue;
+                    };
+                    if !Self::probe_stream_url(url, ua, true).await {
+                        continue;
+                    }
+                    let mime = j_str(cand, "mimeType").unwrap_or("");
+                    let ext = if mime.contains("mp4") || mime.contains("aac") {
+                        "m4a"
+                    } else if mime.contains("opus") || mime.contains("webm") {
+                        "opus"
+                    } else {
+                        "mp3"
+                    };
+                    let kbps = ((j_i64(cand, "bitrate").unwrap_or(128_000) / 1000) as u32).max(64);
+                    return Some(
+                        AudioSource::new(
+                            "ytm-direct",
+                            Some(url.to_string()),
+                            ext,
+                            kbps,
+                            StreamContainer::Progressive,
+                        )
+                        .with_user_agent(ua),
+                    );
+                }
             }
             if hls_fallback.is_none() {
                 if let Some(hls) = j_str(sd, "hlsManifestUrl").filter(|s| !s.is_empty()) {
-                    hls_fallback = Some(AudioSource::new("ytm-hls", Some(hls.to_string()), "m4a", 128, StreamContainer::Hls));
+                    hls_fallback = Some((hls.to_string(), ua));
                 }
             }
         }
-        hls_fallback
+        if let Some((hls, ua)) = hls_fallback {
+            if Self::probe_stream_url(&hls, ua, false).await {
+                return Some(
+                    AudioSource::new("ytm-hls", Some(hls), "m4a", 128, StreamContainer::Hls)
+                        .with_user_agent(ua),
+                );
+            }
+        }
+        None
     }
 
     async fn resolve_via_bridge(&self, track: &Track, for_download: bool) -> anyhow::Result<AudioSource> {
@@ -1423,11 +1473,18 @@ impl MusicService for YtmService {
                 }
             }
             if let Some(src) = self.resolve_direct_player(&track.id, for_download).await {
-                if src.ext != "opus" {
+                if src.ext != "opus" || (!for_download && crate::audio::engine::vlc_available()) {
                     return Ok(src);
                 }
             }
             self.resolve_via_bridge(&track, for_download).await
+        })
+    }
+
+    fn resolve_fallback_source(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
+        let track = track.clone();
+        Box::pin(async move {
+            Ok(Some(self.resolve_via_bridge(&track, false).await?))
         })
     }
 

@@ -212,6 +212,57 @@ impl SoundCloudService {
         anyhow::bail!("SoundCloud request failed")
     }
 
+    async fn resolve_from_sources(
+        &self,
+        sources: &[AudioSource],
+        prefer_alternate: bool,
+    ) -> anyhow::Result<AudioSource> {
+        let vlc_ok = crate::audio::engine::vlc_available();
+        let mut cands: Vec<AudioSource> = sources
+            .iter()
+            .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
+            .filter(|s| vlc_ok || s.ext != "opus")
+            .cloned()
+            .collect();
+        if cands.is_empty() {
+            cands = sources
+                .iter()
+                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
+                .cloned()
+                .collect();
+        }
+        if prefer_alternate && cands.len() > 1 {
+            // При повторной попытке ставим альтернативный транскодинг первым (напр. HLS вместо progressive)
+            cands.rotate_left(1);
+        }
+        let mut last_err: Option<anyhow::Error> = None;
+        for src in cands {
+            let Some(url) = src.url.clone() else {
+                continue;
+            };
+            match self.api(&url, &[]).await {
+                Ok(r) => {
+                    if let Some(stream) = j_str(&r, "url").filter(|s| !s.trim().is_empty()) {
+                        return Ok(src.with_url(stream.to_string()));
+                    }
+                    last_err = Some(anyhow::anyhow!("SoundCloud не отдал поток"));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Нет ссылки на поток SoundCloud")))
+    }
+
+    async fn fetch_fresh_track_sources(&self, track_id: &str) -> anyhow::Result<Vec<AudioSource>> {
+        let val = self.api(&format!("/tracks/{track_id}"), &[]).await?;
+        let fresh = self
+            .parse_track(&val)
+            .ok_or_else(|| anyhow::anyhow!("Трек SoundCloud недоступен"))?;
+        Ok(fresh.sources)
+    }
+
     fn art(url: Option<&str>, size: &str) -> Option<String> {
         url.map(|u| u.replace("-large.", &format!("-{size}.")))
     }
@@ -832,20 +883,22 @@ impl MusicService for SoundCloudService {
     fn resolve_best_source(&self, track: &Track, _for_download: bool) -> BoxFut<'_, anyhow::Result<AudioSource>> {
         let track = track.clone();
         Box::pin(async move {
-            // Prefer MP3/M4A (pure-Rust symphonia native) before Opus
-            let src = track
-                .sources
-                .iter()
-                .find(|s| s.ext != "opus")
-                .or_else(|| track.sources.first())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Нет ссылки на поток SoundCloud"))?;
-            let url = src.url.clone().ok_or_else(|| anyhow::anyhow!("Нет ссылки"))?;
-            let r = self.api(&url, &[]).await?;
-            let stream = j_str(&r, "url")
-                .ok_or_else(|| anyhow::anyhow!("SoundCloud не отдал поток"))?
-                .to_string();
-            Ok(src.with_url(stream))
+            if !track.sources.is_empty() {
+                if let Ok(src) = self.resolve_from_sources(&track.sources, false).await {
+                    return Ok(src);
+                }
+            }
+            // track_authorization в кэше/избранном устаревает — запрашиваем свежие метаданные трека
+            let fresh_sources = self.fetch_fresh_track_sources(&track.id).await?;
+            self.resolve_from_sources(&fresh_sources, false).await
+        })
+    }
+
+    fn resolve_fallback_source(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
+        let track = track.clone();
+        Box::pin(async move {
+            let fresh_sources = self.fetch_fresh_track_sources(&track.id).await?;
+            Ok(Some(self.resolve_from_sources(&fresh_sources, true).await?))
         })
     }
 }

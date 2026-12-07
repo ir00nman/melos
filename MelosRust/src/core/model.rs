@@ -47,6 +47,8 @@ pub struct AudioSource {
     pub bitrate_kbps: u32,
     pub tier: QualityTier,
     pub container: StreamContainer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 impl AudioSource {
@@ -74,6 +76,7 @@ impl AudioSource {
             bitrate_kbps,
             tier,
             container,
+            user_agent: None,
         }
     }
 
@@ -81,6 +84,11 @@ impl AudioSource {
         let mut s = self.clone();
         s.url = Some(url);
         s
+    }
+
+    pub fn with_user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = Some(ua.into());
+        self
     }
 }
 

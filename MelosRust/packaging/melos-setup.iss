@@ -1,6 +1,8 @@
 ; Inno Setup 6 script for Melos (pure-Rust x64 native player, no Java/VLC required)
 #define MyAppName "Melos"
-#define MyAppVersion "1.0.12"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.15"
+#endif
 #define MyAppPublisher "Melos"
 #define MyAppURL "https://github.com/ir00nman/melos"
 #define MyAppExeName "Melos.exe"
@@ -23,7 +25,7 @@ DisableProgramGroupPage=yes
 SetupIconFile=..\assets\melos.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=..\..\dist
-OutputBaseFilename=Melos-{#MyAppVersion}-windows-x64-setup
+OutputBaseFilename=Melos-windows-x64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -36,7 +38,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\..\dist\Melos-{#MyAppVersion}-windows-x64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+Source: "..\..\dist\Melos-windows-x64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

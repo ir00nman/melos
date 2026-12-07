@@ -121,36 +121,83 @@ impl VkService {
         Ok(serde_json::from_str(&text)?)
     }
 
-    async fn api(&self, method: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
-        let token = self.token().ok_or_else(|| anyhow::anyhow!("Нужен вход в VK"))?;
-        let web = self.is_web();
-        if web && self.expired() {
-            anyhow::bail!("VK: токен устарел — войдите заново");
+    /// Обновляет краткоживущий веб-токен VK по сохранённым кукам сессии (как в Kotlin VkMurglar).
+    async fn refresh_web(&self) -> anyhow::Result<()> {
+        if self
+            .prefs
+            .string("auth.cookie")
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            anyhow::bail!("VK: сессия сайта закончилась — войдите заново");
         }
+        let domain = self.domain();
+        let r = self
+            .raw(
+                &format!("https://login.{domain}/?act=web_token"),
+                &[("version", "1".into()), ("app_id", "6287487".into())],
+                true,
+                true,
+            )
+            .await?;
+        let data = &r["data"];
+        let Some(token) = j_str(data, "access_token").filter(|s| !s.is_empty()) else {
+            if j_str(&r, "error_info") == Some("unauthorized") {
+                anyhow::bail!("VK: сессия сайта закончилась — войдите заново");
+            }
+            anyhow::bail!(
+                "VK не выдал токен: {}",
+                j_str(&r, "error_info").unwrap_or("ошибка авторизации")
+            );
+        };
+        self.prefs.put_str("auth.web", "1");
+        self.prefs.put_str("auth.token", token);
+        if let Some(expires) = j_i64(data, "expires") {
+            self.prefs.put_i64("auth.expires", expires);
+        }
+        Ok(())
+    }
+
+    async fn api(&self, method: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
+        let web = self.is_web();
         let host = if web {
             format!("https://web.api.{}/method/", self.domain())
         } else {
             API.to_string()
         };
-        let mut full = params.to_vec();
-        full.push(("access_token", token));
-        full.push(("v", if web { WEB_VERSION } else { VERSION }.into()));
-        full.push(("lang", "ru".into()));
-        full.push(("https", "1".into()));
-        let r = self.raw(&format!("{host}{method}"), &full, true, web).await?;
-        if let Some(e) = r.get("error") {
-            let code = j_i64(e, "error_code").unwrap_or(0);
-            if code == 5 {
-                anyhow::bail!("VK: вход устарел — войдите заново");
+        for attempt in 0..2 {
+            if web && self.expired() {
+                self.refresh_web().await?;
             }
-            anyhow::bail!(
-                "VK: {}",
-                j_str(e, "error_msg").unwrap_or("ошибка запроса")
-            );
+            let token = self.token().ok_or_else(|| anyhow::anyhow!("Нужен вход в VK"))?;
+            let mut full = params.to_vec();
+            full.push(("access_token", token));
+            full.push(("v", if web { WEB_VERSION } else { VERSION }.into()));
+            full.push(("lang", "ru".into()));
+            full.push(("https", "1".into()));
+            let r = self.raw(&format!("{host}{method}"), &full, true, web).await?;
+            if let Some(e) = r.get("error") {
+                let code = j_i64(e, "error_code").unwrap_or(0);
+                // Веб-токен истёк раньше срока — обновляем по кукам и повторяем запрос
+                if code == 5 && attempt == 0 && web && self.refresh_web().await.is_ok() {
+                    continue;
+                }
+                if code == 5 {
+                    anyhow::bail!("VK: вход устарел — войдите заново");
+                }
+                anyhow::bail!(
+                    "VK: {}",
+                    j_str(e, "error_msg").unwrap_or("ошибка запроса")
+                );
+            }
+            return r
+                .get("response")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("VK: пустой ответ"));
         }
-        r.get("response")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("VK: пустой ответ"))
+        anyhow::bail!("VK: вход устарел — войдите заново")
     }
 
     fn thumb(o: Option<&Value>, size: usize) -> Option<String> {
@@ -915,21 +962,61 @@ impl MusicService for VkService {
     fn resolve_best_source(&self, track: &Track, _for_download: bool) -> BoxFut<'_, anyhow::Result<AudioSource>> {
         let track = track.clone();
         Box::pin(async move {
+            let mut api_err: Option<anyhow::Error> = None;
             // Обновляем ссылку через audio.getById (ссылки VK CDN протухают через несколько часов / при смене IP)
             if self.is_logged() {
-                if let Ok(fresh) = self.get_tracks_by_media_ids(&[track.media_id.clone()]).await {
-                    if let Some(src) = fresh.into_iter().next().and_then(|t| t.sources.into_iter().next()) {
-                        if src.url.as_deref().map_or(false, |u| !u.is_empty()) {
-                            return Ok(src);
+                match self.get_tracks_by_media_ids(&[track.media_id.clone()]).await {
+                    Ok(fresh) => {
+                        if let Some(src) = fresh
+                            .into_iter()
+                            .next()
+                            .and_then(|t| t.sources.into_iter().next())
+                        {
+                            if src.url.as_deref().map_or(false, |u| !u.is_empty()) {
+                                return Ok(src);
+                            }
                         }
+                    }
+                    Err(e) => {
+                        api_err = Some(e);
                     }
                 }
             }
-            track
+            if let Some(src) = track
                 .sources
                 .first()
+                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Трек недоступен в VK"))
+            {
+                let auth_expired = api_err
+                    .as_ref()
+                    .map_or(false, |e| e.to_string().contains("войдите заново"));
+                if !auth_expired {
+                    return Ok(src);
+                }
+            }
+            if let Some(e) = api_err {
+                return Err(e);
+            }
+            anyhow::bail!("Трек недоступен в VK")
+        })
+    }
+
+    fn resolve_fallback_source(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
+        let track = track.clone();
+        Box::pin(async move {
+            if !self.is_logged() {
+                return Ok(None);
+            }
+            if self.is_web() {
+                let _ = self.refresh_web().await;
+            }
+            let fresh = self.get_tracks_by_media_ids(&[track.media_id.clone()]).await?;
+            Ok(fresh
+                .into_iter()
+                .next()
+                .and_then(|t| t.sources.into_iter().next())
+                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty())))
         })
     }
 }

@@ -9,8 +9,8 @@ VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$RUST
 VERSION="${VERSION:-1.0.12}"
 TARGET="x86_64-pc-windows-msvc"
 DIST_DIR="$REPO_DIR/dist"
-OUT_EXE="$DIST_DIR/Melos-${VERSION}-windows-x64.exe"
-OUT_ZIP="$DIST_DIR/Melos-${VERSION}-windows-x64.zip"
+OUT_EXE="$DIST_DIR/Melos-windows-x64.exe"
+OUT_ZIP="$DIST_DIR/Melos-windows-x64.zip"
 RAW_EXE="$RUST_DIR/target/${TARGET}/release/melos.exe"
 WORK_DIR="${HOME}/Library/Caches/melos-build/win-rust"
 

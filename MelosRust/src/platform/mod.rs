@@ -5,13 +5,14 @@ use crate::audio::player::PLAYER;
 use crate::core::model::Track;
 use crate::core::{now_ms, toast_error, toast_short, HTTP, RUNTIME, SETTINGS};
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,13 +20,25 @@ pub const REPO: &str = "ir00nman/melos";
 pub const RELEASES_PAGE: &str = "https://github.com/ir00nman/melos/releases";
 pub const LATEST_RELEASE_PAGE: &str = "https://github.com/ir00nman/melos/releases/latest";
 
+static RAISE_WINDOW_REQ: AtomicBool = AtomicBool::new(false);
+static QUIT_APP_REQ: AtomicBool = AtomicBool::new(false);
+
+pub fn take_raise_window_req() -> bool {
+    RAISE_WINDOW_REQ.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_quit_app_req() -> bool {
+    QUIT_APP_REQ.swap(false, Ordering::AcqRel)
+}
+
 pub fn open_url(url: &str) {
-    let _ = open::that(url);
+    // that_detached не блокирует UI-поток на Linux, если xdg-open держит процесс браузера
+    let _ = open::that_detached(url);
 }
 
 pub fn open_dir(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = open::that(dir);
+    let _ = open::that_detached(dir);
 }
 
 pub fn pick_folder(start: &Path) -> Option<PathBuf> {
@@ -36,10 +49,55 @@ pub fn pick_folder(start: &Path) -> Option<PathBuf> {
     dlg.pick_folder()
 }
 
-pub fn copy_to_clipboard(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_string());
+// На Linux X11/Wayland владелец буфера обмена живёт ровно пока жив объект Clipboard;
+// храним единый экземпляр на всё время работы приложения, чтобы скопированное не пропадало при выходе из функции.
+static CLIPBOARD: Lazy<Mutex<Option<arboard::Clipboard>>> = Lazy::new(|| Mutex::new(None));
+
+#[cfg(target_os = "linux")]
+fn copy_via_wl_copy(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
     }
+    let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+pub fn copy_to_clipboard(text: &str) {
+    let mut slot = CLIPBOARD.lock();
+    if slot.is_none() {
+        *slot = arboard::Clipboard::new().ok();
+    }
+    let ok = if let Some(ref mut cb) = *slot {
+        if cb.set_text(text.to_string()).is_ok() {
+            true
+        } else {
+            // После перезапуска X11/Wayland-сессии пересоздаём соединение один раз
+            *slot = arboard::Clipboard::new().ok();
+            slot.as_mut()
+                .is_some_and(|c| c.set_text(text.to_string()).is_ok())
+        }
+    } else {
+        false
+    };
+    drop(slot);
+    #[cfg(target_os = "linux")]
+    if !ok {
+        let _ = copy_via_wl_copy(text);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ok;
 }
 
 // ── GitHub Release Checker (проверяет последний релиз и открывает страницу релизов в браузере) ──
@@ -195,27 +253,59 @@ fn is_newer(tag: &str, cur: &str) -> bool {
 
 // ── OS Media Keys & Now Playing bridge (macOS MediaPlayer / Windows SMTC / Linux MPRIS) ──
 
+#[cfg(target_os = "linux")]
+fn has_session_dbus() -> bool {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("bus").exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mpris_bus_name() -> String {
+    // По спецификации MPRIS2 суффикс .instance<PID> позволяет запускать несколько экземпляров без конфликта имён D-Bus
+    format!("melos.instance{}", std::process::id())
+}
+
 pub struct MediaKeyBridge {
     controls: Option<MediaControls>,
     last_track_id: String,
     last_status: Option<DeckStatus>,
     last_pos_sync_ms: i64,
     last_synced_pos_ms: i64,
+    #[cfg(target_os = "linux")]
+    last_volume: i32,
 }
 
 impl MediaKeyBridge {
     pub fn new(hwnd: Option<*mut std::ffi::c_void>) -> Self {
+        let empty = || Self {
+            controls: None,
+            last_track_id: String::new(),
+            last_status: None,
+            last_pos_sync_ms: 0,
+            last_synced_pos_ms: -1,
+            #[cfg(target_os = "linux")]
+            last_volume: -1,
+        };
         if !SETTINGS.bool("mediakeys.enabled").unwrap_or(true) {
-            return Self {
-                controls: None,
-                last_track_id: String::new(),
-                last_status: None,
-                last_pos_sync_ms: 0,
-                last_synced_pos_ms: -1,
-            };
+            return empty();
         }
+        // На Linux без сессионного D-Bus zbus-поток souvlaki паникует (.unwrap() при panic="abort")
+        #[cfg(target_os = "linux")]
+        if !has_session_dbus() {
+            return empty();
+        }
+        #[cfg(target_os = "linux")]
+        let dbus_name_owned = linux_mpris_bus_name();
+        #[cfg(target_os = "linux")]
+        let dbus_name: &str = &dbus_name_owned;
+        #[cfg(not(target_os = "linux"))]
+        let dbus_name: &str = "melos";
         let cfg = PlatformConfig {
-            dbus_name: "melos",
+            dbus_name,
             display_name: "Melos",
             hwnd,
         };
@@ -243,6 +333,15 @@ impl MediaKeyBridge {
                         SeekDirection::Backward => -ms,
                     });
                 }
+                MediaControlEvent::SetVolume(vol) => {
+                    PLAYER.set_volume((vol.clamp(0.0, 1.0) * 100.0).round() as i32);
+                }
+                MediaControlEvent::Raise => {
+                    RAISE_WINDOW_REQ.store(true, Ordering::Release);
+                }
+                MediaControlEvent::Quit => {
+                    QUIT_APP_REQ.store(true, Ordering::Release);
+                }
                 _ => {}
             });
         }
@@ -252,6 +351,8 @@ impl MediaKeyBridge {
             last_status: None,
             last_pos_sync_ms: 0,
             last_synced_pos_ms: -1,
+            #[cfg(target_os = "linux")]
+            last_volume: -1,
         }
     }
 
@@ -325,6 +426,14 @@ impl MediaKeyBridge {
                 _ => MediaPlayback::Stopped,
             };
             let _ = mc.set_playback(pb);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let vol = PLAYER.volume().clamp(0, 100);
+            if vol != self.last_volume {
+                self.last_volume = vol;
+                let _ = mc.set_volume(vol as f64 / 100.0);
+            }
         }
     }
 }

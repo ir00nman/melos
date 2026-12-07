@@ -202,6 +202,8 @@ pub fn draw_sidebar(
     // Блокируем прокликивание пустых областей сайдбара сквозь него в Brain
     let _ = ui.interact(rect, Id::new("sidebar_bg"), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let snap_px = |v: f32| (v * ppp).round() / ppp;
     let expand_p = anim.expand_p;
     let label_alpha = ((expand_p - 0.18) / 0.82).clamp(0.0, 1.0) * chrome_alpha;
     let side_bg = mul_alpha(p.side_bg(), chrome_alpha);
@@ -235,7 +237,7 @@ pub fn draw_sidebar(
     } else {
         let cut_l = (rect.left() + 12.0).min(rect.right());
         let tab_r = 10.0_f32;
-        let ear_u8 = 12_u8;
+        let ear_u8 = 9_u8;
         let mut cur_y = rect.top();
         let mut prev_had_cut = false;
         for (cy0, cy1) in cuts {
@@ -389,7 +391,9 @@ pub fn draw_sidebar(
             dt,
             look.motion,
             active_idx.map(|i| list_top + i as f32 * step),
-            hovered_idx.map(|i| list_top + i as f32 * step),
+            hovered_idx
+                .filter(|&i| active_idx != Some(i))
+                .map(|i| list_top + i as f32 * step),
         );
 
         let pad_l = rect.left() + 12.0;
@@ -404,24 +408,26 @@ pub fn draw_sidebar(
             );
             let tint = with_alpha(
                 p.txt,
-                (if p.dark { 0.06 } else { 0.048 }) * anim.pinned_glide.hover_alpha * chrome_alpha,
+                (if p.dark { 0.042 } else { 0.045 }) * anim.pinned_glide.hover_alpha * chrome_alpha,
             );
             ui.painter()
                 .rect_filled(hr, CornerRadius::same(R_BTN as u8), tint);
         }
         if anim.pinned_glide.active_alpha > 0.005 {
+            let ty0 = snap_px(anim.pinned_glide.active_y);
+            let ty1 = snap_px(ty0 + item_h);
             if anim.pinned_glide.active_alpha > 0.92 {
-                anim.last_pin_cut = Some((anim.pinned_glide.active_y, anim.pinned_glide.active_y + item_h));
+                anim.last_pin_cut = Some((ty0, ty1));
             }
             let col = mul_alpha(p.card, anim.pinned_glide.active_alpha * chrome_alpha);
             paint_concave_tab_right(
                 ui.painter(),
                 pad_l,
                 right_x,
-                anim.pinned_glide.active_y,
-                anim.pinned_glide.active_y + item_h,
+                ty0,
+                ty1,
                 10.0,
-                12.0,
+                9.0,
                 col,
             );
         }
@@ -549,7 +555,9 @@ pub fn draw_sidebar(
                     active_y = Some(ry);
                 }
                 if resp.hovered() {
-                    hover_y = Some(ry);
+                    if !e.active {
+                        hover_y = Some(ry);
+                    }
                     hovered_pair = Some((gi, ei));
                 }
                 if resp.clicked() {
@@ -568,7 +576,7 @@ pub fn draw_sidebar(
             let exp_r = (r_x - 12.0).max(rail_r);
             let cur_r = rail_r + (exp_r - rail_r) * expand_p;
 
-            // 4a) Перетекающая подсветка наведения
+            // 4a) Перетекающая подсветка наведения (мягче активной вкладки, чтобы не сливалась с p.card)
             if anim.nav_glide.hover_alpha > 0.005 {
                 let hr = Rect::from_min_max(
                     Pos2::new(pad_l, base_y + anim.nav_glide.hover_y),
@@ -576,7 +584,7 @@ pub fn draw_sidebar(
                 );
                 let tint = with_alpha(
                     p.txt,
-                    (if p.dark { 0.06 } else { 0.048 }) * anim.nav_glide.hover_alpha * chrome_alpha,
+                    (if p.dark { 0.042 } else { 0.045 }) * anim.nav_glide.hover_alpha * chrome_alpha,
                 );
                 ui.painter()
                     .rect_filled(hr, CornerRadius::same(R_BTN as u8), tint);
@@ -584,8 +592,8 @@ pub fn draw_sidebar(
 
             // 4b) Активная вкладка: бесшовно вогнуто втекает в Stage (с точной альфой p.card в стеклянном режиме!)
             if anim.nav_glide.active_alpha > 0.005 {
-                let ty0 = base_y + anim.nav_glide.active_y;
-                let ty1 = ty0 + item_h;
+                let ty0 = snap_px(base_y + anim.nav_glide.active_y);
+                let ty1 = snap_px(ty0 + item_h);
                 if anim.nav_glide.active_alpha > 0.92 && ty1 > mid_rect.top() && ty0 < mid_rect.bottom() {
                     anim.last_nav_cut = Some((ty0.max(mid_rect.top()), ty1.min(mid_rect.bottom())));
                 }
@@ -597,7 +605,7 @@ pub fn draw_sidebar(
                     ty0,
                     ty1,
                     10.0,
-                    12.0,
+                    9.0,
                     col,
                 );
             }

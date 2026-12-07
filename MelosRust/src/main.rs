@@ -40,7 +40,14 @@ use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Ui, Vec2};
 
 #[cfg(windows)]
-fn sync_windows_chrome(hwnd: usize, dark: bool, bg: Color32, txt: Color32, dark_changed: bool) {
+fn sync_windows_chrome(
+    hwnd: usize,
+    dark: bool,
+    bg: Color32,
+    bd: Color32,
+    txt: Color32,
+    dark_changed: bool,
+) {
     if hwnd == 0 {
         return;
     }
@@ -68,8 +75,10 @@ fn sync_windows_chrome(hwnd: usize, dark: bool, bg: Color32, txt: Color32, dark_
 
     let dark_val: u32 = if dark { 1 } else { 0 };
     let [br, bg_c, bb, _] = to_straight_srgba(bg);
+    let [dr, dg, db, _] = to_straight_srgba(bd);
     let [tr, tg, tb, _] = to_straight_srgba(txt);
     let caption_colorref: u32 = (br as u32) | ((bg_c as u32) << 8) | ((bb as u32) << 16);
+    let border_colorref: u32 = (dr as u32) | ((dg as u32) << 8) | ((db as u32) << 16);
     let text_colorref: u32 = (tr as u32) | ((tg as u32) << 8) | ((tb as u32) << 16);
 
     unsafe {
@@ -80,10 +89,10 @@ fn sync_windows_chrome(hwnd: usize, dark: bool, bg: Color32, txt: Color32, dark_
                 let _ = DwmSetWindowAttribute(hwnd as isize, 19, &dark_val, 4);
             }
         }
-        // Windows 11+: exact titlebar, text and border colors matching Melos p.bg (including cover tint)
+        // Windows 11+: точный цвет заголовка p.bg и тонкая рамка p.bd, чтобы окно не сливалось с тёмным фоном
         let hr_cap = DwmSetWindowAttribute(hwnd as isize, 35, &caption_colorref, 4);
         let _ = DwmSetWindowAttribute(hwnd as isize, 36, &text_colorref, 4);
-        let _ = DwmSetWindowAttribute(hwnd as isize, 34, &caption_colorref, 4);
+        let _ = DwmSetWindowAttribute(hwnd as isize, 34, &border_colorref, 4);
         if dark_changed && hr_cap != 0 {
             // Windows 10 fallback: force non-client titlebar repaint on theme toggle
             const SWP_NOSIZE: u32 = 0x0001;
@@ -105,7 +114,15 @@ fn sync_windows_chrome(hwnd: usize, dark: bool, bg: Color32, txt: Color32, dark_
 }
 
 #[cfg(not(windows))]
-fn sync_windows_chrome(_hwnd: usize, _dark: bool, _bg: Color32, _txt: Color32, _dark_changed: bool) {}
+fn sync_windows_chrome(
+    _hwnd: usize,
+    _dark: bool,
+    _bg: Color32,
+    _bd: Color32,
+    _txt: Color32,
+    _dark_changed: bool,
+) {
+}
 
 struct MelosApp {
     look: Look,
@@ -133,7 +150,7 @@ struct MelosApp {
     last_track_id: String,
     last_cover_url: String,
     last_window_dark: Option<bool>,
-    last_win_chrome: Option<(bool, [u8; 3], [u8; 3])>,
+    last_win_chrome: Option<(bool, [u8; 3], [u8; 3], [u8; 3])>,
     last_bg: Color32,
     last_compact: bool,
     last_win_size: Vec2,
@@ -183,6 +200,11 @@ impl MelosApp {
         } else {
             Color32::WHITE
         };
+        let initial_bd = if initial_dark {
+            Color32::from_rgb(0x2B, 0x2B, 0x2B)
+        } else {
+            Color32::from_rgb(0xD4, 0xD4, 0xD4)
+        };
         let initial_txt = if initial_dark {
             Color32::from_rgb(0xF7, 0xF7, 0xF7)
         } else {
@@ -193,7 +215,7 @@ impl MelosApp {
         } else {
             egui::Theme::Light
         });
-        sync_windows_chrome(win_hwnd, initial_dark, initial_bg, initial_txt, true);
+        sync_windows_chrome(win_hwnd, initial_dark, initial_bg, initial_bd, initial_txt, true);
 
         let media_keys = MediaKeyBridge::new(hwnd);
 
@@ -291,6 +313,36 @@ impl MelosApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, compact: bool, show_side_inline: bool) {
         let text_focused = ctx.wants_keyboard_input();
 
+        // Ctrl+Q — выход (стандарт Linux/GTK/Qt; на macOS Cmd+Q обрабатывает AppKit)
+        #[cfg(not(target_os = "macos"))]
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // F11 — полноэкранный режим окна (стандарт Linux/Windows)
+        #[cfg(not(target_os = "macos"))]
+        if !text_focused && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F11)) {
+            let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+            return;
+        }
+
+        // Ctrl+, / ⌘, — Настройки
+        if !compact
+            && !self.nav.palette_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma))
+        {
+            self.nav.login_for = None;
+            self.nav.sheet = if self.nav.sheet == Some(Sheet::Settings) {
+                None
+            } else {
+                Some(Sheet::Settings)
+            };
+            self.imm.wake(true);
+            return;
+        }
+
         // ⌘K / Ctrl+K — быстрая палитра команд
         if !compact && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             self.nav.palette_open = !self.nav.palette_open;
@@ -348,17 +400,19 @@ impl MelosApp {
             return;
         }
 
-        // Назад / вперёд (⌘[ / ⌘] или Alt+Left / Alt+Right; не перехватываем Alt+Стрелки в текстовых полях macOS)
+        // Назад / вперёд (⌘[ / ⌘], Alt+Left / Alt+Right и боковые кнопки мыши Extra1/Extra2)
         let allow_nav_keys = !self.nav.palette_open && self.nav.sheet.is_none();
         let go_back = allow_nav_keys
             && ctx.input(|i| {
                 (i.modifiers.command && i.key_pressed(Key::OpenBracket))
                     || (!text_focused && i.modifiers.alt && i.key_pressed(Key::ArrowLeft))
+                    || i.pointer.button_pressed(egui::PointerButton::Extra1)
             });
         let go_fwd = allow_nav_keys
             && ctx.input(|i| {
                 (i.modifiers.command && i.key_pressed(Key::CloseBracket))
                     || (!text_focused && i.modifiers.alt && i.key_pressed(Key::ArrowRight))
+                    || i.pointer.button_pressed(egui::PointerButton::Extra2)
             });
         if go_back && self.nav.can_back() {
             self.nav.back();
@@ -786,6 +840,16 @@ impl eframe::App for MelosApp {
             .clamp(0.001, 0.08);
         self.last_frame_at = now_inst;
 
+        // Запросы от MPRIS2 / системного медиаплеера (Raise / Quit)
+        if crate::platform::take_quit_app_req() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if crate::platform::take_raise_window_req() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         // Автопроверка обновлений через 5 с после запуска
         if !self.update_checked && now - self.started_at > 5000 {
             self.update_checked = true;
@@ -814,11 +878,12 @@ impl eframe::App for MelosApp {
         apply_egui_style(ctx, &p);
 
         let [br, bg_c, bb, _] = to_straight_srgba(p.bg);
+        let [dr, dg, db, _] = to_straight_srgba(p.bd);
         let [tr, tg, tb, _] = to_straight_srgba(p.txt);
-        let chrome_key = (p.dark, [br, bg_c, bb], [tr, tg, tb]);
+        let chrome_key = (p.dark, [br, bg_c, bb], [dr, dg, db], [tr, tg, tb]);
         if self.last_win_chrome != Some(chrome_key) {
             self.last_win_chrome = Some(chrome_key);
-            sync_windows_chrome(self.win_hwnd, p.dark, p.bg, p.txt, dark_changed);
+            sync_windows_chrome(self.win_hwnd, p.dark, p.bg, p.bd, p.txt, dark_changed);
         }
 
         let win_rect = ctx.screen_rect();
@@ -1541,6 +1606,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Melos")
+        .with_app_id("melos")
         .with_inner_size([saved_w, saved_h])
         .with_min_inner_size([260.0, 180.0]);
     #[cfg(not(target_os = "macos"))]
@@ -1556,11 +1622,11 @@ fn main() -> eframe::Result<()> {
             .with_title_shown(false);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let wgpu_setup = {
         let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
-        // На Windows отдаём приоритет DX12 и форматам Bgra8Unorm/Rgba8Unorm (gamma framebuffer),
-        // чтобы альфа-смешивание стеклянных карточек, свечений и фонов совпадало 1-в-1 с Metal на macOS.
+        // На Windows (DX12 → Vulkan → GL) и Linux (Vulkan → GL) отдаём приоритет форматам Bgra8Unorm/Rgba8Unorm
+        // (gamma framebuffer), чтобы альфа-смешивание стеклянных карточек, свечений и фонов совпадало 1-в-1 с Metal на macOS.
         setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
             adapters
                 .iter()
@@ -1583,20 +1649,28 @@ fn main() -> eframe::Result<()> {
                         wgpu::DeviceType::Other => 3,
                         wgpu::DeviceType::Cpu => 4,
                     };
-                    let backend_rank = match info.backend {
-                        wgpu::Backend::Dx12 => 0u8,
-                        wgpu::Backend::Vulkan => 1,
-                        wgpu::Backend::Gl => 2,
-                        _ => 3,
+                    let backend_rank = if cfg!(target_os = "windows") {
+                        match info.backend {
+                            wgpu::Backend::Dx12 => 0u8,
+                            wgpu::Backend::Vulkan => 1,
+                            wgpu::Backend::Gl => 2,
+                            _ => 3,
+                        }
+                    } else {
+                        match info.backend {
+                            wgpu::Backend::Vulkan => 0u8,
+                            wgpu::Backend::Gl => 1,
+                            _ => 2,
+                        }
                     };
                     (fb_rank, dev_rank, backend_rank)
                 })
                 .cloned()
-                .ok_or_else(|| "No compatible Windows GPU adapter found".to_string())
+                .ok_or_else(|| "No compatible GPU adapter found".to_string())
         }));
         egui_wgpu::WgpuSetup::CreateNew(setup)
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let wgpu_setup = egui_wgpu::WgpuSetup::default();
 
     let options = eframe::NativeOptions {

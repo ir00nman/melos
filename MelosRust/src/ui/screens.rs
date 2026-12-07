@@ -1054,7 +1054,7 @@ impl ScreensState {
                                             ui.painter(),
                                             hr.center(),
                                             13.0,
-                                            Ic::Queue,
+                                            Ic::Grip,
                                             if is_dragged {
                                                 p.acc
                                             } else {
@@ -2277,7 +2277,7 @@ impl ScreensState {
                                                 ui.painter(),
                                                 hr.center(),
                                                 13.0,
-                                                Ic::Queue,
+                                                Ic::Grip,
                                                 if is_dragged {
                                                     p.acc
                                                 } else {

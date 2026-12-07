@@ -100,19 +100,47 @@ impl YandexService {
 
     async fn api_get(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
         let tok = self.token();
-        let resp = HTTP
-            .get(format!("{API}{path}"))
-            .headers(self.req_headers(tok.as_deref()))
-            .query(params)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Яндекс HTTP {}", resp.status().as_u16());
+        let url = format!("{API}{path}");
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let res = HTTP
+                .get(&url)
+                .headers(self.req_headers(tok.as_deref()))
+                .query(params)
+                .send()
+                .await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let val: Value = resp.json().await?;
+                        return val
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"));
+                    }
+                    let code = status.as_u16();
+                    if attempt == 0 && (code == 429 || code >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    if code == 401 {
+                        anyhow::bail!("Яндекс: токен устарел — войдите заново");
+                    }
+                    anyhow::bail!("Яндекс HTTP {code}");
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+            }
         }
-        let val: Value = resp.json().await?;
-        val.get("result")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"))
+        Err(last_err
+            .map(Into::into)
+            .unwrap_or_else(|| anyhow::anyhow!("Ошибка запроса Яндекса")))
     }
 
     async fn api_post_form(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
@@ -352,6 +380,7 @@ impl YandexService {
     }
 
     async fn file_info(&self, track: &Track) -> Option<AudioSource> {
+        let tok = self.token()?;
         let ts = now_sec().to_string();
         let quality = "lossless";
         let codecs_join: String = FILE_INFO_CODECS.join("");
@@ -361,8 +390,7 @@ impl YandexService {
         let mut sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
         sign.pop();
 
-        let tok = self.token();
-        let mut hdrs = self.req_headers(tok.as_deref());
+        let mut hdrs = self.req_headers(Some(&tok));
         hdrs.insert("X-Yandex-Music-Client", FILE_INFO_CLIENT.parse().unwrap());
 
         let resp = HTTP
@@ -385,7 +413,14 @@ impl YandexService {
         let val: Value = resp.json().await.ok()?;
         let info = val.get("result")?.get("downloadInfo")?;
         let url = j_str(info, "url")
-            .or_else(|| info.get("urls")?.as_array()?.first()?.as_str())?
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                info.get("urls")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .find(|s| !s.trim().is_empty())
+            })?
             .to_string();
         let codec = j_str(info, "codec").unwrap_or("");
         let ext = if codec.ends_with("-mp4") {
@@ -409,27 +444,65 @@ impl YandexService {
         let r = self
             .api_get(&format!("/tracks/{}/download-info", track.id), &[])
             .await?;
-        let mp3s: Vec<&Value> = j_objs(Some(&r))
-            .into_iter()
+        let all = j_objs(Some(&r));
+        let non_preview: Vec<&Value> = all
+            .iter()
+            .copied()
+            .filter(|o| !j_bool(o, "preview"))
+            .collect();
+        let pool = if non_preview.is_empty() { all } else { non_preview };
+        let mp3s: Vec<&Value> = pool
+            .iter()
+            .copied()
             .filter(|o| j_str(o, "codec") == Some("mp3"))
             .collect();
-        let pick = mp3s
+        let candidates = if mp3s.is_empty() { pool } else { mp3s };
+        let pick = candidates
             .iter()
             .filter(|o| j_i64(o, "bitrateInKbps").unwrap_or(0) as u32 <= max_kbps)
             .max_by_key(|o| j_i64(o, "bitrateInKbps").unwrap_or(0))
-            .or_else(|| mp3s.iter().max_by_key(|o| j_i64(o, "bitrateInKbps").unwrap_or(0)))
+            .or_else(|| candidates.iter().max_by_key(|o| j_i64(o, "bitrateInKbps").unwrap_or(0)))
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Трек недоступен"))?;
         let info_url = j_str(pick, "downloadInfoUrl")
+            .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("Нет downloadInfoUrl"))?;
         let tok = self.token();
-        let xml = HTTP
-            .get(info_url)
-            .headers(self.req_headers(tok.as_deref()))
-            .send()
-            .await?
-            .text()
-            .await?;
+        let mut xml_opt = None;
+        let mut xml_err = None;
+        for attempt in 0..2 {
+            match HTTP
+                .get(info_url)
+                .headers(self.req_headers(tok.as_deref()))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    xml_opt = Some(resp.text().await?);
+                    break;
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    xml_err = Some(anyhow::anyhow!("Яндекс download-info HTTP {code}"));
+                    if attempt == 0 && (code == 429 || code >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    xml_err = Some(e.into());
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+            }
+        }
+        let xml = match xml_opt {
+            Some(x) => x,
+            None => return Err(xml_err.unwrap_or_else(|| anyhow::anyhow!("Ошибка download-info"))),
+        };
         let tag = |name: &str| -> anyhow::Result<String> {
             let re = Regex::new(&format!("<{name}>([^<]*)</{name}>"))?;
             re.captures(&xml)
@@ -445,10 +518,12 @@ impl YandexService {
         md5.update(format!("{DOWNLOAD_SALT}{trimmed_path}{s}").as_bytes());
         let sign = hex::encode(md5.finalize());
         let kbps = j_i64(pick, "bitrateInKbps").unwrap_or(192) as u32;
+        let codec = j_str(pick, "codec").unwrap_or("mp3");
+        let ext = if codec.contains("aac") { "aac" } else { "mp3" };
         Ok(AudioSource::new(
-            format!("mp3-{kbps}"),
+            format!("{ext}-{kbps}"),
             Some(format!("https://{host}/get-mp3/{sign}/{ts}{path}")),
-            "mp3",
+            ext,
             kbps,
             StreamContainer::Progressive,
         ))
@@ -1178,6 +1253,14 @@ impl MusicService for YandexService {
                 }
             }
             self.mp3_download_url(&track, max_kbps.min(320)).await
+        })
+    }
+
+    fn resolve_fallback_source(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
+        let track = track.clone();
+        Box::pin(async move {
+            // При ошибке lossless/flac-mp4 в VLC/Symphonia переключаемся на надёжный MP3
+            Ok(Some(self.mp3_download_url(&track, 320).await?))
         })
     }
 

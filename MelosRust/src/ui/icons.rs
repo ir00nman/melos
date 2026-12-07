@@ -52,6 +52,7 @@ pub enum Ic {
     MelosLogo,
     ArrowUpTop,
     ArrowDownBottom,
+    Grip,
 }
 
 pub struct IconAtlas {
@@ -489,6 +490,9 @@ fn icon_svg(id: Ic) -> String {
         Ic::Sidebar => linear_svg(&["M5.5 4.5h13a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z", "M9.5 4.5v15"]),
         Ic::ArrowUpTop => linear_svg(&["M12 19V5", "M6.5 10.5L12 5L17.5 10.5"]),
         Ic::ArrowDownBottom => linear_svg(&["M12 5v14", "M6.5 13.5L12 19L17.5 13.5"]),
+        Ic::Grip => linear_svg(&[
+            "F:M9 5.5a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7zM15 5.5a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7zM9 10.65a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7zM15 10.65a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7zM9 15.8a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7zM15 15.8a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 1 0 0-2.7z",
+        ]),
     }
 }
 

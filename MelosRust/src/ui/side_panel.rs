@@ -12,6 +12,11 @@ use crate::ui::theme::{font_medium, lerp_c, mul_alpha, with_alpha, Look, Palette
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use std::sync::Arc;
 
+enum PlainLyricRow {
+    Gap(f32),
+    Line(Arc<egui::Galley>, f32),
+}
+
 pub struct SidePanelState {
     pub queue_filter: String,
     pub dragging_idx: Option<usize>,
@@ -28,6 +33,8 @@ pub struct SidePanelState {
     pub lyric_manual_until: i64,
     lyric_cache_key: (String, i32, i32),
     lyric_galleys: Vec<(Arc<egui::Galley>, f32)>,
+    plain_cache_key: (String, i32, i32),
+    plain_rows: Vec<PlainLyricRow>,
     pub last_side_tab: SideTab,
     pub last_queue_idx: isize,
 }
@@ -50,6 +57,8 @@ impl SidePanelState {
             lyric_manual_until: 0,
             lyric_cache_key: (String::new(), 0, 0),
             lyric_galleys: Vec::new(),
+            plain_cache_key: (String::new(), 0, 0),
+            plain_rows: Vec::new(),
             last_side_tab: SideTab::Queue,
             last_queue_idx: -1,
         }
@@ -75,6 +84,8 @@ impl SidePanelState {
         self.lyric_manual_until = 0;
         self.lyric_cache_key.0.clear();
         self.lyric_galleys.clear();
+        self.plain_cache_key.0.clear();
+        self.plain_rows.clear();
     }
 }
 
@@ -253,8 +264,9 @@ fn draw_lyrics_tab(
 
         // Постоянный шрифт и кэш вёрстки для всех строк — рамки, ширина и переносы строк никогда не прыгают
         let avail_w = viewport_rect.width().max(80.0);
-        let wrap_w = (avail_w - 16.0).max(60.0);
-        let ppp = ui.ctx().pixels_per_point();
+        let wrap_w = (avail_w - 32.0).max(60.0);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let snap_px = |v: f32| (v * ppp).round() / ppp;
         let cache_key = (
             lyrics.media_id.clone(),
             wrap_w.round() as i32,
@@ -266,20 +278,24 @@ fn draw_lyrics_tab(
             st.lyric_galleys = lines
                 .iter()
                 .map(|line| {
-                    let txt = if line.text.trim().is_empty() {
-                        "♪"
-                    } else {
-                        line.text.as_str()
-                    };
-                    let mut job = egui::text::LayoutJob::simple(
-                        txt.to_string(),
-                        font.clone(),
-                        Color32::PLACEHOLDER,
-                        wrap_w,
-                    );
+                    let trimmed = line.text.trim();
+                    let is_pause = trimmed.is_empty();
+                    let txt = if is_pause { "♪" } else { trimmed };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = wrap_w;
                     job.halign = egui::Align::Center;
+                    job.append(
+                        txt,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            line_height: Some(23.0),
+                            color: Color32::PLACEHOLDER,
+                            ..Default::default()
+                        },
+                    );
                     let g = ui.painter().layout_job(job);
-                    let row_h = g.size().y + 12.0;
+                    let row_h = g.size().y + if is_pause { 12.0 } else { 16.0 };
                     (g, row_h)
                 })
                 .collect();
@@ -333,6 +349,10 @@ fn draw_lyrics_tab(
             ui.add_space(32.0);
             let row_w = ui.available_width();
             for (i, (line, (galley, row_h))) in lines.iter().zip(st.lyric_galleys.iter()).enumerate() {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, *row_h), Sense::click());
+                if r.bottom() < viewport_rect.top() - 4.0 || r.top() > viewport_rect.bottom() + 4.0 {
+                    continue;
+                }
                 let dist = i as f32 - st.lyric_focus;
                 let ad = dist.abs();
                 let focus = smooth01(1.0 - ad);
@@ -341,21 +361,23 @@ fn draw_lyrics_tab(
                 } else {
                     (0.54 - 0.07 * (ad - 1.0).max(0.0)).clamp(0.22, 0.54)
                 };
+                let top_k = ((r.bottom() - viewport_rect.top()) / 28.0).clamp(0.0, 1.0);
+                let bot_k = ((viewport_rect.bottom() - r.top()) / 28.0).clamp(0.0, 1.0);
+                let edge_k = smooth01(top_k.min(bot_k));
                 let muted_col = with_alpha(p.muted, dim_alpha);
-                let col = lerp_c(muted_col, p.acc, focus);
+                let col = mul_alpha(lerp_c(muted_col, p.acc, focus), edge_k);
 
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, *row_h), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.hovered() && focus < 0.5 {
                     ui.painter().rect_filled(
-                        r,
+                        r.shrink2(Vec2::new(6.0, 2.0)),
                         CornerRadius::same(R_SM as u8),
-                        with_alpha(p.txt, 0.045),
+                        with_alpha(p.txt, 0.045 * edge_k),
                     );
                 }
                 let pos = Pos2::new(
-                    r.center().x - galley.rect.center().x,
-                    r.center().y - galley.rect.center().y,
+                    snap_px(r.center().x - galley.rect.center().x),
+                    snap_px(r.center().y - galley.rect.center().y),
                 );
                 ui.painter()
                     .galley_with_override_text_color(pos, Arc::clone(galley), col);
@@ -374,22 +396,90 @@ fn draw_lyrics_tab(
             st.lyric_scroll_init = true;
         }
     } else {
+        let viewport_rect = ui.available_rect_before_wrap();
+        let avail_w = viewport_rect.width().max(80.0);
+        let wrap_w = (avail_w - 32.0).max(60.0);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let snap_px = |v: f32| (v * ppp).round() / ppp;
+        let cache_key = (
+            lyrics.media_id.clone(),
+            wrap_w.round() as i32,
+            (ppp * 100.0).round() as i32,
+        );
+        if st.plain_cache_key != cache_key || st.plain_rows.is_empty() {
+            st.plain_cache_key = cache_key;
+            let font = FontId::new(14.5, font_medium());
+            let mut rows = Vec::new();
+            let mut prev_gap = true;
+            for raw in l.plain.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+                let txt = raw.trim();
+                if txt.is_empty() {
+                    if !prev_gap {
+                        rows.push(PlainLyricRow::Gap(14.0));
+                        prev_gap = true;
+                    }
+                    continue;
+                }
+                prev_gap = false;
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = wrap_w;
+                job.halign = egui::Align::Center;
+                job.append(
+                    txt,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        line_height: Some(22.0),
+                        color: Color32::PLACEHOLDER,
+                        ..Default::default()
+                    },
+                );
+                let g = ui.painter().layout_job(job);
+                let row_h = g.size().y + 6.0;
+                rows.push(PlainLyricRow::Line(g, row_h));
+            }
+            while matches!(rows.last(), Some(PlainLyricRow::Gap(_))) {
+                rows.pop();
+            }
+            st.plain_rows = rows;
+        }
+
         ScrollArea::vertical()
             .id_salt("side_lyrics_plain")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&l.plain)
-                                .font(FontId::new(14.0, font_medium()))
-                                .color(p.txt),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.add_space(32.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(20.0);
+                let row_w = ui.available_width();
+                for item in &st.plain_rows {
+                    match item {
+                        PlainLyricRow::Gap(h) => ui.add_space(*h),
+                        PlainLyricRow::Line(galley, row_h) => {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(row_w, *row_h),
+                                Sense::hover(),
+                            );
+                            if r.bottom() < viewport_rect.top() - 4.0
+                                || r.top() > viewport_rect.bottom() + 4.0
+                            {
+                                continue;
+                            }
+                            let top_k =
+                                ((r.bottom() - viewport_rect.top()) / 24.0).clamp(0.0, 1.0);
+                            let bot_k =
+                                ((viewport_rect.bottom() - r.top()) / 24.0).clamp(0.0, 1.0);
+                            let edge_k = smooth01(top_k.min(bot_k));
+                            let col = with_alpha(p.txt, 0.90 * edge_k);
+                            let pos = Pos2::new(
+                                snap_px(r.center().x - galley.rect.center().x),
+                                snap_px(r.center().y - galley.rect.center().y),
+                            );
+                            ui.painter()
+                                .galley_with_override_text_color(pos, Arc::clone(galley), col);
+                        }
+                    }
+                }
+                ui.add_space(40.0);
             });
     }
 }
@@ -535,7 +625,7 @@ fn draw_queue_tab(
                             ui.painter(),
                             hr.center(),
                             13.0,
-                            Ic::Queue,
+                            Ic::Grip,
                             if is_dragged {
                                 p.acc
                             } else {

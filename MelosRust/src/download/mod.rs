@@ -280,18 +280,26 @@ pub static DOWNLOADS: Lazy<Downloads> = Lazy::new(|| Downloads {
 });
 
 fn clean_filename(s: &str) -> String {
-    let mut base: String = s
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20
-            {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(120)
-        .collect();
+    let mut base = String::new();
+    let mut chars = 0usize;
+    for ch in s.chars() {
+        if chars >= 120 {
+            break;
+        }
+        let safe = if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || (ch as u32) < 0x20
+        {
+            '_'
+        } else {
+            ch
+        };
+        // Linux ext4/btrfs/tmpfs ограничивают имя файла 255 байтами (NAME_MAX); оставляем запас под суффиксы (2).flac.part
+        if base.len() + safe.len_utf8() > 180 {
+            break;
+        }
+        base.push(safe);
+        chars += 1;
+    }
     base = base.trim().trim_end_matches('.').to_string();
     if base.is_empty() {
         base = "_".into();
@@ -602,10 +610,11 @@ async fn fetch_track(track: &Track, folder: &Path) -> anyhow::Result<PathBuf> {
     let raw_tmp = folder.join(format!(".melos-dl-{}-{seq}.part", std::process::id()));
     let unwrap_tmp = folder.join(format!(".melos-dl-{}-{seq}.unwrap", std::process::id()));
 
+    let dl_ua = src.user_agent.clone();
     let download_res: anyhow::Result<()> = async {
         if is_hls {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let audio = crate::audio::engine::fetch_hls_audio(&url, &cancel).await?;
+            let audio = crate::audio::engine::fetch_hls_audio(&url, dl_ua.as_deref(), &cancel).await?;
             if audio.is_empty() {
                 anyhow::bail!("Пустой HLS-поток");
             }
@@ -615,11 +624,13 @@ async fn fetch_track(track: &Track, folder: &Path) -> anyhow::Result<PathBuf> {
                 let p = u.to_file_path().map_err(|_| anyhow::anyhow!("bad file url"))?;
                 tokio::fs::copy(p, &raw_tmp).await?;
             } else {
-                let resp = HTTP
+                let mut req = HTTP
                     .get(&url)
-                    .timeout(std::time::Duration::from_secs(600))
-                    .send()
-                    .await?;
+                    .timeout(std::time::Duration::from_secs(600));
+                if let Some(ref ua) = dl_ua {
+                    req = req.header("User-Agent", ua);
+                }
+                let resp = req.send().await?;
                 if !resp.status().is_success() {
                     anyhow::bail!("HTTP {}", resp.status().as_u16());
                 }
@@ -879,5 +890,18 @@ mod tests {
         fs::write(&p, b"not a valid audio file at all").unwrap();
         assert!(!verify_audio_playable(&p));
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn clean_filename_respects_linux_utf8_byte_limit() {
+        let cyrillic = "ОченьДлинноеНазваниеТрекаНаКириллицеДляПроверкиОграниченияИмениФайла".repeat(4);
+        let cleaned = clean_filename(&cyrillic);
+        assert!(cleaned.len() <= 180, "UTF-8 byte length {} exceeds 180", cleaned.len());
+        assert!(!cleaned.is_empty());
+
+        let cjk = "日本語の長いトラックタイトルテスト".repeat(12);
+        let cleaned_cjk = clean_filename(&cjk);
+        assert!(cleaned_cjk.len() <= 180, "UTF-8 byte length {} exceeds 180", cleaned_cjk.len());
+        assert!(!cleaned_cjk.is_empty());
     }
 }

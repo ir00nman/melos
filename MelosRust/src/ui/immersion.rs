@@ -836,7 +836,7 @@ impl ImmersionFxState {
         }
 
         let box_w = (win_rect.width() * 0.42).min(560.0);
-        let box_h = 396.0_f32.min(win_rect.height() - 60.0);
+        let box_h = 420.0_f32.min(win_rect.height() - 64.0);
         let shift_x = (1.0 - eased) * 24.0;
         let area = Rect::from_min_size(
             Pos2::new(
@@ -845,10 +845,11 @@ impl ImmersionFxState {
             ),
             Vec2::new(box_w, box_h),
         );
-        let text_left = area.left() + 10.0;
-        let max_text_w = (area.width() - 48.0).max(80.0);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let snap_px = |v: f32| (v * ppp).round() / ppp;
+        let text_left = snap_px(area.left() + 16.0);
+        let max_text_w = (area.width() - 44.0).max(80.0);
 
-        let ppp = ui.ctx().pixels_per_point();
         let cache_key = (
             lyrics.media_id.clone(),
             max_text_w.round() as i32,
@@ -864,7 +865,7 @@ impl ImmersionFxState {
                     .map(|(_, line)| {
                         let mut job = egui::text::LayoutJob::default();
                         job.wrap.max_width = max_text_w;
-                        job.wrap.max_rows = 2;
+                        job.wrap.max_rows = 3;
                         job.wrap.overflow_character = Some('…');
                         job.append(
                             line,
@@ -948,8 +949,8 @@ impl ImmersionFxState {
         for (k, &(idx, start_ms, base_alpha, base_h)) in items.iter().enumerate() {
             let galley = &self.lyrics_galleys[idx];
             let center_y = mid_y + (centers[k] - focal_y);
-            let top_y = center_y - base_h * 0.5;
-            let bot_y = center_y + base_h * 0.5;
+            let top_y = snap_px(center_y - base_h * 0.5);
+            let bot_y = top_y + base_h;
 
             let top_k = ((bot_y - area.top()) / edge_fade_px).clamp(0.0, 1.0);
             let bot_k = ((area.bottom() - top_y) / edge_fade_px).clamp(0.0, 1.0);

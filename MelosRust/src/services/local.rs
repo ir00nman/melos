@@ -214,17 +214,7 @@ impl LocalService {
                 .or_else(|| {
                     dir_covers
                         .entry(parent_str.clone())
-                        .or_insert_with(|| {
-                            p.parent().and_then(|dir| {
-                                for name in ["cover.jpg", "folder.jpg", "cover.png", "front.jpg"] {
-                                    let c = dir.join(name);
-                                    if c.is_file() {
-                                        return url::Url::from_file_path(&c).ok().map(|u| u.to_string());
-                                    }
-                                }
-                                None
-                            })
-                        })
+                        .or_insert_with(|| p.parent().and_then(find_dir_cover))
                         .clone()
                 });
 
@@ -589,5 +579,57 @@ impl MusicService for LocalService {
             }
             Ok(None)
         })
+    }
+}
+
+/// Поиск обложки папки без учёта регистра (критично для регистрозависимых ФС Linux ext4/btrfs/xfs).
+fn find_dir_cover(dir: &Path) -> Option<String> {
+    const PRIORITY: &[&str] = &[
+        "cover.jpg",
+        "cover.jpeg",
+        "cover.png",
+        "folder.jpg",
+        "folder.jpeg",
+        "folder.png",
+        "front.jpg",
+        "front.png",
+        "album.jpg",
+        "album.png",
+    ];
+    let mut best: Option<(usize, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if let Some(rank) = PRIORITY.iter().position(|&c| c == lower) {
+            if best.as_ref().map_or(true, |(cur, _)| rank < *cur) {
+                best = Some((rank, p));
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    best.and_then(|(_, p)| url::Url::from_file_path(&p).ok().map(|u| u.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_dir_cover_matches_mixed_case_and_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = dir.path().join("FRONT.PNG");
+        fs::write(&front, b"png").unwrap();
+        let found = find_dir_cover(dir.path()).expect("should match FRONT.PNG");
+        assert!(found.ends_with("FRONT.PNG"));
+
+        let cover = dir.path().join("Cover.JPG");
+        fs::write(&cover, b"jpg").unwrap();
+        let found2 = find_dir_cover(dir.path()).expect("Cover.JPG should outrank FRONT.PNG");
+        assert!(found2.ends_with("Cover.JPG"));
     }
 }

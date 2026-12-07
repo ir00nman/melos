@@ -1,6 +1,6 @@
 [package]
 name = "melos"
-version = "1.0.14"
+version = "1.0.15"
 edition = "2021"
 description = "Melos — native Rust music player"
 
@@ -9,8 +9,8 @@ name = "melos"
 path = "src/main.rs"
 
 [dependencies]
-# GUI + GPU rendering (Metal on macOS, DX12/Vulkan on Windows)
-eframe = { version = "0.31", default-features = false, features = ["wgpu"] }
+# GUI + GPU rendering (Metal on macOS, DX12/Vulkan on Windows, Vulkan/GLES on Linux)
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "wayland", "x11"] }
 egui = "0.31"
 egui-wgpu = "0.31"
 wgpu = "24"
@@ -62,10 +62,15 @@ thiserror = "2"
 rfd = "0.15"
 open = "5"
 arboard = "3"
-souvlaki = "0.8"
+souvlaki = { version = "0.8", default-features = false, features = ["use_zbus"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Динамическая загрузка Wayland (работает и на чистом X11) + Adwaita CSD на GNOME Wayland
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+arboard = { version = "3", features = ["wayland-data-control"] }
 
 [profile.release]
 opt-level = 3

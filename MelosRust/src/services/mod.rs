@@ -117,6 +117,10 @@ pub trait MusicService: Send + Sync {
         Box::pin(async {})
     }
     fn resolve_best_source(&self, track: &Track, for_download: bool) -> BoxFut<'_, anyhow::Result<AudioSource>>;
+    /// Запасной источник при ошибке воспроизведения основного потока (напр. MP3 вместо FLAC-MP4 или bridge вместо прямого YTM).
+    fn resolve_fallback_source(&self, _track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn get_lyrics(&self, _track: &Track) -> BoxFut<'_, anyhow::Result<Option<Lyrics>>> {
         Box::pin(async { Ok(None) })
     }

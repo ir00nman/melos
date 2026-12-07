@@ -105,8 +105,8 @@ pub async fn login(start_url: &str, capture: Capture) -> Result<String> {
         .context("Уже открыто окно входа. Завершите или закройте его")?;
     let bin = binary().await?;
     let profile = tempfile::Builder::new().prefix("melos-login-").tempdir()?;
-    let child = Command::new(bin)
-        .arg(format!("--user-data-dir={}", profile.path().display()))
+    let mut cmd = Command::new(bin);
+    cmd.arg(format!("--user-data-dir={}", profile.path().display()))
         .args([
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
@@ -116,8 +116,14 @@ pub async fn login(start_url: &str, capture: Capture) -> Result<String> {
             "--disable-background-mode",
             "--password-store=basic",
             "--new-window",
-            "about:blank",
-        ])
+        ]);
+    // На Linux Wayland включаем нативный Ozone-бэкенд для чёткого масштабирования окна входа
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        cmd.arg("--ozone-platform-hint=auto");
+    }
+    let child = cmd
+        .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -320,6 +326,9 @@ fn own_binary(root: &Path) -> Option<PathBuf> {
 }
 
 async fn binary() -> Result<PathBuf> {
+    if let Some(p) = own_binary(&PATHS.data.join("chromium")) {
+        return Ok(p);
+    }
     if let Some(p) = own_binary(&PATHS.home.join("chromium")) {
         return Ok(p);
     }
@@ -334,13 +343,48 @@ async fn binary() -> Result<PathBuf> {
         }
     }
     #[cfg(target_os = "linux")]
-    for p in [
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/snap/bin/chromium",
-    ] {
-        if Path::new(p).is_file() {
-            return Ok(p.into());
+    {
+        // Ищем нативный Chromium/Chrome/Brave/Vivaldi/Edge; /snap/bin намеренно пропускаем,
+        // т.к. Snap AppArmor изолирует /tmp и ломает чтение DevToolsActivePort.
+        const NAMES: &[&str] = &[
+            "chromium",
+            "chromium-browser",
+            "google-chrome-stable",
+            "google-chrome",
+            "brave-browser",
+            "brave",
+            "vivaldi-stable",
+            "vivaldi",
+            "microsoft-edge-stable",
+            "microsoft-edge",
+        ];
+        const DIRS: &[&str] = &[
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/google/chrome",
+            "/run/current-system/sw/bin",
+        ];
+        for dir in DIRS {
+            for name in NAMES {
+                let p = Path::new(dir).join(name);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let ds = dir.to_string_lossy();
+                if ds.starts_with("/snap/") || ds == "/snap/bin" {
+                    continue;
+                }
+                for name in NAMES {
+                    let p = dir.join(name);
+                    if p.is_file() {
+                        return Ok(p);
+                    }
+                }
+            }
         }
     }
     download()
@@ -349,6 +393,11 @@ async fn binary() -> Result<PathBuf> {
 }
 
 async fn download() -> Result<PathBuf> {
+    #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+    bail!(
+        "Автозагрузка Chromium доступна только для Linux x86_64. Установите системный пакет chromium"
+    );
+
     let (dir, archive) = if cfg!(target_os = "macos") {
         (
             if cfg!(target_arch = "aarch64") {
@@ -381,7 +430,7 @@ async fn download() -> Result<PathBuf> {
     toast_long("Скачиваю Chromium для входа. Первый запуск займёт немного времени");
     let temp = tempfile::Builder::new()
         .prefix("chromium-download-")
-        .tempdir_in(&PATHS.home)?;
+        .tempdir_in(&PATHS.data)?;
     let zip = temp.path().join("chromium.zip");
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(&zip).await?;
@@ -396,39 +445,91 @@ async fn download() -> Result<PathBuf> {
     file.flush().await?;
     drop(file);
     let dest = temp.path().to_path_buf();
-    let status = tokio::task::spawn_blocking(move || {
+    let unpacked_ok = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = Command::new("ditto");
-            c.args(["-x", "-k"]).arg(&zip).arg(&dest);
-            c
-        };
+        {
+            let status = Command::new("ditto")
+                .args(["-x", "-k"])
+                .arg(&zip)
+                .arg(&dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            return Ok(status.success());
+        }
         #[cfg(target_os = "linux")]
-        let mut cmd = {
-            let mut c = Command::new("unzip");
-            c.arg("-q").arg(&zip).arg("-d").arg(&dest);
-            c
-        };
+        {
+            // На минимальных дистрибутивах unzip может отсутствовать — пробуем unzip -> bsdtar -> python3
+            if Command::new("unzip")
+                .arg("-q")
+                .arg(&zip)
+                .arg("-d")
+                .arg(&dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(true);
+            }
+            if Command::new("bsdtar")
+                .arg("-xf")
+                .arg(&zip)
+                .arg("-C")
+                .arg(&dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(true);
+            }
+            let py_ok = Command::new("python3")
+                .args(["-m", "zipfile", "-e"])
+                .arg(&zip)
+                .arg(&dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            return Ok(py_ok);
+        }
         #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("powershell.exe");
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Expand-Archive -LiteralPath $env:MELOS_ARCHIVE -DestinationPath $env:MELOS_DEST",
-            ])
-            .env("MELOS_ARCHIVE", &zip)
-            .env("MELOS_DEST", &dest);
-            c
-        };
-        cmd.stdout(Stdio::null()).stderr(Stdio::null()).status()
+        {
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $env:MELOS_ARCHIVE -DestinationPath $env:MELOS_DEST",
+                ])
+                .env("MELOS_ARCHIVE", &zip)
+                .env("MELOS_DEST", &dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            return Ok(status.success());
+        }
     })
     .await??;
-    ensure!(status.success(), "Не удалось распаковать Chromium");
-    ensure!(own_binary(temp.path()).is_some(), "В архиве нет Chromium");
+    ensure!(unpacked_ok, "Не удалось распаковать Chromium");
+    let extracted_bin = own_binary(temp.path()).context("В архиве нет Chromium")?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // python3 -m zipfile не восстанавливает права +x у бинарника chrome и его helper-ов
+        if let Some(chrome_dir) = extracted_bin.parent() {
+            for exe_name in ["chrome", "chrome_crashpad_handler", "chrome_sandbox", "nacl_helper"] {
+                let p = chrome_dir.join(exe_name);
+                if p.is_file() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+    let _ = extracted_bin;
     std::fs::remove_file(temp.path().join("chromium.zip"))?;
-    let dest = PATHS.home.join("chromium");
+    let dest = PATHS.data.join("chromium");
     if dest.exists() {
         std::fs::remove_dir_all(&dest)?;
     }

@@ -1,3 +1,4 @@
+use crate::audio::engine::AudioOutputDevice;
 use crate::audio::eq::{eq_over_db, preset_label, FREQS, VLC_PRESETS, VLC_UNITY_PREAMP};
 use crate::audio::player::{Quality, PLAYER};
 use crate::core::{now_ms, toast_error, toast_long, toast_short, NetStatus, PageCache, RUNTIME};
@@ -53,6 +54,16 @@ pub struct SheetsState {
     cache_used_bytes: Arc<Mutex<Option<u64>>>,
     cache_checked_at: i64,
 
+    // Выпадающее меню «Сервис по умолчанию»
+    preferred_menu_open: bool,
+    preferred_menu_just_closed: bool,
+
+    // Выпадающее меню «Устройство вывода»
+    audio_dev_menu_open: bool,
+    audio_dev_menu_just_closed: bool,
+    audio_devices_cache: Vec<AudioOutputDevice>,
+    audio_devices_at: i64,
+
     // Эквалайзер
     pub eq_menu_open: bool,
     eq_menu_just_closed: bool,
@@ -76,6 +87,12 @@ impl SheetsState {
             dl_folder_text: Downloads::folder().to_string_lossy().to_string(),
             cache_used_bytes: Arc::new(Mutex::new(None)),
             cache_checked_at: 0,
+            preferred_menu_open: false,
+            preferred_menu_just_closed: false,
+            audio_dev_menu_open: false,
+            audio_dev_menu_just_closed: false,
+            audio_devices_cache: Vec::new(),
+            audio_devices_at: 0,
             eq_menu_open: false,
             eq_menu_just_closed: false,
             eq_last_click: [(0, 0.0); 11],
@@ -83,11 +100,22 @@ impl SheetsState {
     }
 
     pub fn has_open_eq_menu(&self) -> bool {
-        self.eq_menu_open
+        self.eq_menu_open || self.preferred_menu_open || self.audio_dev_menu_open
     }
 
     pub fn close_eq_menu(&mut self) {
         self.eq_menu_open = false;
+        self.preferred_menu_open = false;
+        self.audio_dev_menu_open = false;
+    }
+
+    fn refresh_audio_devices(&mut self, force: bool) {
+        let now = now_ms();
+        if !force && self.audio_devices_at > 0 && now - self.audio_devices_at < 5000 {
+            return;
+        }
+        self.audio_devices_at = now;
+        self.audio_devices_cache = PLAYER.audio_output_devices();
     }
 
     fn refresh_svc_counts(&mut self) {
@@ -212,10 +240,17 @@ impl SheetsState {
         self.poll_login(p, nav);
         self.refresh_cache_size(ctx);
         self.refresh_svc_counts();
+        self.refresh_audio_devices(false);
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            nav.sheet = None;
-            nav.login_for = None;
+            if self.preferred_menu_open {
+                self.preferred_menu_open = false;
+            } else if self.audio_dev_menu_open {
+                self.audio_dev_menu_open = false;
+            } else {
+                nav.sheet = None;
+                nav.login_for = None;
+            }
             return;
         }
 
@@ -252,18 +287,31 @@ impl SheetsState {
         );
 
         let mut close = false;
+        let mut pref_anchor = Rect::NOTHING;
+        let mut audio_dev_anchor = Rect::NOTHING;
+        let was_pref_open = self.preferred_menu_open;
+        let was_audio_open = self.audio_dev_menu_open;
         egui::Area::new(Id::new("settings_sheet_overlay"))
             .order(egui::Order::Foreground)
             .fixed_pos(win_rect.min)
             .show(ctx, |ui| {
                 let (_, scrim_resp) = ui.allocate_exact_size(win_rect.size(), Sense::click());
                 ui.painter().rect_filled(win_rect, CornerRadius::ZERO, p.scrim);
-                if scrim_resp.clicked() {
+                if scrim_resp.clicked()
+                    && !was_pref_open
+                    && !self.preferred_menu_just_closed
+                    && !was_audio_open
+                    && !self.audio_dev_menu_just_closed
+                {
                     if let Some(pos) = ctx.pointer_interact_pos() {
                         if !panel_rect.contains(pos) {
                             close = true;
                         }
                     }
+                }
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.preferred_menu_just_closed = false;
+                    self.audio_dev_menu_just_closed = false;
                 }
 
                 // Стеклянная панель снизу по центру без рамок
@@ -320,15 +368,293 @@ impl SheetsState {
                                 self.draw_service_row(ui, svc, p, look, nav, images, atlas, true);
                             });
                         } else {
-                            self.draw_full_settings(ui, p, look, nav, images, atlas);
+                            self.draw_full_settings(
+                                ui,
+                                p,
+                                look,
+                                nav,
+                                images,
+                                atlas,
+                                &mut pref_anchor,
+                                &mut audio_dev_anchor,
+                            );
                         }
                         ui.add_space(20.0);
                     });
             });
 
+        if self.preferred_menu_open && pref_anchor.width() > 0.0 {
+            let services = SERVICES.visible();
+            let menu_w = pref_anchor.width().max(196.0);
+            let menu_h = (services.len() as f32 * 32.0 + 12.0).min(240.0);
+            let below_y = pref_anchor.bottom() + 4.0;
+            let pos_y = if below_y + menu_h <= win_rect.bottom() - 8.0 {
+                below_y
+            } else {
+                (pref_anchor.top() - menu_h - 4.0).max(win_rect.top() + 8.0)
+            };
+            let pos = Pos2::new((pref_anchor.right() - menu_w).max(win_rect.left() + 8.0), pos_y);
+            let menu_area = egui::Area::new(Id::new("preferred_service_menu"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(with_alpha(p.card2, 1.0))
+                        .corner_radius(CornerRadius::same(R_MD as u8))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 12.0);
+                            for svc in &services {
+                                let on = look.preferred_service == svc.id();
+                                let (ir, irsp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 32.0),
+                                    Sense::click(),
+                                );
+                                let irsp = irsp.on_hover_cursor(CursorIcon::PointingHand);
+                                let ibg = if on {
+                                    with_alpha(p.acc, 0.16)
+                                } else if irsp.hovered() {
+                                    with_alpha(p.txt, 0.08)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if ibg.a() > 0 {
+                                    ui.painter().rect_filled(ir, CornerRadius::same(R_SM as u8), ibg);
+                                }
+                                let mut lx = ir.left() + 10.0;
+                                if atlas.has_logo(svc.id()) {
+                                    atlas.paint_logo(
+                                        ctx,
+                                        ui.painter(),
+                                        Pos2::new(lx + 8.0, ir.center().y),
+                                        16.0,
+                                        svc.id(),
+                                        1.0,
+                                    );
+                                    lx += 24.0;
+                                }
+                                text_trunc(
+                                    ui.painter(),
+                                    Pos2::new(lx, ir.center().y),
+                                    Align2::LEFT_CENTER,
+                                    svc.name(),
+                                    FontId::new(13.0, if on { font_semibold() } else { font_medium() }),
+                                    if on { p.acc } else { p.txt },
+                                    (ir.right() - 26.0 - lx).max(20.0),
+                                );
+                                if on {
+                                    atlas.paint_icon(
+                                        ctx,
+                                        ui.painter(),
+                                        Pos2::new(ir.right() - 12.0, ir.center().y),
+                                        13.5,
+                                        Ic::Check,
+                                        p.acc,
+                                    );
+                                }
+                                if irsp.clicked() {
+                                    look.preferred_service = svc.id().to_string();
+                                    look.save();
+                                    self.preferred_menu_open = false;
+                                }
+                            }
+                        });
+                });
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    if !menu_area.response.rect.contains(pos) && !pref_anchor.contains(pos) {
+                        self.preferred_menu_open = false;
+                        self.preferred_menu_just_closed = true;
+                    }
+                }
+            }
+        }
+
+        if self.audio_dev_menu_open && audio_dev_anchor.width() > 0.0 {
+            let cur_dev = PLAYER.audio_output_device();
+            let devices = self.audio_devices_cache.clone();
+            let show_backend = {
+                let mut distinct = std::collections::HashSet::new();
+                for d in &devices {
+                    distinct.insert(d.backend.as_str());
+                }
+                distinct.len() > 1 || cfg!(target_os = "linux")
+            };
+            let menu_w = audio_dev_anchor
+                .width()
+                .max(300.0)
+                .min((win_rect.width() - 24.0).max(240.0));
+            let rows_count = devices.len() + 1;
+            let menu_h = (rows_count as f32 * 32.0 + 12.0).min(272.0);
+            let below_y = audio_dev_anchor.bottom() + 4.0;
+            let pos_y = if below_y + menu_h <= win_rect.bottom() - 8.0 {
+                below_y
+            } else {
+                (audio_dev_anchor.top() - menu_h - 4.0).max(win_rect.top() + 8.0)
+            };
+            let pos = Pos2::new(
+                (audio_dev_anchor.right() - menu_w).max(win_rect.left() + 8.0),
+                pos_y,
+            );
+            let menu_area = egui::Area::new(Id::new("audio_device_menu"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(with_alpha(p.card2, 1.0))
+                        .corner_radius(CornerRadius::same(R_MD as u8))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 12.0);
+                            ScrollArea::vertical()
+                                .id_salt("audio_device_menu_scroll")
+                                .max_height(260.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    // 1) По умолчанию (система)
+                                    let def_on = cur_dev.is_none();
+                                    let (ir, irsp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 32.0),
+                                        Sense::click(),
+                                    );
+                                    let irsp = irsp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let ibg = if def_on {
+                                        with_alpha(p.acc, 0.16)
+                                    } else if irsp.hovered() {
+                                        with_alpha(p.txt, 0.08)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    if ibg.a() > 0 {
+                                        ui.painter().rect_filled(
+                                            ir,
+                                            CornerRadius::same(R_SM as u8),
+                                            ibg,
+                                        );
+                                    }
+                                    text_trunc(
+                                        ui.painter(),
+                                        Pos2::new(ir.left() + 10.0, ir.center().y),
+                                        Align2::LEFT_CENTER,
+                                        "По умолчанию (система)",
+                                        FontId::new(
+                                            13.0,
+                                            if def_on { font_semibold() } else { font_medium() },
+                                        ),
+                                        if def_on { p.acc } else { p.txt },
+                                        (ir.width() - 36.0).max(20.0),
+                                    );
+                                    if def_on {
+                                        atlas.paint_icon(
+                                            ctx,
+                                            ui.painter(),
+                                            Pos2::new(ir.right() - 12.0, ir.center().y),
+                                            13.5,
+                                            Ic::Check,
+                                            p.acc,
+                                        );
+                                    }
+                                    if irsp.clicked() {
+                                        PLAYER.set_audio_output_device(None);
+                                        self.audio_dev_menu_open = false;
+                                        toast_short("Вывод звука: системное устройство");
+                                    }
+
+                                    // 2) Все обнаруженные устройства
+                                    for dev in &devices {
+                                        let on = cur_dev.as_deref() == Some(dev.id.as_str());
+                                        let (ir, irsp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 32.0),
+                                            Sense::click(),
+                                        );
+                                        let irsp = irsp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(format!("{} · {}", dev.name, dev.backend));
+                                        let ibg = if on {
+                                            with_alpha(p.acc, 0.16)
+                                        } else if irsp.hovered() {
+                                            with_alpha(p.txt, 0.08)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if ibg.a() > 0 {
+                                            ui.painter().rect_filled(
+                                                ir,
+                                                CornerRadius::same(R_SM as u8),
+                                                ibg,
+                                            );
+                                        }
+                                        let mut right_edge = ir.right() - 10.0;
+                                        if on {
+                                            atlas.paint_icon(
+                                                ctx,
+                                                ui.painter(),
+                                                Pos2::new(ir.right() - 12.0, ir.center().y),
+                                                13.5,
+                                                Ic::Check,
+                                                p.acc,
+                                            );
+                                            right_edge -= 18.0;
+                                        }
+                                        if show_backend && !dev.backend.is_empty() {
+                                            let b_font = FontId::new(11.0, font_medium());
+                                            let bw = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    dev.backend.clone(),
+                                                    b_font.clone(),
+                                                    p.muted,
+                                                )
+                                                .size()
+                                                .x;
+                                            let bx = (right_edge - bw).max(ir.left() + 80.0);
+                                            ui.painter().text(
+                                                Pos2::new(right_edge, ir.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                &dev.backend,
+                                                b_font,
+                                                p.muted,
+                                            );
+                                            right_edge = bx - 8.0;
+                                        }
+                                        text_trunc(
+                                            ui.painter(),
+                                            Pos2::new(ir.left() + 10.0, ir.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &dev.name,
+                                            FontId::new(
+                                                13.0,
+                                                if on { font_semibold() } else { font_medium() },
+                                            ),
+                                            if on { p.acc } else { p.txt },
+                                            (right_edge - (ir.left() + 10.0)).max(24.0),
+                                        );
+                                        if irsp.clicked() {
+                                            PLAYER.set_audio_output_device(Some(dev.id.clone()));
+                                            self.audio_dev_menu_open = false;
+                                            toast_short(format!("Вывод звука: {}", dev.name));
+                                        }
+                                    }
+                                });
+                        });
+                });
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    if !menu_area.response.rect.contains(pos) && !audio_dev_anchor.contains(pos) {
+                        self.audio_dev_menu_open = false;
+                        self.audio_dev_menu_just_closed = true;
+                    }
+                }
+            }
+        }
+
         if close {
             nav.sheet = None;
             nav.login_for = None;
+            self.preferred_menu_open = false;
+            self.preferred_menu_just_closed = false;
+            self.audio_dev_menu_open = false;
+            self.audio_dev_menu_just_closed = false;
         }
     }
 
@@ -341,6 +667,8 @@ impl SheetsState {
         nav: &mut NavState,
         images: &mut ImageCache,
         atlas: &mut IconAtlas,
+        pref_anchor: &mut Rect,
+        audio_dev_anchor: &mut Rect,
     ) {
         let services = SERVICES.visible();
         let total_dl = self.total_dl_cached;
@@ -357,23 +685,86 @@ impl SheetsState {
                     });
                 }
                 settings_separator(ui, p);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Сервис по умолчанию")
-                        .font(FontId::new(12.5, font_medium())).color(p.muted));
-                    let selected = services.iter().find(|s| s.id() == look.preferred_service)
-                        .map(|s| s.name()).unwrap_or("Выберите сервис");
-                    egui::ComboBox::from_id_salt("preferred_service")
-                        .selected_text(selected).width(180.0)
-                        .show_ui(ui, |ui| {
-                            for svc in &services {
-                                let on = look.preferred_service == svc.id();
-                                if ui.selectable_label(on, svc.name()).clicked() {
-                                    look.preferred_service = svc.id().to_string();
-                                    look.save();
-                                }
-                            }
-                        });
-                });
+                ui.add_space(4.0);
+                let sel_svc = services.iter().find(|s| s.id() == look.preferred_service);
+                let selected = sel_svc.map(|s| s.name()).unwrap_or("Выберите сервис");
+                let sel_id = sel_svc.map(|s| s.id());
+                let (pref_row, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                let font_sel = FontId::new(13.0, font_medium());
+                let sel_tw = ui
+                    .painter()
+                    .layout_no_wrap(selected.to_string(), font_sel.clone(), p.txt)
+                    .size()
+                    .x;
+                let logo_w = if sel_id.map_or(false, |id| atlas.has_logo(id)) {
+                    22.0
+                } else {
+                    0.0
+                };
+                let trig_w = (sel_tw + logo_w + 42.0)
+                    .clamp(140.0, (pref_row.width() * 0.56).max(140.0));
+                let trig_r = Rect::from_min_max(
+                    Pos2::new(pref_row.right() - trig_w, pref_row.top() + 1.0),
+                    Pos2::new(pref_row.right(), pref_row.bottom() - 1.0),
+                );
+                let lbl_max_w = (trig_r.left() - pref_row.left() - 12.0).max(40.0);
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(pref_row.left(), pref_row.center().y),
+                    Align2::LEFT_CENTER,
+                    "Сервис по умолчанию",
+                    FontId::new(13.5, font_medium()),
+                    p.txt,
+                    lbl_max_w,
+                );
+                let trig_resp = ui
+                    .interact(trig_r, Id::new("preferred_service_trigger"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let trig_bg = if self.preferred_menu_open {
+                    p.card2
+                } else if trig_resp.hovered() {
+                    with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 })
+                } else {
+                    with_alpha(p.txt, if p.dark { 0.075 } else { 0.055 })
+                };
+                ui.painter()
+                    .rect_filled(trig_r, CornerRadius::same(R_BTN as u8), trig_bg);
+                let mut tx = trig_r.left() + 10.0;
+                if let Some(id) = sel_id {
+                    if atlas.has_logo(id) {
+                        atlas.paint_logo(
+                            ui.ctx(),
+                            ui.painter(),
+                            Pos2::new(tx + 7.5, trig_r.center().y),
+                            15.0,
+                            id,
+                            1.0,
+                        );
+                        tx += 22.0;
+                    }
+                }
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(tx, trig_r.center().y),
+                    Align2::LEFT_CENTER,
+                    selected,
+                    font_sel,
+                    p.txt,
+                    (trig_r.right() - 26.0 - tx).max(20.0),
+                );
+                atlas.paint_icon(
+                    ui.ctx(),
+                    ui.painter(),
+                    Pos2::new(trig_r.right() - 13.0, trig_r.center().y),
+                    13.0,
+                    Ic::ChevronDown,
+                    p.muted,
+                );
+                *pref_anchor = trig_r;
+                if trig_resp.clicked() {
+                    self.preferred_menu_open = !self.preferred_menu_open;
+                }
             });
         }
 
@@ -396,14 +787,14 @@ impl SheetsState {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 for &acc in &Accent::ALL {
                     let on = look.accent == acc;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(acc.label());
                     let c = if p.dark { acc.dark() } else { acc.light() };
                     if on {
                         ui.painter()
-                            .circle_stroke(r.center(), 14.5, Stroke::new(2.0_f32, p.txt));
+                            .circle_stroke(r.center(), 14.0, Stroke::new(1.8_f32, p.txt));
                     }
-                    let rad = if on { 10.5 } else { 13.0 };
+                    let rad = if on { 10.5 } else { 12.5 };
                     if acc == Accent::Auto {
                         // Ровный круговой радужный веер без выступающих лепестков
                         paint_rainbow_disc(ui.painter(), r.center(), rad);
@@ -415,10 +806,20 @@ impl SheetsState {
                         look.save();
                     }
                 }
-                ui.label(
-                    egui::RichText::new(look.accent.label())
-                        .font(FontId::new(12.5, FontFamily::Proportional))
-                        .color(p.muted),
+                let lbl = look.accent.label();
+                let lbl_font = FontId::new(12.5, FontFamily::Proportional);
+                let lbl_w = ui
+                    .painter()
+                    .layout_no_wrap(lbl.to_string(), lbl_font.clone(), p.muted)
+                    .size()
+                    .x;
+                let (lr, _) = ui.allocate_exact_size(Vec2::new(lbl_w + 4.0, 32.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(lr.left() + 2.0, lr.center().y),
+                    Align2::LEFT_CENTER,
+                    lbl,
+                    lbl_font,
+                    p.muted,
                 );
             });
 
@@ -433,7 +834,7 @@ impl SheetsState {
 
         // 3) Полноэкранный режим
         sheet_card(ui, p, |ui| {
-            cap(ui, p, "Полноэкранный режим");
+            settings_heading(ui, p, "Полноэкранный режим");
             ui.add_space(4.0);
             if switch_row(
                 ui,
@@ -451,7 +852,7 @@ impl SheetsState {
 
         // 4) Звук и кроссфейд
         sheet_card(ui, p, |ui| {
-            cap(ui, p, "Звук");
+            settings_heading(ui, p, "Звук");
             ui.add_space(6.0);
             let backend = PLAYER.audio_backend_info();
             ui.horizontal(|ui| {
@@ -497,6 +898,120 @@ impl SheetsState {
                     .font(FontId::new(12.0, FontFamily::Proportional))
                     .color(p.muted),
             );
+            ui.add_space(6.0);
+            // Выбор устройства вывода (работает на всех ОС, включая стратумы Bedrock Linux / ALSA / PipeWire / PulseAudio)
+            {
+                let cur_dev = PLAYER.audio_output_device();
+                let selected_label: String = match cur_dev.as_deref() {
+                    None => "По умолчанию".to_string(),
+                    Some(id) => self
+                        .audio_devices_cache
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| {
+                            id.strip_prefix("cpal:")
+                                .or_else(|| id.split_once(':').and_then(|(_, r)| r.split_once(':')).map(|(_, d)| d))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(id)
+                                .to_string()
+                        }),
+                };
+                let (dev_row, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                let ref_sz = 32.0;
+                let ref_r = Rect::from_min_max(
+                    Pos2::new(dev_row.right() - ref_sz, dev_row.top() + 1.0),
+                    Pos2::new(dev_row.right(), dev_row.bottom() - 1.0),
+                );
+                let font_sel = FontId::new(13.0, font_medium());
+                let sel_tw = ui
+                    .painter()
+                    .layout_no_wrap(selected_label.clone(), font_sel.clone(), p.txt)
+                    .size()
+                    .x;
+                let trig_w = (sel_tw + 40.0)
+                    .clamp(140.0, ((dev_row.width() - ref_sz - 8.0) * 0.62).max(140.0));
+                let trig_r = Rect::from_min_max(
+                    Pos2::new(ref_r.left() - 6.0 - trig_w, dev_row.top() + 1.0),
+                    Pos2::new(ref_r.left() - 6.0, dev_row.bottom() - 1.0),
+                );
+                let lbl_max_w = (trig_r.left() - dev_row.left() - 10.0).max(40.0);
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(dev_row.left(), dev_row.center().y),
+                    Align2::LEFT_CENTER,
+                    "Устройство вывода",
+                    FontId::new(13.5, font_medium()),
+                    p.txt,
+                    lbl_max_w,
+                );
+                let trig_resp = ui
+                    .interact(trig_r, Id::new("audio_device_trigger"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&selected_label);
+                let trig_bg = if self.audio_dev_menu_open {
+                    p.card2
+                } else if trig_resp.hovered() {
+                    with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 })
+                } else {
+                    with_alpha(p.txt, if p.dark { 0.075 } else { 0.055 })
+                };
+                ui.painter()
+                    .rect_filled(trig_r, CornerRadius::same(R_BTN as u8), trig_bg);
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(trig_r.left() + 10.0, trig_r.center().y),
+                    Align2::LEFT_CENTER,
+                    &selected_label,
+                    font_sel,
+                    p.txt,
+                    (trig_r.width() - 32.0).max(20.0),
+                );
+                atlas.paint_icon(
+                    ui.ctx(),
+                    ui.painter(),
+                    Pos2::new(trig_r.right() - 13.0, trig_r.center().y),
+                    13.0,
+                    Ic::ChevronDown,
+                    p.muted,
+                );
+                *audio_dev_anchor = trig_r;
+                if trig_resp.clicked() {
+                    if !self.audio_dev_menu_open {
+                        self.refresh_audio_devices(true);
+                    }
+                    self.audio_dev_menu_open = !self.audio_dev_menu_open;
+                    self.preferred_menu_open = false;
+                }
+
+                let ref_resp = ui
+                    .interact(ref_r, Id::new("audio_device_refresh"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Обновить список устройств");
+                let ref_bg = if ref_resp.hovered() {
+                    with_alpha(p.txt, if p.dark { 0.12 } else { 0.09 })
+                } else {
+                    with_alpha(p.txt, if p.dark { 0.075 } else { 0.055 })
+                };
+                ui.painter()
+                    .rect_filled(ref_r, CornerRadius::same(R_BTN as u8), ref_bg);
+                atlas.paint_icon(
+                    ui.ctx(),
+                    ui.painter(),
+                    ref_r.center(),
+                    14.0,
+                    Ic::Refresh,
+                    p.muted,
+                );
+                if ref_resp.clicked() {
+                    self.refresh_audio_devices(true);
+                    toast_short(format!(
+                        "Найдено устройств вывода: {}",
+                        self.audio_devices_cache.len()
+                    ));
+                }
+            }
             ui.add_space(6.0);
             settings_separator(ui, p);
             ui.add_space(4.0);
@@ -636,7 +1151,7 @@ impl SheetsState {
         // 5) Загрузки (количество загруженных треков + выбор папки)
         sheet_card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                cap(ui, p, "Загрузки");
+                settings_heading(ui, p, "Загрузки");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!("Загружено: {}", tracks_count(total_dl)))
@@ -651,7 +1166,17 @@ impl SheetsState {
                 self.dl_folder_text = Downloads::folder().to_string_lossy().to_string();
             }
             ui.horizontal(|ui| {
-                let edit_w = (ui.available_width() - 180.0).max(120.0);
+                let choose_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Выбрать…".to_string(),
+                        FontId::new(13.5, font_semibold()),
+                        p.txt,
+                    )
+                    .size()
+                    .x
+                    + 28.0;
+                let edit_w = (ui.available_width() - choose_w - 34.0 - 20.0 - 16.0).max(120.0);
                 let fill = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
                 egui::Frame::NONE
                     .fill(fill)
@@ -700,7 +1225,7 @@ impl SheetsState {
 
         // 6) Кэш
         sheet_card(ui, p, |ui| {
-            cap(ui, p, "Кэш");
+            settings_heading(ui, p, "Кэш");
             ui.add_space(6.0);
             let used_txt = match *self.cache_used_bytes.lock() {
                 Some(b) => format!("Списки и обложки: {} МБ", b / 1_000_000),
@@ -745,7 +1270,7 @@ impl SheetsState {
 
         // 7) Обновления
         sheet_card(ui, p, |ui| {
-            cap(ui, p, "Обновления");
+            settings_heading(ui, p, "Обновления");
             ui.add_space(6.0);
             let st = UPDATER.state();
             ui.horizontal(|ui| {
@@ -1706,7 +2231,7 @@ fn settings_heading(ui: &mut Ui, p: &Palette, label: &str) {
 
 fn settings_separator(ui: &mut Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(0.5, with_alpha(p.txt, 0.08)));
+    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(0.5_f32, with_alpha(p.txt, 0.08)));
 }
 
 fn service_action_btn(
@@ -1730,7 +2255,7 @@ fn service_action_btn(
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), ink);
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
-    let size = Vec2::new(72.0_f32.max(galley.size().x + icon_w + 20.0), 30.0);
+    let size = Vec2::new(64.0_f32.max(galley.size().x + icon_w + 20.0), 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if primary {
@@ -1744,8 +2269,10 @@ fn service_action_btn(
             p.critical,
             if resp.hovered() {
                 if p.dark { 0.24 } else { 0.18 }
+            } else if p.dark {
+                0.13
             } else {
-                0.0
+                0.09
             },
         )
     } else {

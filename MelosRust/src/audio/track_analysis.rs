@@ -248,7 +248,7 @@ impl TrackAnalysis {
 
     /// Analyze track in pure Rust via `symphonia` (reads existing `.v9.json` cache first!).
     /// Не более 1 анализа одновременно + немедленная отмена устаревших задач при переключении треков.
-    pub fn request(&self, media_id: &str, url: &str, is_hls: bool) {
+    pub fn request(&self, media_id: &str, url: &str, is_hls: bool, user_agent: Option<&str>) {
         if self.map_for(Some(media_id)).is_some() {
             return;
         }
@@ -262,6 +262,7 @@ impl TrackAnalysis {
         let gen = ANALYSIS_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let id = media_id.to_string();
         let url = url.to_string();
+        let ua = user_agent.map(str::to_string);
         RUNTIME.spawn(async move {
             let is_stale = || ANALYSIS_GEN.load(Ordering::Acquire) != gen;
             let cache_path = PATHS.analysis_dir().join(format!("{}.v9.json", sha_hex(&id)));
@@ -271,6 +272,15 @@ impl TrackAnalysis {
                         TRACK_ANALYSIS.publish(&id, map.hydrate());
                     }
                     return;
+                }
+            }
+            // Даём VLC/декодеру первым захватить поток: двойное одновременное скачивание signed CDN URL провоцирует 403 и лаги
+            if url.starts_with("http://") || url.starts_with("https://") {
+                for _ in 0..15 {
+                    if is_stale() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
             let Ok(_permit) = ANALYSIS_SEM.acquire().await else {
@@ -292,7 +302,9 @@ impl TrackAnalysis {
                         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                     }
                 });
-                let out = crate::audio::engine::fetch_hls_audio(&url, &cancel).await.ok();
+                let out = crate::audio::engine::fetch_hls_audio(&url, ua.as_deref(), &cancel)
+                    .await
+                    .ok();
                 cancel.store(true, Ordering::Release);
                 watcher.abort();
                 if is_stale() { None } else { out }
@@ -301,7 +313,11 @@ impl TrackAnalysis {
                     u.to_file_path().ok().and_then(|p| fs::read(p).ok())
                 } else {
                     use futures_util::StreamExt;
-                    match HTTP.get(&url).timeout(std::time::Duration::from_secs(45)).send().await {
+                    let mut req = HTTP.get(&url).timeout(std::time::Duration::from_secs(45));
+                    if let Some(ref u_agent) = ua {
+                        req = req.header("User-Agent", u_agent);
+                    }
+                    match req.send().await {
                         Ok(r) if r.status().is_success() => {
                             let cap = r.content_length().unwrap_or(0).min(24 * 1024 * 1024) as usize;
                             let mut buf = Vec::with_capacity(cap);

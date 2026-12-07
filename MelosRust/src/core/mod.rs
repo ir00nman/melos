@@ -60,6 +60,7 @@ pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
 
 pub struct Paths {
     pub home: PathBuf,
+    pub data: PathBuf,
     pub cache: PathBuf,
     pub logs: PathBuf,
     pub prefs: PathBuf,
@@ -72,6 +73,9 @@ impl Paths {
     }
     pub fn is_windows() -> bool {
         cfg!(target_os = "windows")
+    }
+    pub fn is_linux() -> bool {
+        cfg!(target_os = "linux")
     }
 
     pub fn file(&self, name: &str) -> PathBuf {
@@ -104,7 +108,8 @@ impl Paths {
 }
 
 pub static PATHS: Lazy<Paths> = Lazy::new(|| {
-    let home = if let Ok(custom) = std::env::var("MELOS_HOME") {
+    let custom_home = std::env::var("MELOS_HOME").ok().filter(|s| !s.trim().is_empty());
+    let home = if let Some(ref custom) = custom_home {
         PathBuf::from(custom)
     } else if cfg!(target_os = "macos") {
         dirs::home_dir()
@@ -120,9 +125,23 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
             .join("melos")
     };
     let _ = fs::create_dir_all(&home);
-    let cache = home.join("cache");
-    let logs = home.join("logs");
+    // На Linux следуем XDG Base Directory (кэш в ~/.cache/melos, данные в ~/.local/share/melos, логи в ~/.local/state/melos)
+    let (data, cache, logs) = if cfg!(target_os = "linux") && custom_home.is_none() {
+        let data = dirs::data_local_dir()
+            .unwrap_or_else(|| home.clone())
+            .join("melos");
+        let cache = dirs::cache_dir()
+            .unwrap_or_else(|| home.join("cache"))
+            .join("melos");
+        let logs = dirs::state_dir()
+            .map(|d| d.join("melos").join("logs"))
+            .unwrap_or_else(|| cache.join("logs"));
+        (data, cache, logs)
+    } else {
+        (home.clone(), home.join("cache"), home.join("logs"))
+    };
     let prefs = home.join("prefs");
+    let _ = fs::create_dir_all(&data);
     let _ = fs::create_dir_all(&cache);
     let _ = fs::create_dir_all(&logs);
     let _ = fs::create_dir_all(&prefs);
@@ -136,6 +155,7 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
     };
     Paths {
         home,
+        data,
         cache,
         logs,
         prefs,
@@ -464,6 +484,7 @@ impl NetStatus {
     }
 
     async fn probe_once() {
+        static CONSEC_FAILS: AtomicU64 = AtomicU64::new(0);
         let hosts = ["api.music.yandex.net:443", "1.1.1.1:443", "www.google.com:443"];
         let mut ok = false;
         for h in hosts {
@@ -479,7 +500,21 @@ impl NetStatus {
                 break;
             }
         }
-        Self::set_net_down(!ok);
+        // На Windows за системным прокси прямой TCP к 443 может блокироваться — проверяем через reqwest
+        if !ok {
+            ok = HTTP
+                .head("https://api.music.yandex.net/")
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+                .await
+                .is_ok();
+        }
+        if ok {
+            CONSEC_FAILS.store(0, Ordering::Relaxed);
+            Self::set_net_down(false);
+        } else if CONSEC_FAILS.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
+            Self::set_net_down(true);
+        }
     }
 }
 
@@ -573,9 +608,18 @@ pub static RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
         .expect("tokio runtime")
 });
 
+#[cfg(target_os = "windows")]
+const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[cfg(target_os = "linux")]
+const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 pub static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .user_agent(DEFAULT_BROWSER_UA)
         .cookie_store(true)
         .connect_timeout(std::time::Duration::from_secs(12))
         .timeout(std::time::Duration::from_secs(30))
@@ -586,7 +630,7 @@ pub static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
 /// HTTP-клиент без общего cookie jar (для запросов с явным заголовком Cookie, напр. YouTube Music).
 pub static HTTP_STATELESS: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .user_agent(DEFAULT_BROWSER_UA)
         .connect_timeout(std::time::Duration::from_secs(12))
         .timeout(std::time::Duration::from_secs(30))
         .build()

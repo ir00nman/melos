@@ -3,6 +3,7 @@ build/
 .idea/
 *.iml
 .DS_Store
+._*
 local.properties
 .kotlin/
 # отдельный проект (своё git-хранилище)
