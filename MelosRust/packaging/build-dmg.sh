@@ -27,7 +27,11 @@ PKG_OUT="$DIST_DIR/${APP_NAME}.pkg"
 
 if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"
-  (cd "$RUST_DIR" && cargo build --release)
+  CARGO_EXTRA=()
+  if [[ "${MELOS_GITHUB_RELEASE:-0}" == "1" ]]; then
+    CARGO_EXTRA+=(--features github-release)
+  fi
+  (cd "$RUST_DIR" && cargo build --release ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"})
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then

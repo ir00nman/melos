@@ -61,10 +61,8 @@ object Player {
     private val _context = MutableStateFlow<String?>(null); val context = _context.asStateFlow()
     private val _radio = MutableStateFlow<BaseRadio?>(null); val radio = _radio.asStateFlow()
 
-    val volume = MutableStateFlow((store.long("volume")?.toInt() ?: 80).coerceIn(0, 100))
     val shuffle = MutableStateFlow(store.bool("shuffle") ?: false)
     val repeat = MutableStateFlow(store.string("repeat")?.let { runCatching { Repeat.valueOf(it) }.getOrNull() } ?: Repeat.OFF)
-    val rate = MutableStateFlow(1f)
     val quality = MutableStateFlow(store.string("quality")?.let { runCatching { Quality.valueOf(it) }.getOrNull() } ?: Quality.BEST)
     // как в Murglar: звук идёт из VLC прямо в систему; через Melos — по желанию (живой спектр для мозга)
     val tapAudio = MutableStateFlow(store.bool("tapAudio.v5") ?: true)        // звук через Melos: эквалайзер VLC применяется сразу (VLC напрямую — с задержкой буфера)
@@ -95,16 +93,12 @@ object Player {
         e.release()
     }
 
-    private val _sleepAt = MutableStateFlow<Long?>(null); val sleepAt = _sleepAt.asStateFlow()
-    private var sleepJob: Job? = null
-    @Volatile private var sleepFading = false
-
     @Volatile private var timeSnap = 0L to 0L
 
     /** Позиция, которую сейчас слышно: время VLC, интерполированное между его обновлениями, минус буфер вывода. */
     fun positionMs(): Long {
         val (base, at) = timeSnap
-        val extra = if (_status.value == Status.PLAYING && at > 0) ((System.currentTimeMillis() - at).coerceIn(0, 1000) * rate.value).toLong() else 0L
+        val extra = if (_status.value == Status.PLAYING && at > 0) (System.currentTimeMillis() - at).coerceIn(0, 1000) else 0L
         return (base + extra - (if (tapping) engine?.bufferedMs ?: 0 else 0)).coerceAtLeast(0L)
     }
 
@@ -116,13 +110,11 @@ object Player {
 
     fun init() {
         // Ленивая инициализация libVLC и CoreAudio/JavaSound: не грузим нативный движок в RAM до первого воспроизведения
-        volume.onEach { applyVolume(); store.put("volume", it) }.launchIn(scope)
         normalize.onEach { applyVolume(); store.put("normalize.v2", it) }.launchIn(scope)
         _current.onEach { applyVolume() }.launchIn(scope)
         shuffle.onEach { store.put("shuffle", it); rebuildOrder() }.launchIn(scope)
         repeat.onEach { store.put("repeat", it.name) }.launchIn(scope)
         quality.onEach { store.put("quality", it.name) }.launchIn(scope)
-        rate.onEach { engine?.setRate(it) }.launchIn(scope)
         // одно применение за раз и не чаще ~25 раз в секунду: VLC перестраивает фильтр на каждое изменение
         combine(eqOn, eqPreset, eqAmps, eqPreamp) { on, p, a, pre -> EqState(on, p, a, pre) }.conflate().onEach { st ->
             store.put("eq.v2", true); store.put("eq.on", st.on); store.put("eq.preset", st.preset); store.put("eq.amps", st.amps.joinToString(",")); store.put("eq.preamp", st.preamp)
@@ -135,7 +127,6 @@ object Player {
         xfOutSec.onEach { store.put("xf.out", it.toDouble()) }.launchIn(scope)
         xfInSec.onEach { store.put("xf.in", it.toDouble()) }.launchIn(scope)
         xfNoSameAlbum.onEach { store.put("xf.sameAlbum", it) }.launchIn(scope)
-        rate.onEach { xfEngine?.setRate(it) }.launchIn(scope)
         scope.launch { fadeWatcher() }
         // каждый запуск — чистая Главная: прошлую очередь и текущий трек не восстанавливаем (старый файл сессии удаляем)
         runCatching { Paths.file("queue.json").delete() }
@@ -218,7 +209,7 @@ object Player {
 
 // поправку вносим через кубический корень: VLC переводит проценты в усиление по кубу (80 % = −5,8 дБ)
     // эквалайзер на громкость не влияет — усиление и полосы уходят в VLC как есть
-    private fun effectiveVolume() = (volume.value * gainFactor(_current.value).toDouble().pow(1.0 / 3).toFloat()).roundToInt().coerceIn(0, 150)
+    private fun effectiveVolume() = (100 * gainFactor(_current.value).toDouble().pow(1.0 / 3).toFloat()).roundToInt().coerceIn(0, 150)
     private fun applyVolume() { engine?.setVolume(effectiveVolume()) }
 
     /** Насколько итоговая кривая эквалайзера выходит выше исходного уровня, дБ (> 0 — громкие места будут перегружаться). */
@@ -547,11 +538,10 @@ object Player {
             val outS = if (manual) overlapSec.coerceIn(0.2f, 2f) else overlapSec.coerceIn(0.2f, maxOf(1f, lenMs / 3000f))
             val inS = if (manual) outS
             else if (overlapSec > 0.45f) xfInSec.value.coerceIn(0.2f, maxOf(0.5f, next.durationMs / 3000f)) else overlapSec
-            val xfVol = (volume.value * gainFactor(next).toDouble().pow(1.0 / 3).toFloat()).roundToInt().coerceIn(0, 150)
+            val xfVol = (100 * gainFactor(next).toDouble().pow(1.0 / 3).toFloat()).roundToInt().coerceIn(0, 150)
             // второй движок: с той же обвязкой событий (после подмены он — engine), в Analyzer до подмены не пишет
             val xf = newWiredEngine(tapAudio.value, analyze = false)
             if (xf.tapping) { xf.fadeK = 0f; xf.setVolume(xfVol) } else xf.setVolume(0)
-            xf.setRate(rate.value)
             Log.i("XF", "готовлю «${next.title}» — ${if (manual) "вручную" else "за ${((lenMs - positionMs()) / 1000)} с до конца"} (захват ${outS} с)")
             synchronized(fadeLock) { xfEngine = xf }
             val mrl = try { resolve(next) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -857,39 +847,9 @@ object Player {
     }
 
 
-    fun sleepIn(minutes: Int?) {
-        sleepJob?.cancel()
-        if (sleepFading) { sleepFading = false; applyVolume() }
-        if (minutes == null) { _sleepAt.value = null; return }
-        val at = System.currentTimeMillis() + minutes * 60_000L
-        _sleepAt.value = at
-        sleepJob = scope.launch {
-            delay((at - System.currentTimeMillis()).coerceAtLeast(0L))
-            // мягко уводим громкость за 8 секунд и ставим паузу
-            sleepFading = true
-            try {
-                val v = effectiveVolume()
-                for (k in 1..16) {
-                    val cur = (v * (1 - k / 16f)).toInt()
-                    engine?.setVolume(cur); xfEngine?.setVolume(cur)
-                    delay(500)
-                }
-                engine?.pause(); xfEngine?.pause()
-                delay(120)                                               // ждём применения паузы до возврата громкости
-                _sleepAt.value = null
-                Toasts.shortNotify("Спокойной ночи — таймер сна остановил музыку")
-            } finally {
-                sleepFading = false
-                applyVolume()
-            }
-        }
-    }
-
-
     fun isLive(t: BaseTrack?) = (t as? FTrack)?.live == true || (t != null && t.durationMs == 0L && _length.value <= 0)
 
     fun shutdown() {
-        sleepJob?.cancel()
         loadJob?.cancel()
         cancelFade()
         releaseEngine(engine)

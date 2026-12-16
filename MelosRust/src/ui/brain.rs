@@ -1652,7 +1652,7 @@ impl BrainEngine {
                     let dx = x as f32 + 0.5 - 32.0;
                     let dy = y as f32 + 0.5 - 32.0;
                     let u = ((dx * dx + dy * dy).sqrt() / 31.0).clamp(0.0, 1.0);
-                    // 3-стоповый радиальный градиент как в Kotlin (1.0 -> 0.32 -> 0.0) в sRGB-преумноженном пространстве
+                    // 3-стоповый радиальный градиент (1.0 -> 0.32 -> 0.0) в sRGB-преумноженном пространстве.
                     let a = if u < 0.5 {
                         1.0 - (u / 0.5) * 0.68
                     } else {
@@ -3257,7 +3257,7 @@ pub fn draw_bursts_and_ripples(ctx: &Context, pulse: &PulseState, p: &Palette) {
         let rad = 6.0 + 22.0 * ease;
         let dot_r = (1.6 * (1.0 - u * 0.6)).max(0.5);
         let a = (1.0 - u) * 0.9;
-        // 1-в-1 с Kotlin RippleLayer: только 10 вращающихся точек, без сплошного круга
+        // 10 вращающихся точек без сплошного круга.
         for i in 0..10 {
             let ang = (i as f32 / 10.0) * std::f32::consts::TAU + u * 0.6;
             let pt = Pos2::new(r.pos.x + ang.cos() * rad, r.pos.y + ang.sin() * rad);

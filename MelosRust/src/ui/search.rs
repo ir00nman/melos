@@ -18,7 +18,8 @@ use crate::ui::state::{
     NavState, PulseState, Screen, UiCmd,
 };
 use crate::ui::theme::{
-    fmt_ms, font_bold, font_medium, font_semibold, with_alpha, Look, Palette, R_BTN, R_MD, R_SM,
+    fmt_ms, font_bold, font_medium, font_semibold, with_alpha, Look, Palette, FS_BODY, FS_DISPLAY,
+    FS_SM, R_BTN, R_MD, R_SM,
 };
 use egui::{
     Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui,
@@ -590,7 +591,7 @@ impl SearchView {
                         if let Some(ref s) = scoped {
                             ui.label(
                                 egui::RichText::new(format!("Поиск · {}", s.name()))
-                                    .font(FontId::new(26.0, font_bold()))
+                                    .font(FontId::new(FS_DISPLAY, font_bold()))
                                     .color(p.txt),
                             );
                             ui.add_space(8.0);
@@ -655,7 +656,6 @@ impl SearchView {
                             }
                         }
 
-                        // Подсказки «Чья песня?» с круглыми аватарами исполнителей (24 px)
                         if ready && !self.refs.is_empty() {
                             let authors = authors_hint(&self.active_query, &self.refs);
                             if authors.len() > 1 {
@@ -665,7 +665,7 @@ impl SearchView {
                                         "Чья песня «{}»?",
                                         self.active_query
                                     ))
-                                    .font(FontId::new(12.5, FontFamily::Proportional))
+                                    .font(FontId::new(FS_SM, FontFamily::Proportional))
                                     .color(p.muted),
                                 );
                                 ui.add_space(4.0);
@@ -694,9 +694,11 @@ impl SearchView {
 
                         if !ready {
                             if trimmed.chars().count() < 2 && searchable.is_empty() {
-                                ui.centered_and_justified(|ui| {
+                                ui.add_space(32.0);
+                                ui.vertical_centered(|ui| {
                                     ui.label(
                                         egui::RichText::new("Нет доступных сервисов с поиском")
+                                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                             .color(p.muted),
                                     );
                                 });
@@ -787,7 +789,7 @@ impl SearchView {
                                                 miss.title,
                                                 fmt_ms(miss.duration_ms)
                                             ))
-                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .font(FontId::new(FS_SM, FontFamily::Proportional))
                                             .color(p.warn),
                                         );
                                         ui.add_space(4.0);
@@ -800,7 +802,7 @@ impl SearchView {
                                     for (si, sname, err) in &failed_track_secs {
                                         ui.label(
                                             egui::RichText::new(format!("{sname}: {err}"))
-                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .font(FontId::new(FS_SM, FontFamily::Proportional))
                                                 .color(p.critical),
                                         );
                                         if pill(ui, p, atlas, "Повторить", false, Some(Ic::Refresh))
@@ -818,7 +820,9 @@ impl SearchView {
                                     skeleton_rows(ui, p, 5);
                                 } else {
                                     ui.label(
-                                        egui::RichText::new("Ничего не нашлось").color(p.muted),
+                                        egui::RichText::new("Ничего не нашлось")
+                                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                            .color(p.muted),
                                     );
                                 }
                             } else {
@@ -873,7 +877,7 @@ impl SearchView {
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new("Загружаю ещё…")
-                                            .font(FontId::new(12.5, font_medium()))
+                                            .font(FontId::new(FS_SM, font_medium()))
                                             .color(p.muted),
                                     );
                                 } else if !track_more_secs.is_empty() {
@@ -915,7 +919,7 @@ impl SearchView {
                                     cap(ui, p, &sec.service_name);
                                     ui.label(
                                         egui::RichText::new(&sec.root_label)
-                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .font(FontId::new(FS_SM, FontFamily::Proportional))
                                             .color(p.muted),
                                     );
                                     ui.with_layout(
@@ -1024,7 +1028,11 @@ impl SearchView {
                                 skeleton_rows(ui, p, 4);
                             } else if let Some(ref e) = sec.error {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(e).color(p.critical));
+                                    ui.label(
+                                        egui::RichText::new(e)
+                                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                            .color(p.critical),
+                                    );
                                     if pill(ui, p, atlas, "Повторить", false, Some(Ic::Refresh))
                                         .clicked()
                                     {
@@ -1032,13 +1040,17 @@ impl SearchView {
                                     }
                                 });
                             } else if !sec.loading && sec.items.is_empty() {
-                                ui.label(egui::RichText::new("Ничего не нашлось").color(p.muted));
+                                ui.label(
+                                    egui::RichText::new("Ничего не нашлось")
+                                        .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                        .color(p.muted),
+                                );
                             } else if !everywhere && !sec.end && sec.spec_node.pageable {
                                 ui.add_space(6.0);
                                 if sec.loading {
                                     ui.label(
                                         egui::RichText::new("Загружаю ещё…")
-                                            .font(FontId::new(12.5, font_medium()))
+                                            .font(FontId::new(FS_SM, font_medium()))
                                             .color(p.muted),
                                     );
                                 } else if secondary_btn(
@@ -1098,13 +1110,14 @@ fn draw_author_chip(
     name: &str,
     pic: Option<&str>,
 ) -> bool {
-    let font = FontId::new(13.0, font_medium());
+    let font = FontId::new(FS_BODY, font_medium());
     let tw = ui
         .painter()
-        .layout_no_wrap(name.to_string(), font.clone(), p.txt)
+        .layout_no_wrap(name.to_string(), font, p.txt)
         .size()
         .x;
-    let w = (tw + 44.0).min(240.0);
+    let has_pic = pic.is_some();
+    let w = (tw + if has_pic { 44.0 } else { 24.0 }).min(240.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
@@ -1115,20 +1128,25 @@ fn draw_author_chip(
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_BTN as u8), bg);
 
-    let av = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(24.0));
-    paint_cover(ui.ctx(), ui.painter(), av, 12.0, true, pic, Ic::User, images, atlas, p);
+    let text_x = if has_pic {
+        let av = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(24.0));
+        paint_cover(ui.ctx(), ui.painter(), av, 12.0, true, pic, Ic::User, images, atlas, p);
+        av.right() + 8.0
+    } else {
+        rect.left() + 12.0
+    };
 
     text_trunc_highlighted(
         ui.painter(),
-        Pos2::new(av.right() + 8.0, rect.center().y),
+        Pos2::new(text_x, rect.center().y),
         Align2::LEFT_CENTER,
         name,
         "",
-        13.0,
+        FS_BODY,
         font_medium(),
         with_alpha(p.txt, 0.90),
         p.acc,
-        (rect.right() - av.right() - 16.0).max(20.0),
+        (rect.right() - text_x - 10.0).max(20.0),
     );
     resp.clicked()
 }
@@ -1175,12 +1193,12 @@ fn draw_lyric_hit_row(
             }
         }
         let nfmt = egui::TextFormat {
-            font_id: FontId::new(12.0, FontFamily::Proportional),
+            font_id: FontId::new(FS_SM, FontFamily::Proportional),
             color: p.muted,
             ..Default::default()
         };
         let hfmt = egui::TextFormat {
-            font_id: FontId::new(12.0, font_semibold()),
+            font_id: FontId::new(FS_SM, font_semibold()),
             color: p.acc,
             ..Default::default()
         };
@@ -1244,7 +1262,7 @@ fn draw_lyric_hit_row(
             Pos2::new(rect.right() - 10.0, cy),
             Align2::RIGHT_CENTER,
             fmt_ms(hit.duration_ms),
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(FS_SM, FontFamily::Proportional),
             p.muted,
         );
     }
@@ -1257,8 +1275,7 @@ fn draw_lyric_hit_row(
         cy
     };
 
-    // Название + кликабельный исполнитель
-    let t_font = FontId::new(13.8, font_semibold());
+    let t_font = FontId::new(FS_BODY, font_semibold());
     let title_w = ui
         .painter()
         .layout_no_wrap(hit.title.clone(), t_font.clone(), p.txt)
@@ -1271,7 +1288,7 @@ fn draw_lyric_hit_row(
         Align2::LEFT_CENTER,
         &hit.title,
         query,
-        13.8,
+        FS_BODY,
         font_semibold(),
         p.txt,
         p.acc,
@@ -1295,7 +1312,7 @@ fn draw_lyric_hit_row(
             Align2::LEFT_CENTER,
             &art_txt,
             query,
-            13.2,
+            FS_BODY,
             font_medium(),
             if art_resp.hovered() { p.acc } else { p.muted },
             p.acc,

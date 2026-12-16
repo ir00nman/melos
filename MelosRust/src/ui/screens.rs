@@ -20,23 +20,21 @@ use crate::ui::rows::{
 };
 use crate::ui::state::{
     open_node, post_ui, smart_open_artist, smart_open_track_in_album, split_artists, NavState,
-    PulseState, Screen, Sheet, UiCmd, PINS,
+    PulseState, Screen, UiCmd, PINS,
 };
 use crate::ui::theme::{
     fmt_ms, font_bold, font_medium, font_semibold, service_name_in, tracks_count, with_alpha, Look,
-    Palette, R_LG, R_MD, R_SM,
+    Palette, FS_BODY, FS_DISPLAY, FS_SM, FS_TITLE, R_LG, R_MD, R_SM,
 };
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, ScrollArea,
-    Sense, Ui, Vec2,
+    Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui,
+    Vec2,
 };
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-
-// ── Async paginated node content loader ──
 
 #[derive(Default)]
 struct NodeFetchResult {
@@ -256,8 +254,6 @@ impl NodeLoader {
     }
 }
 
-// ── Screens state holder ──
-
 pub struct ScreensState {
     loaders: HashMap<String, NodeLoader>,
     path_pending: HashMap<String, Arc<Mutex<Option<Result<NodeItem, String>>>>>,
@@ -265,7 +261,6 @@ pub struct ScreensState {
     pub node_filter: HashMap<String, String>,
     pub node_sort: HashMap<String, TrackSort>,
     node_sort_open: HashMap<String, bool>,
-    // Серверное дополнение при локальном фильтре (если мало локальных совпадений)
     node_sup_edit: HashMap<String, (String, i64)>,
     node_sup_sent: HashMap<String, String>,
     node_sup_res: HashMap<String, (String, Vec<Track>)>,
@@ -277,6 +272,9 @@ pub struct ScreensState {
     pub hist_filter: String,
     pub hist_sort: TrackSort,
     hist_sort_open: bool,
+    hist_resolved: HashMap<String, Track>,
+    hist_rev: u64,
+    hist_incoming: Arc<Mutex<Option<(u64, HashMap<String, Track>)>>>,
     pub copied_until: HashMap<String, i64>,
     fav_resolved: Vec<Track>,
     fav_rev: u64,
@@ -309,6 +307,9 @@ impl ScreensState {
             hist_filter: String::new(),
             hist_sort: TrackSort::load("history"),
             hist_sort_open: false,
+            hist_resolved: HashMap::new(),
+            hist_rev: 0,
+            hist_incoming: Arc::new(Mutex::new(None)),
             copied_until: HashMap::new(),
             fav_resolved: Vec::new(),
             fav_rev: 0,
@@ -322,7 +323,7 @@ impl ScreensState {
         }
     }
 
-    /// Сбрасывает кэш узлов при входе/выходе в сервис и ограничивает рост кэш-карт в долгой сессии.
+    /// Сбрасывает кэш узлов при смене аккаунта и ограничивает рост карт в долгой сессии.
     pub fn sync_services(&mut self) {
         let rev = SERVICES.revision();
         if rev != self.last_svc_rev {
@@ -332,6 +333,8 @@ impl ScreensState {
             self.track_related.clear();
             self.node_sup_res.clear();
             self.node_sup_sent.clear();
+            self.hist_resolved.clear();
+            self.hist_rev = 0;
         }
         let now = now_ms();
         if self.copied_until.len() > 64 {
@@ -515,7 +518,7 @@ impl ScreensState {
         };
 
         let svc = SERVICES.for_path(&path);
-        // Серверное дополнение при локальном фильтре (как в Kotlin NodeScreen: <= 3 совпадений + пауза 850 мс)
+        // Серверное дополнение при малом числе локальных совпадений (пауза 850 мс)
         if q.chars().count() >= 2 && filtered_tracks.len() <= 3 && svc.is_some() {
             let entry = self
                 .node_sup_edit
@@ -603,7 +606,6 @@ impl ScreensState {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::same(18))
                     .show(ui, |ui| {
-                        // ── Шапка плейлиста / альбома / исполнителя (вертикальный стек при ширине < 460 px) ──
                         let avail_w = ui.available_width();
                         let stacked = avail_w < 460.0;
                         let narrow = avail_w < 560.0;
@@ -620,12 +622,11 @@ impl ScreensState {
                                          copied_until: &mut HashMap<String, i64>| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                // Тип + кликабельный бейдж сервиса («Открыть в Яндекс Музыке»)
                                 ui.horizontal(|ui| {
                                     cap(ui, p, node.kind.label_ru());
                                     if let Some(ref s) = svc {
                                         let label = s.name();
-                                        let b_font = FontId::new(12.5, font_medium());
+                                        let b_font = FontId::new(FS_SM, font_medium());
                                         let bw = ui
                                             .painter()
                                             .layout_no_wrap(label.into(), b_font.clone(), p.muted)
@@ -687,7 +688,7 @@ impl ScreensState {
                                 ui.label(
                                     egui::RichText::new(&node.name)
                                         .font(FontId::new(
-                                            if narrow { 22.0 } else { 28.0 },
+                                            if narrow { FS_TITLE } else { FS_DISPLAY },
                                             font_bold(),
                                         ))
                                         .color(p.txt),
@@ -696,13 +697,12 @@ impl ScreensState {
                                     if !sum.is_empty() {
                                         ui.label(
                                             egui::RichText::new(sum)
-                                                .font(FontId::new(13.5, FontFamily::Proportional))
+                                                .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                                 .color(p.muted),
                                         );
                                     }
                                 }
 
-                                // Действия: «Скачать» + «Поделиться» + связанные узлы
                                 if !filtered_tracks.is_empty()
                                     || share_url.is_some()
                                     || !related.is_empty()
@@ -766,7 +766,7 @@ impl ScreensState {
                             });
                         };
 
-                        let hide_header_cover = is_likes_node(node);
+                        let hide_header_cover = is_likes_node(node) || node.best_cover().is_none();
                         let header_fb = match node.kind {
                             NodeKind::Artist => Ic::User,
                             NodeKind::Playlist => Ic::List,
@@ -862,7 +862,6 @@ impl ScreensState {
 
                         ui.add_space(12.0);
 
-                        // ── Фильтр и сортировка ──
                         let show_filter = total_tracks + total_dirs > 4 || !filter_text.is_empty();
                         self.last_had_filter_input = show_filter;
                         let show_sort = total_tracks > 0 && node.kind != NodeKind::Album;
@@ -920,14 +919,13 @@ impl ScreensState {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new("собираю все треки…")
-                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .font(FontId::new(FS_SM, FontFamily::Proportional))
                                         .color(p.muted),
                                 );
                             }
                             ui.add_space(8.0);
                         }
 
-                        // ── Подпапки / карточки альбомов и плейлистов ──
                         if !filtered_dirs.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::splat(6.0);
@@ -956,7 +954,6 @@ impl ScreensState {
                             ui.add_space(10.0);
                         }
 
-                        // ── Заголовок «Популярные треки» на странице исполнителя ──
                         if let Some(ref pop) = artist_pop_node {
                             if !filtered_tracks.is_empty() || pop_loading {
                                 cap(ui, p, &pop.name);
@@ -964,7 +961,6 @@ impl ScreensState {
                             }
                         }
 
-                        // ── Список треков ──
                         let likes_draggable = is_likes_collection
                             && q.is_empty()
                             && sort.key == SortKey::Service
@@ -1022,45 +1018,47 @@ impl ScreensState {
                                             Vec2::new(18.0, 50.0),
                                             Sense::drag(),
                                         );
-                                        let hresp = hresp
-                                            .on_hover_cursor(CursorIcon::Grab)
-                                            .on_hover_text("Перетащить");
-                                        if hresp.drag_started() {
-                                            self.fav_dragging_idx = Some(i);
-                                            self.fav_drag_dy = 0.0;
-                                        }
-                                        if hresp.dragged() && self.fav_dragging_idx == Some(i) {
-                                            self.fav_drag_dy += hresp.drag_delta().y;
-                                        }
-                                        if hresp.drag_stopped() && self.fav_dragging_idx == Some(i)
-                                        {
-                                            if let Some(to) = target_slot {
-                                                if to != i {
-                                                    drop_move = Some((i, to));
-                                                }
+                                        if ui.is_rect_visible(hr.expand(80.0)) {
+                                            let hresp = hresp
+                                                .on_hover_cursor(CursorIcon::Grab)
+                                                .on_hover_text("Перетащить");
+                                            if hresp.drag_started() {
+                                                self.fav_dragging_idx = Some(i);
+                                                self.fav_drag_dy = 0.0;
                                             }
-                                            self.fav_dragging_idx = None;
-                                            self.fav_drag_dy = 0.0;
-                                        }
-                                        if is_dragged {
-                                            ui.painter().rect_filled(
-                                                hr,
-                                                CornerRadius::same(R_SM as u8),
-                                                with_alpha(p.acc, 0.20),
+                                            if hresp.dragged() && self.fav_dragging_idx == Some(i) {
+                                                self.fav_drag_dy += hresp.drag_delta().y;
+                                            }
+                                            if hresp.drag_stopped() && self.fav_dragging_idx == Some(i)
+                                            {
+                                                if let Some(to) = target_slot {
+                                                    if to != i {
+                                                        drop_move = Some((i, to));
+                                                    }
+                                                }
+                                                self.fav_dragging_idx = None;
+                                                self.fav_drag_dy = 0.0;
+                                            }
+                                            if is_dragged {
+                                                ui.painter().rect_filled(
+                                                    hr,
+                                                    CornerRadius::same(R_SM as u8),
+                                                    with_alpha(p.acc, 0.20),
+                                                );
+                                            }
+                                            atlas.paint_icon(
+                                                ui.ctx(),
+                                                ui.painter(),
+                                                hr.center(),
+                                                13.0,
+                                                Ic::Grip,
+                                                if is_dragged {
+                                                    p.acc
+                                                } else {
+                                                    with_alpha(p.muted, 0.55)
+                                                },
                                             );
                                         }
-                                        atlas.paint_icon(
-                                            ui.ctx(),
-                                            ui.painter(),
-                                            hr.center(),
-                                            13.0,
-                                            Ic::Grip,
-                                            if is_dragged {
-                                                p.acc
-                                            } else {
-                                                with_alpha(p.muted, 0.55)
-                                            },
-                                        );
                                     }
                                     track_row_collection(
                                         ui,
@@ -1185,7 +1183,6 @@ impl ScreensState {
                             }
                         }
 
-                        // ── Футер / пагинация / скелетоны / ошибки ──
                         ui.add_space(10.0);
                         if (loading || pop_loading)
                             && filtered_tracks.is_empty()
@@ -1193,10 +1190,11 @@ impl ScreensState {
                         {
                             skeleton_rows(ui, p, 6);
                         } else if loading || pop_loading {
-                            ui.centered_and_justified(|ui| {
+                            ui.add_space(20.0);
+                            ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new("Загружаю…")
-                                        .font(FontId::new(13.0, font_medium()))
+                                        .font(FontId::new(FS_BODY, font_medium()))
                                         .color(p.muted),
                                 );
                             });
@@ -1204,7 +1202,7 @@ impl ScreensState {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(err)
-                                        .font(FontId::new(13.0, FontFamily::Proportional))
+                                        .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                         .color(p.critical),
                                 );
                                 ui.add_space(6.0);
@@ -1222,7 +1220,7 @@ impl ScreensState {
                                             .clicked()
                                             {
                                                 nav.login_for = Some(s.id().to_string());
-                                                nav.sheet = Some(Sheet::Settings);
+                                                nav.go(Screen::Settings);
                                             }
                                         }
                                     }
@@ -1245,14 +1243,15 @@ impl ScreensState {
                             && sup_tracks.is_empty()
                             && active_tracks_end
                         {
-                            ui.centered_and_justified(|ui| {
+                            ui.add_space(28.0);
+                            ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(if q.is_empty() {
                                         "Здесь пусто"
                                     } else {
                                         "Ничего не найдено"
                                     })
-                                    .font(FontId::new(13.5, FontFamily::Proportional))
+                                    .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                     .color(p.muted),
                                 );
                             });
@@ -1357,7 +1356,7 @@ impl ScreensState {
                     ui.add_space(64.0);
                     ui.label(
                         egui::RichText::new(e)
-                            .font(FontId::new(14.0, FontFamily::Proportional))
+                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
                             .color(p.critical),
                     );
                     ui.add_space(10.0);
@@ -1370,7 +1369,7 @@ impl ScreensState {
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         egui::RichText::new(format!("Открываю «{title}»…"))
-                            .font(FontId::new(14.0, font_medium()))
+                            .font(FontId::new(FS_BODY, font_medium()))
                             .color(p.muted),
                     );
                 });
@@ -1400,7 +1399,6 @@ impl ScreensState {
                 .map(|s| s.related_paths(&NodeItem::from_track(track.clone())))
                 .unwrap_or_default();
             let mut loaders = Vec::new();
-            // Сначала «Похожие треки», затем «Из альбома» (как в Kotlin TrackScreen)
             let mut ordered_rels: Vec<&NamedPath> = rels
                 .iter()
                 .filter(|r| r.kind == NodeKind::Track || r.kind == NodeKind::Album)
@@ -1464,7 +1462,7 @@ impl ScreensState {
                                             .as_deref()
                                             .filter(|u| u.starts_with("http"));
                                         let label = s.name();
-                                        let b_font = FontId::new(12.5, font_medium());
+                                        let b_font = FontId::new(FS_SM, font_medium());
                                         let bw = ui
                                             .painter()
                                             .layout_no_wrap(label.into(), b_font.clone(), p.muted)
@@ -1525,7 +1523,7 @@ impl ScreensState {
                                 ui.label(
                                     egui::RichText::new(track.full_title())
                                         .font(FontId::new(
-                                            if stacked { 22.0 } else { 26.0 },
+                                            if stacked { FS_TITLE } else { FS_DISPLAY },
                                             font_bold(),
                                         ))
                                         .color(p.txt),
@@ -1534,24 +1532,30 @@ impl ScreensState {
                                     if !sub.is_empty() {
                                         ui.label(
                                             egui::RichText::new(sub)
-                                                .font(FontId::new(12.5, font_medium()))
+                                                .font(FontId::new(FS_SM, font_medium()))
                                                 .color(p.warn),
                                         );
                                     }
                                 }
-                                // Кликабельные авторы, альбом, жанр, год и длительность
                                 ui.horizontal_wrapped(|ui| {
                                     for (i, name) in
                                         split_artists(&track.artists_str()).iter().enumerate()
                                     {
                                         if i > 0 {
-                                            ui.label(egui::RichText::new("·").color(p.muted));
+                                            ui.label(
+                                                egui::RichText::new("·")
+                                                    .font(FontId::new(
+                                                        FS_BODY,
+                                                        FontFamily::Proportional,
+                                                    ))
+                                                    .color(p.muted),
+                                            );
                                         }
                                         let resp = ui
                                             .add(
                                                 egui::Label::new(
                                                     egui::RichText::new(name)
-                                                        .font(FontId::new(13.5, font_medium()))
+                                                        .font(FontId::new(FS_BODY, font_medium()))
                                                         .color(p.txt),
                                                 )
                                                 .sense(Sense::click()),
@@ -1567,13 +1571,20 @@ impl ScreensState {
                                     }
                                     if let Some(ref alb) = track.album_name {
                                         if !alb.is_empty() {
-                                            ui.label(egui::RichText::new("·").color(p.muted));
+                                            ui.label(
+                                                egui::RichText::new("·")
+                                                    .font(FontId::new(
+                                                        FS_BODY,
+                                                        FontFamily::Proportional,
+                                                    ))
+                                                    .color(p.muted),
+                                            );
                                             let resp = ui
                                                 .add(
                                                     egui::Label::new(
                                                         egui::RichText::new(alb)
                                                             .font(FontId::new(
-                                                                13.0,
+                                                                FS_BODY,
                                                                 FontFamily::Proportional,
                                                             ))
                                                             .color(p.muted),
@@ -1593,13 +1604,22 @@ impl ScreensState {
                                         if !g.is_empty() {
                                             ui.label(
                                                 egui::RichText::new(format!("· {g}"))
+                                                    .font(FontId::new(
+                                                        FS_BODY,
+                                                        FontFamily::Proportional,
+                                                    ))
                                                     .color(p.muted),
                                             );
                                         }
                                     }
                                     if let Some(y) = track.year {
                                         ui.label(
-                                            egui::RichText::new(format!("· {y}")).color(p.muted),
+                                            egui::RichText::new(format!("· {y}"))
+                                                .font(FontId::new(
+                                                    FS_BODY,
+                                                    FontFamily::Proportional,
+                                                ))
+                                                .color(p.muted),
                                         );
                                     }
                                     if track.duration_ms > 0 {
@@ -1608,6 +1628,7 @@ impl ScreensState {
                                                 "· {}",
                                                 fmt_ms(track.duration_ms)
                                             ))
+                                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                             .color(p.muted),
                                         );
                                     }
@@ -1631,7 +1652,7 @@ impl ScreensState {
                                             Pos2::new(br.left() + 28.0, br.center().y),
                                             Align2::LEFT_CENTER,
                                             "Играет",
-                                            FontId::new(14.5, font_semibold()),
+                                            FontId::new(FS_BODY, font_semibold()),
                                             p.acc,
                                         );
                                     } else if primary_btn(ui, p, atlas, "Слушать", Some(Ic::Play))
@@ -1757,7 +1778,9 @@ impl ScreensState {
                             });
                         };
 
-                        if stacked {
+                        if track.best_cover().is_none() {
+                            draw_meta(ui, atlas);
+                        } else if stacked {
                             let (cov_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(cov_sz), Sense::hover());
                             paint_cover(
@@ -1795,7 +1818,6 @@ impl ScreensState {
                             });
                         }
 
-                        // Секции «Похожие треки» и «Из альбома»
                         for (r, l) in loaders.iter() {
                             let is_album = r.kind == NodeKind::Album;
                             let title = if is_album {
@@ -1852,7 +1874,7 @@ impl ScreensState {
                             } else if let Some(ref err) = l.error {
                                 ui.label(
                                     egui::RichText::new(err)
-                                        .font(FontId::new(12.5, FontFamily::Proportional))
+                                        .font(FontId::new(FS_SM, FontFamily::Proportional))
                                         .color(p.critical),
                                 );
                             } else {
@@ -1950,7 +1972,6 @@ impl ScreensState {
             if !self.fav_resolved.is_empty() {
                 sources.push(("Избранное Melos".into(), self.fav_resolved.clone()));
             }
-            // Перемежаем источники (round-robin без повторов, как в Kotlin LibraryScreen)
             let mut seen = HashSet::new();
             let max_len = sources.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
             for i in 0..max_len {
@@ -2004,7 +2025,6 @@ impl ScreensState {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::same(18))
                     .show(ui, |ui| {
-                        // Янтарный офлайн-баннер
                         if offline {
                             egui::Frame::NONE
                                 .fill(with_alpha(p.warn, if p.dark { 0.16 } else { 0.14 }))
@@ -2024,7 +2044,7 @@ impl ScreensState {
                                         );
                                         ui.label(
                                             egui::RichText::new("Нет сети — показаны скачанные")
-                                                .font(FontId::new(13.0, font_medium()))
+                                                .font(FontId::new(FS_BODY, font_medium()))
                                                 .color(p.warn),
                                         );
                                     });
@@ -2032,66 +2052,33 @@ impl ScreensState {
                             ui.add_space(10.0);
                         }
 
+                        let can_dl_lib = !offline && !filtered.is_empty();
+                        let sub = if offline {
+                            format!("Нет сети · скачано: {}", tracks_count(dl_count))
+                        } else if sources.is_empty() {
+                            "Войдите в сервис, чтобы загрузить медиатеку".into()
+                        } else {
+                            let parts: Vec<String> = sources
+                                .iter()
+                                .map(|(n, l)| format!("{n} {}", l.len()))
+                                .collect();
+                            let dl_part = if dl_count > 0 {
+                                format!(" · скачано {dl_count}")
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{} · {}{dl_part}",
+                                tracks_count(total_count),
+                                parts.join(" · ")
+                            )
+                        };
                         ui.horizontal(|ui| {
-                            let mut right_w = 0.0_f32;
-                            if total_count > 0 {
-                                right_w += sort_pill_width(ui, p, self.lib_sort) + 8.0;
-                            }
-                            let can_dl_lib = !offline && !filtered.is_empty();
-                            let dl_btn_w = if can_dl_lib {
-                                ui.painter()
-                                    .layout_no_wrap(
-                                        "Скачать".to_string(),
-                                        FontId::new(13.5, font_medium()),
-                                        p.txt,
-                                    )
-                                    .size()
-                                    .x
-                                    + 46.0
-                            } else {
-                                0.0
-                            };
-                            if can_dl_lib {
-                                right_w += dl_btn_w + 8.0;
-                            }
-                            if !offline {
-                                right_w += 42.0;
-                            }
-                            let left_w = (ui.available_width() - right_w - 8.0).max(120.0);
-                            let sub = if offline {
-                                format!("Нет сети · скачано: {}", tracks_count(dl_count))
-                            } else if sources.is_empty() {
-                                "Войдите в сервис, чтобы загрузить медиатеку".into()
-                            } else {
-                                let parts: Vec<String> = sources
-                                    .iter()
-                                    .map(|(n, l)| format!("{n} {}", l.len()))
-                                    .collect();
-                                let dl_part = if dl_count > 0 {
-                                    format!(" · скачано {dl_count}")
-                                } else {
-                                    String::new()
-                                };
-                                format!(
-                                    "{} · {}{dl_part}",
-                                    tracks_count(total_count),
-                                    parts.join(" · ")
-                                )
-                            };
-                            ui.allocate_ui(Vec2::new(left_w, 54.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Медиатека")
-                                            .font(FontId::new(28.0, font_bold()))
-                                            .color(p.txt),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(sub)
-                                            .font(FontId::new(12.5, FontFamily::Proportional))
-                                            .color(p.muted),
-                                    );
-                                });
-                            });
+                            ui.label(
+                                egui::RichText::new("Медиатека")
+                                    .font(FontId::new(FS_DISPLAY, font_bold()))
+                                    .color(p.txt),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !offline {
                                     if icon_btn(
@@ -2140,6 +2127,12 @@ impl ScreensState {
                                 }
                             });
                         });
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(FontId::new(FS_SM, FontFamily::Proportional))
+                                .color(p.muted),
+                        );
 
                         let show_lib_filter =
                             total_count > 0 || dl_count > 0 || !self.lib_filter.is_empty() || self.lib_only_dl;
@@ -2183,7 +2176,11 @@ impl ScreensState {
                         if loading && filtered.is_empty() {
                             skeleton_rows(ui, p, 8);
                         } else if filtered.is_empty() && filtered_dim.is_empty() {
-                            ui.label(egui::RichText::new("Пока пусто").color(p.muted));
+                            ui.label(
+                                egui::RichText::new("Пока пусто")
+                                    .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                    .color(p.muted),
+                            );
                         } else {
                             let lib_scope = "library";
                             if self.fav_drag_scope != lib_scope {
@@ -2243,47 +2240,50 @@ impl ScreensState {
                                                 Vec2::new(18.0, 50.0),
                                                 Sense::drag(),
                                             );
-                                            let hresp = hresp
-                                                .on_hover_cursor(CursorIcon::Grab)
-                                                .on_hover_text("Перетащить");
-                                            if hresp.drag_started() {
-                                                self.fav_dragging_idx = Some(i);
-                                                self.fav_drag_dy = 0.0;
-                                            }
-                                            if hresp.dragged() && self.fav_dragging_idx == Some(i)
-                                            {
-                                                self.fav_drag_dy += hresp.drag_delta().y;
-                                            }
-                                            if hresp.drag_stopped()
-                                                && self.fav_dragging_idx == Some(i)
-                                            {
-                                                if let Some(to) = target_slot {
-                                                    if to != i {
-                                                        drop_move = Some((i, to));
-                                                    }
+                                            if ui.is_rect_visible(hr.expand(80.0)) {
+                                                let hresp = hresp
+                                                    .on_hover_cursor(CursorIcon::Grab)
+                                                    .on_hover_text("Перетащить");
+                                                if hresp.drag_started() {
+                                                    self.fav_dragging_idx = Some(i);
+                                                    self.fav_drag_dy = 0.0;
                                                 }
-                                                self.fav_dragging_idx = None;
-                                                self.fav_drag_dy = 0.0;
-                                            }
-                                            if is_dragged {
-                                                ui.painter().rect_filled(
-                                                    hr,
-                                                    CornerRadius::same(R_SM as u8),
-                                                    with_alpha(p.acc, 0.20),
+                                                if hresp.dragged()
+                                                    && self.fav_dragging_idx == Some(i)
+                                                {
+                                                    self.fav_drag_dy += hresp.drag_delta().y;
+                                                }
+                                                if hresp.drag_stopped()
+                                                    && self.fav_dragging_idx == Some(i)
+                                                {
+                                                    if let Some(to) = target_slot {
+                                                        if to != i {
+                                                            drop_move = Some((i, to));
+                                                        }
+                                                    }
+                                                    self.fav_dragging_idx = None;
+                                                    self.fav_drag_dy = 0.0;
+                                                }
+                                                if is_dragged {
+                                                    ui.painter().rect_filled(
+                                                        hr,
+                                                        CornerRadius::same(R_SM as u8),
+                                                        with_alpha(p.acc, 0.20),
+                                                    );
+                                                }
+                                                atlas.paint_icon(
+                                                    ui.ctx(),
+                                                    ui.painter(),
+                                                    hr.center(),
+                                                    13.0,
+                                                    Ic::Grip,
+                                                    if is_dragged {
+                                                        p.acc
+                                                    } else {
+                                                        with_alpha(p.muted, 0.55)
+                                                    },
                                                 );
                                             }
-                                            atlas.paint_icon(
-                                                ui.ctx(),
-                                                ui.painter(),
-                                                hr.center(),
-                                                13.0,
-                                                Ic::Grip,
-                                                if is_dragged {
-                                                    p.acc
-                                                } else {
-                                                    with_alpha(p.muted, 0.55)
-                                                },
-                                            );
                                         }
                                         track_row_collection(
                                             ui,
@@ -2353,7 +2353,6 @@ impl ScreensState {
                                 }
                             }
 
-                            // Приглушённые нескачанные треки из офлайн-кэша (alpha = 0.45)
                             if offline && !filtered_dim.is_empty() {
                                 ui.add_space(12.0);
                                 cap(ui, p, "Не скачано (требуется сеть)");
@@ -2363,6 +2362,9 @@ impl ScreensState {
                                         Vec2::new(ui.available_width(), 52.0),
                                         Sense::click(),
                                     );
+                                    if !ui.is_rect_visible(r.expand(80.0)) {
+                                        continue;
+                                    }
                                     let cy = r.center().y;
                                     let cov = Rect::from_min_size(
                                         Pos2::new(r.left() + 8.0, cy - 18.0),
@@ -2380,7 +2382,6 @@ impl ScreensState {
                                         atlas,
                                         p,
                                     );
-                                    // Приглушающая вуаль на обложке
                                     ui.painter().rect_filled(
                                         cov,
                                         CornerRadius::same(R_SM as u8),
@@ -2393,7 +2394,7 @@ impl ScreensState {
                                         Align2::LEFT_CENTER,
                                         &s.title,
                                         &q,
-                                        13.5,
+                                        FS_BODY,
                                         font_medium(),
                                         with_alpha(p.txt, 0.45),
                                         with_alpha(p.acc, 0.60),
@@ -2405,7 +2406,7 @@ impl ScreensState {
                                         Align2::LEFT_CENTER,
                                         &s.artists,
                                         &q,
-                                        12.0,
+                                        FS_SM,
                                         FontFamily::Proportional,
                                         with_alpha(p.muted, 0.45),
                                         with_alpha(p.acc, 0.60),
@@ -2415,7 +2416,7 @@ impl ScreensState {
                                         Pos2::new(r.right() - 10.0, cy),
                                         Align2::RIGHT_CENTER,
                                         "не скачано",
-                                        FontId::new(11.5, FontFamily::Proportional),
+                                        FontId::new(FS_SM, FontFamily::Proportional),
                                         with_alpha(p.muted, 0.45),
                                     );
                                     if resp.clicked() {
@@ -2428,15 +2429,41 @@ impl ScreensState {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_history_screen(
         &mut self,
         ui: &mut Ui,
         p: &Palette,
+        look: &Look,
         nav: &mut NavState,
+        pulse: &PulseState,
         images: &mut ImageCache,
         atlas: &mut IconAtlas,
     ) {
+        let offline = NetStatus::is_offline();
+        let cur_rev = LIBRARY.history.revision();
+        if let Some((rev, map)) = self.hist_incoming.lock().take() {
+            if rev == cur_rev {
+                self.hist_resolved = map;
+            }
+        }
         let snaps = LIBRARY.history.snapshot();
+        if !offline && cur_rev != self.hist_rev {
+            self.hist_rev = cur_rev;
+            let list = snaps.clone();
+            let inc = self.hist_incoming.clone();
+            let ctx_c = ui.ctx().clone();
+            RUNTIME.spawn(async move {
+                let resolved = Library::resolve_snaps(&list).await;
+                let map: HashMap<String, Track> = resolved
+                    .into_iter()
+                    .map(|t| (t.media_id.clone(), t))
+                    .collect();
+                *inc.lock() = Some((cur_rev, map));
+                ctx_c.request_repaint();
+            });
+        }
+
         let q = self.hist_filter.trim().to_string();
         let mut shown: Vec<Snap> = if q.is_empty() {
             snaps.clone()
@@ -2469,6 +2496,17 @@ impl ScreensState {
             });
         }
 
+        let shown_tracks: Vec<Track> = shown
+            .iter()
+            .map(|s| {
+                self.hist_resolved
+                    .get(&s.media_id)
+                    .cloned()
+                    .or_else(|| LocalService::offline_track_from_snap(s))
+                    .unwrap_or_else(|| snap_to_track(s))
+            })
+            .collect();
+
         let mut remove_id: Option<String> = None;
 
         ScrollArea::vertical()
@@ -2479,22 +2517,11 @@ impl ScreensState {
                     .inner_margin(egui::Margin::same(18))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new("История")
-                                        .font(FontId::new(28.0, font_bold()))
-                                        .color(p.txt),
-                                );
-                                ui.label(
-                                    egui::RichText::new(if snaps.is_empty() {
-                                        "Здесь появится история прослушиваний".into()
-                                    } else {
-                                        tracks_count(snaps.len())
-                                    })
-                                    .font(FontId::new(12.5, FontFamily::Proportional))
-                                    .color(p.muted),
-                                );
-                            });
+                            ui.label(
+                                egui::RichText::new("История")
+                                    .font(FontId::new(FS_DISPLAY, font_bold()))
+                                    .color(p.txt),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !snaps.is_empty() {
                                     if icon_btn(
@@ -2560,6 +2587,17 @@ impl ScreensState {
                                 }
                             });
                         });
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(if snaps.is_empty() {
+                                "Здесь появится история прослушиваний".into()
+                            } else {
+                                tracks_count(snaps.len())
+                            })
+                            .font(FontId::new(FS_SM, FontFamily::Proportional))
+                            .color(p.muted),
+                        );
+
                         let show_hist_filter = snaps.len() > 4 || !self.hist_filter.is_empty();
                         self.last_had_filter_input = show_hist_filter;
                         if show_hist_filter {
@@ -2585,188 +2623,75 @@ impl ScreensState {
                         }
                         ui.add_space(10.0);
 
-                        for s in &shown {
-                            let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 54.0),
-                                Sense::click(),
-                            );
-                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let ptr_in = ui
-                                .ctx()
-                                .pointer_hover_pos()
-                                .map(|pos| r.contains(pos))
-                                .unwrap_or(false);
-                            let hovered = resp.hovered() || ptr_in;
-                            let is_cur = PLAYER.current().as_ref().map(|c| c.media_id.as_str())
-                                == Some(s.media_id.as_str());
-                            let bg = if is_cur {
-                                with_alpha(p.acc, 0.10)
-                            } else if hovered {
-                                with_alpha(p.txt, 0.05)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            if bg.a() > 0 {
-                                ui.painter()
-                                    .rect_filled(r, CornerRadius::same(R_MD as u8), bg);
-                            }
-                            let cy = r.center().y;
-                            let cov = Rect::from_min_size(
-                                Pos2::new(r.left() + 8.0, cy - 20.0),
-                                Vec2::splat(40.0),
-                            );
-                            paint_cover(
-                                ui.ctx(),
-                                ui.painter(),
-                                cov,
-                                R_SM,
-                                false,
-                                s.cover.as_deref(),
-                                Ic::Note,
+                        if shown_tracks.is_empty() && !snaps.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Ничего не найдено")
+                                        .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                        .color(p.muted),
+                                );
+                            });
+                        }
+
+                        for (i, t) in shown_tracks.iter().enumerate() {
+                            let act = track_row(
+                                ui,
+                                t,
+                                i,
+                                p,
+                                look,
+                                pulse,
                                 images,
                                 atlas,
-                                p,
+                                true,
+                                false,
+                                true,
+                                true,
+                                1.0,
+                                &q,
+                                None,
                             );
-
-                            let mut rx = r.right() - 10.0;
-                            ui.painter().text(
-                                Pos2::new(rx, cy),
-                                Align2::RIGHT_CENTER,
-                                if s.duration_ms > 0 {
-                                    fmt_ms(s.duration_ms)
-                                } else {
-                                    "LIVE".into()
-                                },
-                                FontId::new(12.0, FontFamily::Proportional),
-                                p.muted,
-                            );
-                            rx -= 48.0;
-
-                            let mut consumed = false;
-                            if hovered {
-                                let xr = Rect::from_center_size(
-                                    Pos2::new(rx - 14.0, cy),
-                                    Vec2::splat(28.0),
-                                );
-                                let mut x_ui = ui.new_child(egui::UiBuilder::new().max_rect(xr));
-                                if icon_btn(
-                                    &mut x_ui,
-                                    p,
-                                    atlas,
-                                    Ic::X,
-                                    28.0,
-                                    13.0,
-                                    false,
-                                    Some(p.muted),
-                                    false,
-                                    Some("Убрать из истории"),
-                                )
-                                .clicked()
-                                {
-                                    remove_id = Some(s.media_id.clone());
-                                    consumed = true;
-                                }
-                                rx -= 30.0;
-                                if !DOWNLOAD_INDEX.has(&s.media_id) {
-                                    let dlr = Rect::from_center_size(
-                                        Pos2::new(rx - 14.0, cy),
-                                        Vec2::splat(28.0),
-                                    );
-                                    let mut dl_ui =
-                                        ui.new_child(egui::UiBuilder::new().max_rect(dlr));
-                                    if icon_btn(
-                                        &mut dl_ui,
-                                        p,
-                                        atlas,
-                                        Ic::Download,
-                                        28.0,
-                                        14.0,
-                                        false,
-                                        None,
-                                        false,
-                                        Some("Сохранить на устройство"),
-                                    )
-                                    .clicked()
-                                    {
-                                        if let Some(dir) = crate::download::Downloads::choose_folder_for_download() {
-                                            let dir_name = dir
-                                                .file_name()
-                                                .and_then(|v| v.to_str())
-                                                .unwrap_or("папку")
-                                                .to_string();
-                                            let snap_c = s.clone();
-                                            RUNTIME.spawn(async move {
-                                                let tracks =
-                                                    Library::resolve_snaps(&[snap_c]).await;
-                                                if tracks.is_empty() {
-                                                    toast_error("Сервис этого трека сейчас недоступен");
-                                                    return;
-                                                }
-                                                let n = tracks.len();
-                                                DOWNLOADS.download_many(tracks, Some(dir));
-                                                toast_short(format!(
-                                                    "Сохраняю {} в {dir_name}",
-                                                    tracks_count(n)
-                                                ));
-                                            });
-                                        }
-                                        consumed = true;
-                                    }
-                                    rx -= 30.0;
-                                }
-                                rx -= 4.0;
+                            if act.remove {
+                                remove_id = Some(t.media_id.clone());
                             }
-
-                            let tw = (rx - cov.right() - 18.0).max(40.0);
-                            text_trunc_highlighted(
-                                ui.painter(),
-                                Pos2::new(cov.right() + 10.0, cy - 8.0),
-                                Align2::LEFT_CENTER,
-                                &s.title,
-                                &q,
-                                13.8,
-                                font_medium(),
-                                if is_cur { p.acc } else { p.txt },
-                                p.acc,
-                                tw,
-                            );
-                            let svc_name =
-                                SERVICES.by_id(&s.service).map(|sv| sv.name()).unwrap_or("");
-                            let sub = match (s.artists.trim().is_empty(), svc_name.is_empty()) {
-                                (true, true) => String::new(),
-                                (true, false) => svc_name.to_string(),
-                                (false, true) => s.artists.clone(),
-                                (false, false) => format!("{} · {svc_name}", s.artists),
-                            };
-                            text_trunc_highlighted(
-                                ui.painter(),
-                                Pos2::new(cov.right() + 10.0, cy + 9.0),
-                                Align2::LEFT_CENTER,
-                                &sub,
-                                &q,
-                                12.0,
-                                FontFamily::Proportional,
-                                p.muted,
-                                p.acc,
-                                tw,
-                            );
-
-                            if resp.clicked() && !consumed {
-                                let list = shown.clone();
-                                let target_id = s.media_id.clone();
-                                RUNTIME.spawn(async move {
-                                    let tracks = Library::resolve_snaps(&list).await;
-                                    if tracks.is_empty() {
-                                        toast_error("Сервисы этих треков сейчас недоступны");
-                                        return;
-                                    }
-                                    let start = tracks
+                            if act.play {
+                                let target_id = t.media_id.clone();
+                                if self.hist_resolved.contains_key(&target_id)
+                                    || DOWNLOAD_INDEX.has(&target_id)
+                                {
+                                    let ready: Vec<Track> = shown
                                         .iter()
-                                        .position(|t| t.media_id == target_id)
-                                        .unwrap_or(0);
-                                    PLAYER.play_list(tracks, start, Some("История".into()));
-                                    post_ui(UiCmd::BrainWave(1.0));
-                                });
+                                        .filter_map(|s| {
+                                            self.hist_resolved
+                                                .get(&s.media_id)
+                                                .cloned()
+                                                .or_else(|| LocalService::offline_track_from_snap(s))
+                                        })
+                                        .collect();
+                                    if let Some(start) =
+                                        ready.iter().position(|tr| tr.media_id == target_id)
+                                    {
+                                        PLAYER.play_list(ready, start, Some("История".into()));
+                                        post_ui(UiCmd::BrainWave(1.0));
+                                    }
+                                } else {
+                                    // Если фоновая догрузка ещё не успела, резолвим окно вокруг кликнутого трека.
+                                    let win_start = i.saturating_sub(40);
+                                    let win_end = (i + 100).min(shown.len());
+                                    let slice = shown[win_start..win_end].to_vec();
+                                    RUNTIME.spawn(async move {
+                                        let tracks = Library::resolve_snaps(&slice).await;
+                                        let Some(start) =
+                                            tracks.iter().position(|tr| tr.media_id == target_id)
+                                        else {
+                                            toast_error("Трек сейчас недоступен");
+                                            return;
+                                        };
+                                        PLAYER.play_list(tracks, start, Some("История".into()));
+                                        post_ui(UiCmd::BrainWave(1.0));
+                                    });
+                                }
                             }
                         }
                     });
@@ -2806,18 +2731,17 @@ impl ScreensState {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new("Загрузки")
-                                .font(FontId::new(28.0, font_bold()))
+                                .font(FontId::new(FS_DISPLAY, font_bold()))
                                 .color(p.txt),
                         );
                         ui.add_space(4.0);
-                        // Счётчик загруженных треков + путь папки
                         ui.label(
                             egui::RichText::new(format!(
                                 "Загружено: {} · {}",
                                 tracks_count(indexed.len()),
                                 folder.display()
                             ))
-                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .font(FontId::new(FS_SM, FontFamily::Proportional))
                             .color(p.muted),
                         );
                         ui.add_space(8.0);
@@ -2864,7 +2788,7 @@ impl ScreensState {
                                     Pos2::new(r.left() + 30.0, r.center().y),
                                     Align2::LEFT_CENTER,
                                     label,
-                                    FontId::new(13.5, font_medium()),
+                                    FontId::new(FS_BODY, font_medium()),
                                     p.txt,
                                     (r.width() - 140.0).max(40.0),
                                 );
@@ -2872,7 +2796,7 @@ impl ScreensState {
                                     Pos2::new(r.right() - 8.0, r.center().y),
                                     Align2::RIGHT_CENTER,
                                     status_txt,
-                                    FontId::new(12.5, font_medium()),
+                                    FontId::new(FS_SM, font_medium()),
                                     status_col,
                                 );
                             }
@@ -2884,7 +2808,7 @@ impl ScreensState {
                                 ui.add_space(48.0);
                                 ui.label(
                                     egui::RichText::new("Скачанное появится здесь")
-                                        .font(FontId::new(14.0, FontFamily::Proportional))
+                                        .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                         .color(p.muted),
                                 );
                             });
@@ -2916,5 +2840,71 @@ impl ScreensState {
                         }
                     });
             });
+    }
+}
+
+fn snap_to_track(s: &Snap) -> Track {
+    let (parsed_svc, raw_id) = crate::core::model::parse_media_id(&s.media_id);
+    let service_id = if s.service.is_empty() {
+        parsed_svc.to_string()
+    } else {
+        s.service.clone()
+    };
+    let id = raw_id.to_string();
+    let artist_names = if s.artists.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![s.artists.clone()]
+    };
+    Track {
+        node_path: format!("{service_id}/track-{id}"),
+        id,
+        service_id,
+        media_id: s.media_id.clone(),
+        title: s.title.clone(),
+        subtitle: None,
+        artist_ids: Vec::new(),
+        artist_names,
+        duration_ms: s.duration_ms,
+        sources: Vec::new(),
+        album_id: None,
+        album_name: s.album.clone(),
+        small_cover_url: s.cover.clone(),
+        big_cover_url: s.cover.clone(),
+        service_url: None,
+        genre: None,
+        explicit: false,
+        index_in_album: None,
+        year: None,
+        gain_db: None,
+        peak: None,
+        extra: HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_to_track_preserves_service_and_id() {
+        let snap = Snap {
+            media_id: "ynd_123456".into(),
+            service: "ynd".into(),
+            title: "Test Track".into(),
+            artists: "Artist A".into(),
+            album: Some("Album X".into()),
+            cover: Some("https://example.com/200x200".into()),
+            duration_ms: 210_000,
+            at: 1,
+        };
+        let t = snap_to_track(&snap);
+        assert_eq!(t.service_id, "ynd");
+        assert_eq!(t.id, "123456");
+        assert_eq!(t.media_id, "ynd_123456");
+        assert_eq!(t.node_path, "ynd/track-123456");
+        assert_eq!(t.artists_str(), "Artist A");
+        assert_eq!(t.album_name.as_deref(), Some("Album X"));
+        assert_eq!(t.small_cover(), Some("https://example.com/200x200"));
     }
 }

@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -415,8 +416,63 @@ pub fn toast_long(text: impl Into<String>) {
     push_toast(text.into(), false, 5200);
 }
 
+static LOG_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static LOG_PRUNED: AtomicBool = AtomicBool::new(false);
+
+pub fn log_error(text: &str) {
+    #[cfg(not(feature = "github-release"))]
+    {
+        write_log_to_dir(&PATHS.logs, "ERROR", text);
+    }
+    #[cfg(feature = "github-release")]
+    {
+        let _ = text;
+    }
+}
+
+#[cfg(not(feature = "github-release"))]
+fn write_log_to_dir(dir: &Path, level: &str, text: &str) {
+    let _g = LOG_LOCK.lock();
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if !LOG_PRUNED.swap(true, Ordering::Relaxed) {
+        prune_old_logs(dir, 14);
+    }
+    let now = chrono::Local::now();
+    let path = dir.join(format!("melos-{}.log", now.format("%Y-%m-%d")));
+    let clean = text.replace(['\r', '\n'], " ");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] [{}] {}", now.format("%Y-%m-%d %H:%M:%S"), level, clean);
+    }
+}
+
+#[cfg(not(feature = "github-release"))]
+fn prune_old_logs(dir: &Path, keep_days: u64) {
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(keep_days * 86_400))
+        .unwrap_or(UNIX_EPOCH);
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let is_log = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("melos-") && n.ends_with(".log"));
+        if !is_log {
+            continue;
+        }
+        if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
+            if m < cutoff {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 pub fn toast_error(text: impl Into<String>) {
-    push_toast(text.into(), true, 4200);
+    let msg = text.into();
+    log_error(&msg);
 }
 
 fn push_toast(text: String, error: bool, dur_ms: i64) {
@@ -636,3 +692,25 @@ pub static HTTP_STATELESS: Lazy<reqwest::Client> = Lazy::new(|| {
         .build()
         .expect("reqwest stateless client")
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_error_never_pushes_screen_toast() {
+        TOASTS.lock().clear();
+        toast_error("test silent error");
+        assert!(active_toasts().is_empty());
+    }
+
+    #[cfg(not(feature = "github-release"))]
+    #[test]
+    fn write_log_to_dir_appends_timestamped_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log_to_dir(dir.path(), "ERROR", "sample failure\nline2");
+        let name = format!("melos-{}.log", chrono::Local::now().format("%Y-%m-%d"));
+        let content = fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(content.contains("[ERROR] sample failure line2"));
+    }
+}

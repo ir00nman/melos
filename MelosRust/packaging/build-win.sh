@@ -19,9 +19,13 @@ export PATH="$HOME/.cargo/bin:$PATH"
 if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
   echo "==> Building Melos ${VERSION} for Windows (${TARGET}) with static CRT..."
   CRT_FLAGS="-C target-feature=+crt-static"
-  if ! (cd "$RUST_DIR" && RUSTFLAGS="${RUSTFLAGS:-} ${CRT_FLAGS}" cargo xwin build --release --target "$TARGET"); then
+  CARGO_EXTRA=()
+  if [[ "${MELOS_GITHUB_RELEASE:-0}" == "1" ]]; then
+    CARGO_EXTRA+=(--features github-release)
+  fi
+  if ! (cd "$RUST_DIR" && RUSTFLAGS="${RUSTFLAGS:-} ${CRT_FLAGS}" cargo xwin build --release --target "$TARGET" ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"}); then
     echo "WARN: static CRT build failed, retrying with dynamic CRT..." >&2
-    (cd "$RUST_DIR" && cargo xwin build --release --target "$TARGET")
+    (cd "$RUST_DIR" && cargo xwin build --release --target "$TARGET" ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"})
   fi
 fi
 

@@ -25,11 +25,9 @@ pub enum Ic {
     Download,
     Queue,
     Lyrics,
-    Moon,
     ChevronDown,
+    ChevronUp,
     Eq,
-    Volume,
-    Mute,
     Folder,
     Wave,
     Radio,
@@ -58,10 +56,6 @@ pub enum Ic {
 pub struct IconAtlas {
     icons: HashMap<Ic, TextureHandle>,
     logos: HashMap<&'static str, TextureHandle>,
-    cover_glow_a: Option<TextureHandle>,
-    cover_glow_b: Option<TextureHandle>,
-    cover_patterns: HashMap<u8, TextureHandle>,
-    cover_heart: Option<TextureHandle>,
 }
 
 impl IconAtlas {
@@ -69,10 +63,6 @@ impl IconAtlas {
         Self {
             icons: HashMap::new(),
             logos: HashMap::new(),
-            cover_glow_a: None,
-            cover_glow_b: None,
-            cover_patterns: HashMap::new(),
-            cover_heart: None,
         }
     }
 
@@ -144,247 +134,6 @@ impl IconAtlas {
             tint,
         );
         true
-    }
-
-    pub fn cover_placeholder_textures(
-        &mut self,
-        ctx: &Context,
-        fallback: Ic,
-    ) -> (egui::TextureId, egui::TextureId, egui::TextureId) {
-        let kind: u8 = match fallback {
-            Ic::Note => 0,
-            Ic::Disc => 1,
-            Ic::List => 2,
-            Ic::Wave | Ic::Radio => 3,
-            Ic::User => 4,
-            Ic::Heart | Ic::HeartOn => 6,
-            _ => 5,
-        };
-        let glow_a = self.cover_glow_a.get_or_insert_with(|| {
-            let img = build_cover_glow_image(128, 0.24, 0.22, 0.92, 1.85);
-            ctx.load_texture("cover_glow_a", img, TextureOptions::LINEAR)
-        });
-        let glow_b = self.cover_glow_b.get_or_insert_with(|| {
-            let img = build_cover_glow_image(128, 0.80, 0.82, 0.85, 2.0);
-            ctx.load_texture("cover_glow_b", img, TextureOptions::LINEAR)
-        });
-        let pat = self.cover_patterns.entry(kind).or_insert_with(|| {
-            let img = build_cover_pattern_image(kind, 256);
-            ctx.load_texture(format!("cover_pat_{kind}"), img, TextureOptions::LINEAR)
-        });
-        (glow_a.id(), glow_b.id(), pat.id())
-    }
-
-    pub fn cover_heart_texture(&mut self, ctx: &Context) -> egui::TextureId {
-        let tex = self.cover_heart.get_or_insert_with(|| {
-            let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="4.3 5.23 15.4 15.4" width="384" height="384"><path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.3a4.3 4.3 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z" fill="#FFFFFF"/></svg>"##;
-            rasterize_svg(ctx, "cover_heart_full", svg, 384)
-        });
-        tex.id()
-    }
-}
-
-pub fn build_cover_glow_image(
-    sz: usize,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    power: f32,
-) -> ColorImage {
-    let mut pixels = Vec::with_capacity(sz * sz);
-    let inv = 1.0 / sz.max(1) as f32;
-    let rad = radius.max(0.01);
-    for y in 0..sz {
-        let v = (y as f32 + 0.5) * inv;
-        for x in 0..sz {
-            let u = (x as f32 + 0.5) * inv;
-            let d = ((u - cx).hypot(v - cy) / rad).clamp(0.0, 1.0);
-            let a = (1.0 - d).powf(power);
-            let av = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixels.push(Color32::from_rgba_premultiplied(av, av, av, av));
-        }
-    }
-    ColorImage {
-        size: [sz, sz],
-        pixels,
-    }
-}
-
-#[inline]
-fn smooth_dot(dist: f32, rad: f32, aa: f32) -> f32 {
-    let t = ((rad + aa - dist) / (2.0 * aa)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn smooth_ring(r: f32, target: f32, half_w: f32, aa: f32) -> f32 {
-    smooth_dot((r - target).abs(), half_w, aa)
-}
-
-pub fn build_cover_pattern_image(kind: u8, sz: usize) -> ColorImage {
-    let mut pixels = Vec::with_capacity(sz * sz);
-    let inv = 1.0 / sz.max(1) as f32;
-    let aa = inv * 1.35;
-    let eq_heights = [0.38_f32, 0.62, 0.48, 0.80, 0.56, 0.72, 0.44, 0.64, 0.34];
-
-    for y in 0..sz {
-        let v = (y as f32 + 0.5) * inv;
-        let dy = v - 0.5;
-        for x in 0..sz {
-            let u = (x as f32 + 0.5) * inv;
-            let dx = u - 0.5;
-            let r = dx.hypot(dy);
-            let angle = dy.atan2(dx);
-
-            let diag = (1.0 - (u + v) * 0.5).clamp(0.0, 1.0);
-            let sheen = 0.05 * diag * diag;
-
-            let cf_t = ((r - 0.14) / 0.14).clamp(0.0, 1.0);
-            let center_fade = cf_t * cf_t * (3.0 - 2.0 * cf_t);
-
-            let mut pat = 0.0_f32;
-            match kind {
-                // Track (Ic::Note): Melos dot-matrix field + two concentric dotted orbital rings
-                0 => {
-                    let cols = 16.0_f32;
-                    let gx = (u * cols).floor() + 0.5;
-                    let gy = (v * cols).floor() + 0.5;
-                    let d = (u - gx / cols).hypot(v - gy / cols);
-                    let edge_fade = (1.0 - (r / 0.62).powf(2.2)).clamp(0.0, 1.0);
-                    let dot = smooth_dot(d, 0.0085, aa) * 0.32 * edge_fade * center_fade;
-                    pat = pat.max(dot);
-
-                    for &(orb_r, n_dots, amp) in &[(0.27_f32, 28_usize, 0.55_f32), (0.39, 40, 0.42)] {
-                        if (r - orb_r).abs() < 0.03 {
-                            let step = std::f32::consts::TAU / n_dots as f32;
-                            let idx = (angle.rem_euclid(std::f32::consts::TAU) / step).round();
-                            let a_dot = idx * step;
-                            let px = 0.5 + a_dot.cos() * orb_r;
-                            let py = 0.5 + a_dot.sin() * orb_r;
-                            let od = smooth_dot((u - px).hypot(v - py), 0.0115, aa) * amp;
-                            pat = pat.max(od);
-                        }
-                    }
-                }
-                // Album (Ic::Disc): minimalist vinyl with fine concentric grooves & specular sheen + corner halftone
-                1 => {
-                    if (0.20..=0.465).contains(&r) {
-                        let wave = 0.5 + 0.5 * ((r - 0.20) * 145.0).cos();
-                        let groove = wave.powf(3.0);
-                        let spec = 0.32 + 0.68 * (2.0 * angle + 1.1).cos().abs().powf(2.4);
-                        pat = pat.max(groove * spec * 0.44);
-                    }
-                    pat = pat.max(smooth_ring(r, 0.455, 0.0045, aa) * 0.52);
-                    pat = pat.max(smooth_ring(r, 0.215, 0.0045, aa) * 0.48);
-
-                    if r > 0.45 {
-                        let cols = 12.0_f32;
-                        let gx = (u * cols).floor() + 0.5;
-                        let gy = (v * cols).floor() + 0.5;
-                        let d = (u - gx / cols).hypot(v - gy / cols);
-                        let ht = smooth_dot(d, 0.009, aa) * 0.28;
-                        pat = pat.max(ht);
-                    }
-                }
-                // Playlist (Ic::List): 9 editorial dot-matrix equalizer columns
-                2 => {
-                    let n = eq_heights.len();
-                    for (i, &h_norm) in eq_heights.iter().enumerate() {
-                        let cu = 0.18 + (i as f32 / (n - 1) as f32) * 0.64;
-                        if (u - cu).abs() <= 0.036 {
-                            let half_h = h_norm * 0.34;
-                            let step_y = 0.044_f32;
-                            let rows = (half_h / step_y).floor() as i32;
-                            let ry = ((v - 0.5) / step_y).round() as i32;
-                            if ry.abs() <= rows {
-                                let cy_dot = 0.5 + ry as f32 * step_y;
-                                let d = (u - cu).hypot(v - cy_dot);
-                                let col_fade = 1.0 - (ry.abs() as f32 / (rows.max(1) as f32 + 1.0)) * 0.35;
-                                let dot = smooth_dot(d, 0.014, aa) * 0.58 * col_fade * (0.22 + 0.78 * center_fade);
-                                pat = pat.max(dot);
-                            }
-                        }
-                    }
-                }
-                // Radio / Wave (Ic::Wave | Ic::Radio): 3 harmonic sine-wave dot ribbons + subtle resonance rings
-                3 => {
-                    pat = pat.max(smooth_ring(r, 0.30, 0.0035, aa) * 0.34);
-                    pat = pat.max(smooth_ring(r, 0.42, 0.0035, aa) * 0.24);
-                    let waves = [
-                        (0.085_f32, 2.2_f32, 0.0_f32, 0.62_f32),
-                        (0.060, 3.1, 1.35, 0.44),
-                        (0.045, 1.7, 2.60, 0.32),
-                    ];
-                    let cols = 26.0_f32;
-                    let gx = ((u - 0.08) / 0.84 * cols).round();
-                    if (0.0..=cols).contains(&gx) {
-                        let dot_u = 0.08 + gx / cols * 0.84;
-                        let env = ((gx / cols) * std::f32::consts::PI).sin();
-                        for &(amp, freq, phase, alpha) in &waves {
-                            let dot_v = 0.5 + amp * env * (dot_u * std::f32::consts::TAU * freq + phase).sin();
-                            let d = (u - dot_u).hypot(v - dot_v);
-                            let dot = smooth_dot(d, 0.011, aa) * alpha * (0.25 + 0.75 * center_fade);
-                            pat = pat.max(dot);
-                        }
-                    }
-                }
-                // Artist (Ic::User): studio spotlight glow + concentric halo rings + radial halftone backdrop
-                4 => {
-                    let spot_d = (u - 0.5).hypot(v - 0.30);
-                    let spot = (1.0 - (spot_d / 0.48).clamp(0.0, 1.0)).powf(2.0) * 0.26;
-                    pat = pat.max(spot);
-                    for &(hr, alpha) in &[(0.25_f32, 0.46_f32), (0.34, 0.34), (0.43, 0.22)] {
-                        pat = pat.max(smooth_ring(r, hr, 0.0035, aa) * alpha);
-                    }
-                    let cols = 18.0_f32;
-                    let gx = (u * cols).floor() + 0.5;
-                    let gy = (v * cols).floor() + 0.5;
-                    let d = (u - gx / cols).hypot(v - gy / cols);
-                    let radial = (1.0 - (r / 0.58).powf(1.8)).clamp(0.0, 1.0);
-                    pat = pat.max(smooth_dot(d, 0.0075, aa) * 0.30 * radial * center_fade);
-                }
-                // Likes (Ic::Heart / Ic::HeartOn): radial dot-matrix aura + concentric rings framing a large open center for the heart
-                6 => {
-                    for &(hr, alpha) in &[(0.34_f32, 0.34_f32), (0.44, 0.22)] {
-                        pat = pat.max(smooth_ring(r, hr, 0.0035, aa) * alpha);
-                    }
-                    let cols = 16.0_f32;
-                    let gx = (u * cols).floor() + 0.5;
-                    let gy = (v * cols).floor() + 0.5;
-                    let d = (u - gx / cols).hypot(v - gy / cols);
-                    let open_t = ((r - 0.24) / 0.12).clamp(0.0, 1.0);
-                    let open_fade = open_t * open_t * (3.0 - 2.0 * open_t);
-                    let radial = (1.0 - (r / 0.62).powf(2.0)).clamp(0.0, 1.0);
-                    pat = pat.max(smooth_dot(d, 0.0085, aa) * 0.32 * radial * open_fade);
-                }
-                // Folder / Local / Other: architectural dot-matrix lattice + corner frame markers
-                _ => {
-                    let cols = 14.0_f32;
-                    let gx = (u * cols).floor() + 0.5;
-                    let gy = (v * cols).floor() + 0.5;
-                    let d = (u - gx / cols).hypot(v - gy / cols);
-                    let edge_fade = (1.0 - (r / 0.60).powf(2.4)).clamp(0.0, 1.0);
-                    pat = pat.max(smooth_dot(d, 0.009, aa) * 0.34 * edge_fade * center_fade);
-
-                    let ax = (u - 0.5).abs();
-                    let ay = (v - 0.5).abs();
-                    let in_corner_x = (0.26..=0.38).contains(&ax) && (ay - 0.38).abs() < 0.006;
-                    let in_corner_y = (0.26..=0.38).contains(&ay) && (ax - 0.38).abs() < 0.006;
-                    if in_corner_x || in_corner_y {
-                        pat = pat.max(0.46);
-                    }
-                }
-            }
-
-            let out = (pat + sheen).clamp(0.0, 1.0);
-            let av = (out * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixels.push(Color32::from_rgba_premultiplied(av, av, av, av));
-        }
-    }
-
-    ColorImage {
-        size: [sz, sz],
-        pixels,
     }
 }
 
@@ -464,11 +213,9 @@ fn icon_svg(id: Ic) -> String {
         Ic::Download => linear_svg(&["M12 4v11", "M7 10.5l5 5 5-5", "M5 19.5h14"]),
         Ic::Queue => linear_svg(&["M4 6h12M4 11h12M4 16h7", "M15.2 14.2v5.6l4.6-2.8z"]),
         Ic::Lyrics => linear_svg(&["M5 6.5h14M5 11h10M5 15.5h12M5 20h6"]),
-        Ic::Moon => linear_svg(&["M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"]),
         Ic::ChevronDown => linear_svg(&["M6 9.5l6 6 6-6"]),
+        Ic::ChevronUp => linear_svg(&["M6 14.5l6-6 6 6"]),
         Ic::Eq => linear_svg(&["M6 4v16M12 4v16M18 4v16", "M4 13h4v2.6H4zM10 7h4v2.6h-4zM16 15h4v2.6h-4z"]),
-        Ic::Volume => linear_svg(&["M12 5.5v13l-4.5-4H4V9.5h3.5z", "M15.5 9a4 4 0 0 1 0 6", "M18 6.5a7.5 7.5 0 0 1 0 11"]),
-        Ic::Mute => linear_svg(&["M12 5.5v13l-4.5-4H4V9.5h3.5z", "M16 9.5l5 5M21 9.5l-5 5"]),
         Ic::Folder => linear_svg(&["M3.5 7a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"]),
         Ic::Wave => linear_svg(&["M2.5 15c2.5-8 5-8 7.5 0s5 8 7.5 0c1-3 2-4.6 4-5"]),
         Ic::Radio => linear_svg(&["M12 12m-1.6 0a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0", "M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6", "M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4"]),
@@ -504,38 +251,5 @@ fn service_logo_svg(id: &str) -> &'static str {
         "ytm" => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#FF0000" d="M6 0h12a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z"/><path fill="#FFFFFF" fill-rule="evenodd" d="M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zm0 1.4a6.1 6.1 0 1 1 0 12.2 6.1 6.1 0 0 1 0-12.2z"/><path fill="#FFFFFF" d="M10 8.5l6 3.5-6 3.5z"/></svg>"##,
         "spotify" => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#1DB954" d="M6 0h12a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z"/><g transform="translate(2.4 2.4) scale(0.8)"><path fill="#FFFFFF" d="M19.1 10.65c-3.85-2.29-10.2-2.5-13.88-1.38a1.12 1.12 0 0 1-.65-2.15c4.23-1.28 11.24-1.03 15.68 1.6a1.12 1.12 0 0 1-1.15 1.93zM17.9 14.08a.94.94 0 0 1-1.29.31c-3.22-1.98-8.13-2.55-11.94-1.4a.94.94 0 1 1-.54-1.8c4.35-1.32 9.77-.68 13.46 1.59.44.27.58.85.31 1.3zM16.51 17.37a.75.75 0 0 1-1.03.25c-2.82-1.72-6.37-2.11-10.55-1.16a.75.75 0 0 1-.33-1.46c4.57-1.04 8.5-.59 11.66 1.34.36.22.47.68.25 1.03z"/></g></svg>"##,
         _ => "",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cover_placeholder_generators_produce_valid_artwork() {
-        let glow = build_cover_glow_image(128, 0.24, 0.22, 0.92, 1.85);
-        assert_eq!(glow.size, [128, 128]);
-        assert!(glow.pixels.iter().any(|c| c.a() > 200));
-        for px in &glow.pixels {
-            assert_eq!(px.r(), px.a());
-            assert_eq!(px.g(), px.a());
-            assert_eq!(px.b(), px.a());
-        }
-
-        let mut prev_hashes = Vec::new();
-        for kind in 0..=6 {
-            let pat = build_cover_pattern_image(kind, 256);
-            assert_eq!(pat.size, [256, 256]);
-            let non_zero = pat.pixels.iter().filter(|c| c.a() > 10).count();
-            assert!(non_zero > 500, "kind {kind} pattern too empty: {non_zero}");
-            for px in &pat.pixels {
-                assert_eq!(px.r(), px.a());
-                assert_eq!(px.g(), px.a());
-                assert_eq!(px.b(), px.a());
-            }
-            let sig: Vec<u8> = pat.pixels.iter().step_by(97).map(|c| c.a()).collect();
-            assert!(!prev_hashes.contains(&sig), "kind {kind} duplicate pattern");
-            prev_hashes.push(sig);
-        }
     }
 }

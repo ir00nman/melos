@@ -5,7 +5,7 @@ use crate::ui::brain::{smooth01, BrainEngine, DotCoverState};
 use crate::ui::icons::IconAtlas;
 use crate::ui::images::ImageCache;
 use crate::ui::state::{ImmersionState, LyricsTracker, PulseState};
-use crate::ui::theme::{font_bold, lerp_c, with_alpha, Accent, Look, Palette};
+use crate::ui::theme::{font_bold, lerp_c, with_alpha, Accent, Look, Palette, FS_DISPLAY};
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Ui, Vec2};
 use std::sync::Arc;
@@ -214,7 +214,6 @@ impl ImmersionFxState {
             self.bd_blob_turn = (self.bd_blob_turn + 1) % 3;
         }
 
-        // 1) Backdrop в режиме обложки (p.covered): 3 дрейфующих пятна (1-в-1 с Kotlin Vibe.kt)
         if p.covered && self.cover_glow_alpha > 0.01 {
             let time_s = if animate { (now % 10_000_000) as f32 / 1000.0 } else { 0.0 };
             for i in 0..3 {
@@ -396,7 +395,6 @@ impl ImmersionFxState {
             }
         }
 
-        // 3) CoverGlow: 2 мягких угловых ореола (0.86w, 0.10h) и (0.08w, 0.95h) — 1-в-1 с Kotlin Effects.kt
         if self.cover_glow_alpha > 0.01 {
             let light_k = if p.dark { 1.0 } else { 0.65 };
             let a_main = 0.14 * light_k * self.cover_glow_alpha;
@@ -857,8 +855,7 @@ impl ImmersionFxState {
         );
         if self.lyrics_cache_key != cache_key || self.lyrics_galleys.len() != clean.len() {
             self.lyrics_cache_key = cache_key;
-            // Постоянный размер и ширина вёрстки для всех строк — рамки и переносы никогда не скачут
-            let font = FontId::new(23.5, font_bold());
+            let font = FontId::new(FS_DISPLAY, font_bold());
             self.lyrics_galleys = ui.ctx().fonts(|fonts| {
                 clean
                     .iter()

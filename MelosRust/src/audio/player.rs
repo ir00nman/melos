@@ -11,7 +11,7 @@ use crate::services::SERVICES;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use rand::seq::SliceRandom;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,10 +100,8 @@ struct PlayerInner {
     deck: Option<Arc<DeckHandle>>,
     xf_deck: Option<Arc<DeckHandle>>,
     status_override: Option<DeckStatus>,
-    volume: i32,
     shuffle: bool,
     repeat: RepeatMode,
-    rate: f32,
     quality: Quality,
     normalize: bool,
     eq_on: bool,
@@ -114,7 +112,6 @@ struct PlayerInner {
     xf_out_sec: f32,
     xf_in_sec: f32,
     xf_no_same_album: bool,
-    sleep_at_ms: Option<i64>,
     like_failed_at: i64,
     started_at_ms: i64,
     saved_pos_ms: i64,
@@ -133,7 +130,6 @@ pub struct Player {
     rev: AtomicU64,
     last_end_handled: AtomicU64,
     fallback_tried_gen: AtomicU64,
-    last_sleep_fade: AtomicI64,
 }
 
 struct ExtendingGuard;
@@ -145,7 +141,6 @@ impl Drop for ExtendingGuard {
 
 impl Player {
     fn new() -> Self {
-        let vol = SETTINGS.i64("volume").unwrap_or(80).clamp(0, 100) as i32;
         let shuffle = SETTINGS.bool("shuffle").unwrap_or(false);
         let repeat = SETTINGS
             .string("repeat")
@@ -188,10 +183,8 @@ impl Player {
                 deck: None,
                 xf_deck: None,
                 status_override: None,
-                volume: vol,
                 shuffle,
                 repeat,
-                rate: 1.0,
                 quality,
                 normalize,
                 eq_on,
@@ -202,7 +195,6 @@ impl Player {
                 xf_out_sec,
                 xf_in_sec,
                 xf_no_same_album,
-                sleep_at_ms: None,
                 like_failed_at: 0,
                 started_at_ms: 0,
                 saved_pos_ms: 0,
@@ -217,7 +209,6 @@ impl Player {
             rev: AtomicU64::new(1),
             last_end_handled: AtomicU64::new(0),
             fallback_tried_gen: AtomicU64::new(0),
-            last_sleep_fade: AtomicI64::new(0),
         }
     }
 
@@ -302,7 +293,6 @@ impl Player {
             xf_out,
             xf_in,
             xf_no_alb,
-            sleep_at,
         ) = {
             let g = self.inner.read();
             let fin = g.deck.as_ref().map(|d| d.is_finished()).unwrap_or(false);
@@ -346,34 +336,11 @@ impl Player {
                 g.xf_out_sec,
                 g.xf_in_sec,
                 g.xf_no_same_album,
-                g.sleep_at_ms,
             )
         };
 
         if is_playing && consec_errors > 0 {
             self.inner.write().consec_errors = 0;
-        }
-
-        // Sleep timer check (8s fade across both active decks)
-        if let Some(at) = sleep_at {
-            let left = at - now_ms();
-            if left <= 0 {
-                self.inner.write().sleep_at_ms = None;
-                self.pause();
-                self.apply_volume();
-                toast_short("Спокойной ночи — таймер сна остановил музыку");
-            } else if left < 8000 {
-                let k = (left as f32 / 8000.0).clamp(0.0, 1.0);
-                // Вычисляем базовую громкость ДО взятия self.inner.read(), чтобы исключить дедлок RwLock
-                let base = self.effective_linear_gain();
-                let g = self.inner.read();
-                if let Some(ref d) = g.deck {
-                    d.set_gain(base * k);
-                }
-                if let Some(ref d) = g.xf_deck {
-                    d.set_gain(base * k);
-                }
-            }
         }
 
         if finished && !self.is_fading_current() {
@@ -389,13 +356,13 @@ impl Player {
             if !ever_played {
                 if let Some(track) = cur_track.take() {
                     if self.fallback_tried_gen.swap(cur_gen, Ordering::SeqCst) != cur_gen {
-                        let (eq, rate, start_ms) = {
+                        let (eq, start_ms) = {
                             let mut g = self.inner.write();
                             if let Some(old) = g.deck.take() {
                                 self.engine.remove_deck(&old);
                             }
                             g.status_override = Some(DeckStatus::Opening);
-                            (self.eq_params_locked(&g), g.rate, g.saved_pos_ms)
+                            (self.eq_params_locked(&g), g.saved_pos_ms)
                         };
                         let gain = self.linear_gain_for(Some(&track));
                         RUNTIME.spawn(async move {
@@ -418,7 +385,6 @@ impl Player {
                                         ua.clone(),
                                         start_ms,
                                         gain,
-                                        rate,
                                         eq,
                                         true,
                                     );
@@ -510,11 +476,11 @@ impl Player {
         start_gen: u64,
         fallback_on_fail: bool,
     ) {
-        let (track, old_track, eq, rate) = {
+        let (track, old_track, eq) = {
             let g = self.inner.read();
             let Some(t) = g.queue.get(next_idx).cloned() else { return; };
             let ot = if g.index >= 0 { g.queue.get(g.index as usize).cloned() } else { None };
-            (t, ot, self.eq_params_locked(&g), g.rate)
+            (t, ot, self.eq_params_locked(&g))
         };
         let resolved = Self::resolve_track_url(&track).await;
         let url_and_src = match resolved {
@@ -541,7 +507,6 @@ impl Player {
             ua.clone(),
             0,
             0.0,
-            rate,
             eq,
             false,
         );
@@ -793,13 +758,6 @@ impl Player {
     }
 
     // ── Settings getters/setters ──
-    pub fn volume(&self) -> i32 { self.inner.read().volume }
-    pub fn set_volume(&self, v: i32) {
-        let v = v.clamp(0, 100);
-        self.inner.write().volume = v;
-        SETTINGS.put_i64("volume", v as i64);
-        self.apply_volume();
-    }
     pub fn shuffle(&self) -> bool { self.inner.read().shuffle }
     pub fn set_shuffle(&self, v: bool) {
         {
@@ -813,14 +771,6 @@ impl Player {
     pub fn set_repeat(&self, r: RepeatMode) {
         self.inner.write().repeat = r;
         SETTINGS.put_str("repeat", r.as_str());
-    }
-    pub fn rate(&self) -> f32 { self.inner.read().rate }
-    pub fn set_rate(&self, r: f32) {
-        let r = r.clamp(0.5, 2.0);
-        let mut g = self.inner.write();
-        g.rate = r;
-        if let Some(ref d) = g.deck { d.set_rate(r); }
-        if let Some(ref d) = g.xf_deck { d.set_rate(r); }
     }
     pub fn quality(&self) -> Quality { self.inner.read().quality }
     pub fn set_quality(&self, q: Quality) {
@@ -990,18 +940,11 @@ impl Player {
         SETTINGS.put_bool("xf.sameAlbum", v);
     }
 
-    pub fn sleep_at(&self) -> Option<i64> { self.inner.read().sleep_at_ms }
-    pub fn sleep_in(&self, minutes: Option<i64>) {
-        self.inner.write().sleep_at_ms = minutes.map(|m| now_ms() + m * 60_000);
-        self.apply_volume();
-    }
     pub fn like_failed_at(&self) -> i64 { self.inner.read().like_failed_at }
 
     fn linear_gain_for(&self, track: Option<&Track>) -> f32 {
         let g = self.inner.read();
-        let v = (g.volume as f32 / 100.0).clamp(0.0, 1.0);
-        let vol_curve = v * v * v; // cubic loudness curve matching VLC/Murglar
-        let rg = if g.normalize {
+        if g.normalize {
             track
                 .and_then(|t| t.gain_db)
                 .map(|db| {
@@ -1014,8 +957,7 @@ impl Player {
                 .unwrap_or(1.0)
         } else {
             1.0
-        };
-        vol_curve * rg
+        }
     }
 
     fn effective_linear_gain(&self) -> f32 {
@@ -1646,7 +1588,7 @@ impl Player {
     fn play_index(&self, idx: usize, start_ms: i64) {
         let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.want_play_after_extend.store(false, Ordering::SeqCst);
-        let (track, eq, rate) = {
+        let (track, eq) = {
             let mut g = self.inner.write();
             if idx >= g.queue.len() {
                 return;
@@ -1661,7 +1603,7 @@ impl Player {
                 self.engine.remove_deck(&xf);
             }
             self.engine.stop_all_decks();
-            (g.queue[idx].clone(), self.eq_params_locked(&g), g.rate)
+            (g.queue[idx].clone(), self.eq_params_locked(&g))
         };
         ANALYZER.flush();
         self.rev.fetch_add(1, Ordering::Relaxed);
@@ -1689,7 +1631,6 @@ impl Player {
                         ua.clone(),
                         start_ms,
                         gain,
-                        rate,
                         eq,
                         true,
                     );

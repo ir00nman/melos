@@ -73,7 +73,7 @@ impl ImageCache {
                 let existed = self.textures.insert(item.key.clone(), handle).is_some();
                 if !existed {
                     self.lru.push_back(item.key);
-                    while self.lru.len() > 72 {
+                    while self.lru.len() > 256 {
                         if let Some(old) = self.lru.pop_front() {
                             self.textures.remove(&old);
                         }
@@ -277,7 +277,7 @@ fn decode_cover(key: &str, bytes: &[u8], max_px: u32, with_meta: bool) -> Decode
     }
 }
 
-/// 24-hue bucket palette extractor (1-to-1 with Kotlin Images.paletteOf).
+/// 24-hue bucket palette extractor.
 fn extract_palette(px: &[Color32]) -> Vec<Color32> {
     let mut buckets = [0.0f32; 24];
     let mut sum_r = [0.0f32; 24];

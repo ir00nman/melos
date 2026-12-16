@@ -27,25 +27,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -55,9 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
-import melos.host.Services
 import melos.library.Library
-import melos.player.Analyzer
 import melos.player.Player
 import melos.player.Repeat
 import melos.player.Status
@@ -74,7 +65,6 @@ fun PlayerBar(modifier: Modifier = Modifier, showSideToggle: Boolean = false) {
 
     BoxWithConstraints(modifier.fillMaxWidth().clip(R.lg).background(p.card)) {
         val tight = maxWidth < 880.dp
-        val compact = maxWidth < 1200.dp
         Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp)) {
         // полоса перемотки во всю ширину; вкладки правой панели переключаются в самой панели
         Seek(Modifier.fillMaxWidth())
@@ -146,27 +136,16 @@ fun PlayerBar(modifier: Modifier = Modifier, showSideToggle: Boolean = false) {
             }
             // центр — auto между двумя равными 1fr: транспорт строго по центру окна
             Box(contentAlignment = Alignment.Center) { Transport(big = false, compact = tight) }
-            // справа: громкость, эквалайзер, правая панель (на узком окне), сон и скорость
+            // справа: эквалайзер и правая панель (на узком окне)
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 4.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                Volume()
                 IconBtn(Ic.eq, { Nav.sheet = if (Nav.sheet == Sheet.EQ) null else Sheet.EQ }, active = Player.eqOn.collectAsState().value || Nav.sheet == Sheet.EQ)
                 if (showSideToggle) {
                     IconBtn(if (Nav.side == Side.LYRICS) Ic.lyrics else Ic.queue, { Nav.sideDrawer = !Nav.sideDrawer }, active = Nav.sideDrawer)
                 }
-                if (!compact) SleepButton()
-                MoreMenu(withSleep = compact)
             }
         }
         }
     }
-}
-
-
-// Клавиши внутри popup: Esc закрывает сам popup (а не историю навигации), остальное — глобальные хоткеи.
-private fun popupKey(onDismiss: () -> Unit) = { e: androidx.compose.ui.input.key.KeyEvent ->
-    //
-    if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown && e.key == androidx.compose.ui.input.key.Key.Escape) { onDismiss(); true }
-    else globalKey(e)
 }
 
 // Кнопки транспорта. Большой вариант — на главной: кнопка «играть» 76 dp, вокруг неё кольцо из точек вспыхивает на бит,
@@ -226,31 +205,6 @@ fun Transport(big: Boolean, compact: Boolean = false) {
     }
 }
 
-@Composable
-private fun MoreMenu(withSleep: Boolean) {
-    var open by remember { mutableStateOf(false) }
-    val rate by Player.rate.collectAsState()
-    val steps = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    Box {
-        IconBtn(Ic.speed, { open = !open }, active = open || rate != 1f)
-        if (open) Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, with(density) { -(52.dp).roundToPx() }), onDismissRequest = { open = false }, properties = androidx.compose.ui.window.PopupProperties(focusable = true), onPreviewKeyEvent = popupKey({ open = false })) {
-            val pop = remember { androidx.compose.animation.core.Animatable(if (Look.motion) 0f else 1f) }
-            LaunchedEffect(Unit) { if (pop.value < 1f) pop.animateTo(1f, tween(220, easing = EaseLux)) }
-            Card(pad = 8.dp, shape = R.md, color = pal.card2, modifier = Modifier.graphicsLayer { val v = pop.value; alpha = v; scaleX = .96f + .04f * v; scaleY = scaleX; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f) }) {
-                Cap("Скорость", Modifier.padding(8.dp))
-                steps.forEach { r -> MenuItem("${r}×", on = r == rate) { Player.rate.value = r } }
-                if (withSleep) {
-                    Cap("Таймер сна", Modifier.padding(8.dp))
-                    listOf(15, 30, 45, 60, 90).forEach { m -> MenuItem("$m минут") { Player.sleepIn(m); open = false } }
-                    if (Player.sleepAt.collectAsState().value != null) MenuItem("Выключить таймер") { Player.sleepIn(null); open = false }
-                }
-            }
-        }
-    }
-}
-
-// Перемотка точками: сыгранное — акцентом, у головки точки подпрыгивают в такт спектру.
 // Перемотка: длинная ровная полоса во всю ширину. Сыгранное — акцентом, при наведении полоса толще,
 // появляется ручка и подсказка со временем; клик и перетаскивание — перемотка.
 @OptIn(ExperimentalComposeUiApi::class)
@@ -315,89 +269,6 @@ internal fun Seek(modifier: Modifier = Modifier) {
             }
         }
         Txt(if (live) "LIVE" else fmt(length), Modifier.width(50.dp), if (live) p.critical else p.txt.copy(alpha = .8f), T.num)
-    }
-}
-
-// Громкость 0–100%: иконка открывает вертикальный ползунок над собой; колесо — и над иконкой, и над ползунком.
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-private fun Volume() {
-    val p = pal
-    val vol by Player.volume.collectAsState()
-    var open by remember { mutableStateOf(false) }
-    var before by remember { mutableFloatStateOf(80f) }
-    var hover by remember { mutableStateOf(false) }
-    var drag by remember { mutableStateOf(false) }
-    fun set(v: Int) { Player.volume.value = v.coerceIn(0, 100) }
-    val wheel = Modifier.onPointerEvent(PointerEventType.Scroll) { e -> set(Player.volume.value - (e.changes.first().scrollDelta.y * 3).roundToInt()) }
-    Box {
-        IconBtn(if (vol == 0) Ic.mute else Ic.volume, { open = !open }, modifier = wheel, active = open)
-        if (open) {
-            // попап ровно над кнопкой, зазор 8 dp по сетке (кнопка 40 + 8)
-            val dy = with(androidx.compose.ui.platform.LocalDensity.current) { -(48.dp).roundToPx() }
-            Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, dy), onDismissRequest = { open = false },
-                properties = androidx.compose.ui.window.PopupProperties(focusable = true), onPreviewKeyEvent = popupKey({ open = false })) {
-                Column(Modifier.width(56.dp).clip(R.md).background(p.card2).then(wheel)
-                    .padding(top = 12.dp, bottom = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // проценты: фиксированная высота — цифры не прыгают
-                    Txt("$vol", Modifier.height(16.dp), color = p.txt, style = T.num)
-                    Canvas(Modifier.width(24.dp).height(160.dp).pointerHoverIcon(PointerIcon.Hand)
-                        .onPointerEvent(PointerEventType.Enter) { hover = true }
-                        .onPointerEvent(PointerEventType.Exit) { hover = false }
-                        .pointerInput(Unit) { detectTapGestures { set(((1 - it.y / size.height) * 100).roundToInt()) } }
-                        .pointerInput(Unit) {
-                            detectDragGestures(onDragStart = { drag = true }, onDragEnd = { drag = false }, onDragCancel = { drag = false }) { c, _ ->
-                                set(((1 - c.position.y / size.height) * 100).roundToInt())
-                            }
-                        }) {
-                        val w = 4.dp.toPx(); val x = size.width / 2 - w / 2; val r = androidx.compose.ui.geometry.CornerRadius(w / 2)
-                        val f = vol / 100f
-                        drawRoundRect(p.txt.copy(alpha = .16f), Offset(x, 0f), androidx.compose.ui.geometry.Size(w, size.height), r)
-                        drawRoundRect(p.acc, Offset(x, size.height * (1 - f)), androidx.compose.ui.geometry.Size(w, size.height * f), r)
-                        // ручка — как у перемотки: над полосой при наведении/перетаскивании
-                        if (hover || drag) {
-                            val kr = 7.dp.toPx()
-                            val ky = (size.height * (1 - f)).coerceIn(kr, (size.height - kr).coerceAtLeast(kr))
-                            drawCircle(p.acc.copy(alpha = .25f), 12.dp.toPx(), Offset(size.width / 2, ky))
-                            drawCircle(if (p.dark) Color.White else p.txt, kr, Offset(size.width / 2, ky))
-                        }
-                    }
-                    IconBtn(if (vol == 0) Ic.mute else Ic.volume, {
-                        if (vol > 0) { before = vol.toFloat(); set(0) } else set(before.toInt().coerceAtLeast(10))
-                    })
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SleepButton() {
-    val p = pal
-    val at by Player.sleepAt.collectAsState()
-    var open by remember { mutableStateOf(false) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(at) { while (at != null) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000) } }
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    Box {
-        Row2(gap = 0.dp) {
-            IconBtn(Ic.moon, { open = !open }, active = at != null)
-            at?.let {
-                Txt(fmt((it - now).coerceAtLeast(0L)),
-                    Modifier.clip(R.sm).clickable { open = !open }.pointerHoverIcon(PointerIcon.Hand).padding(horizontal = 4.dp, vertical = 2.dp),
-                    color = p.acc, style = T.num)
-            }
-        }
-        if (open) Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, with(density) { -(48.dp).roundToPx() }), onDismissRequest = { open = false }, properties = androidx.compose.ui.window.PopupProperties(focusable = true), onPreviewKeyEvent = popupKey({ open = false })) {
-            val pop = remember { androidx.compose.animation.core.Animatable(if (Look.motion) 0f else 1f) }
-            LaunchedEffect(Unit) { if (pop.value < 1f) pop.animateTo(1f, tween(220, easing = EaseLux)) }
-            Card(pad = 6.dp, shape = R.md, color = p.card2, modifier = Modifier.graphicsLayer { val v = pop.value; alpha = v; scaleX = .96f + .04f * v; scaleY = scaleX; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f) }) {
-                Cap("Таймер сна", Modifier.padding(6.dp))
-                listOf(15, 30, 45, 60, 90).forEach { m -> MenuItem("$m минут") { Player.sleepIn(m); open = false } }
-                if (at != null) MenuItem("Выключить") { Player.sleepIn(null); open = false }
-            }
-        }
     }
 }
 

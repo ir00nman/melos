@@ -360,8 +360,9 @@ impl YandexService {
 
     async fn tracks_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Track>> {
         let mut out = Vec::new();
+        let mut last_err = None;
         for chunk in ids.chunks(200) {
-            let r = self
+            match self
                 .api_post_form(
                     "/tracks",
                     &[
@@ -369,11 +370,23 @@ impl YandexService {
                         ("with-positions", "true".into()),
                     ],
                 )
-                .await?;
-            for o in j_objs(Some(&r)) {
-                if let Some(t) = self.parse_track(o) {
-                    out.push(t);
+                .await
+            {
+                Ok(r) => {
+                    for o in j_objs(Some(&r)) {
+                        if let Some(t) = self.parse_track(o) {
+                            out.push(t);
+                        }
+                    }
                 }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
             }
         }
         Ok(out)
@@ -730,9 +743,9 @@ impl MusicService for YandexService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через Chromium"),
+            web_label: Some("Войти через браузер"),
             web_url_hint: Some(OAUTH_URL.to_string()),
-            help_text: "Войдите в отдельном окне Chromium. Melos подключит аккаунт автоматически.",
+            help_text: "Откроется окно входа. После авторизации аккаунт подключится автоматически.",
             variants: vec![CredentialVariant {
                 id: "token",
                 label: "OAuth-токен",
@@ -831,7 +844,7 @@ impl MusicService for YandexService {
                     .ok_or_else(|| anyhow::anyhow!("Нет исполнителя"));
             }
             if let Some(id) = rest.strip_prefix("playlist-") {
-                let (owner, kind) = id.split_once('_').ok_or_else(|| anyhow::anyhow!("Плохой плейлист"))?;
+                let (owner, kind) = id.rsplit_once('_').ok_or_else(|| anyhow::anyhow!("Плохой плейлист"))?;
                 let r = self
                     .api_get(
                         &format!("/users/{owner}/playlists/{kind}"),
@@ -980,7 +993,7 @@ impl MusicService for YandexService {
                 return Ok(out);
             }
             if let Some(id) = rest.strip_prefix("playlist-") {
-                let (owner, kind) = id.split_once('_').ok_or_else(|| anyhow::anyhow!("Плохой плейлист"))?;
+                let (owner, kind) = id.rsplit_once('_').ok_or_else(|| anyhow::anyhow!("Плохой плейлист"))?;
                 let r = self.api_get(&format!("/users/{owner}/playlists/{kind}"), &[]).await?;
                 let items = j_objs(r.get("tracks"));
                 let full: Vec<Track> = items
@@ -990,7 +1003,16 @@ impl MusicService for YandexService {
                 if full.len() * 10 >= items.len() * 9 {
                     return Ok(full.into_iter().map(NodeItem::from_track).collect());
                 }
-                let ids: Vec<String> = items.iter().filter_map(|o| j_str_any(o, "id")).collect();
+                let ids: Vec<String> = items
+                    .iter()
+                    .filter_map(|o| {
+                        let tid = j_str_any(o, "id")?;
+                        Some(match j_str_any(o, "albumId") {
+                            Some(aid) => format!("{tid}:{aid}"),
+                            None => tid,
+                        })
+                    })
+                    .collect();
                 return Ok(self.tracks_by_ids(&ids).await?.into_iter().map(NodeItem::from_track).collect());
             }
             if let Some(tid) = rest.strip_prefix("track-").and_then(|s| s.strip_suffix("/similar")) {

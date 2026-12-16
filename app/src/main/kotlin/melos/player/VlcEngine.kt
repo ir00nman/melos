@@ -116,7 +116,10 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
             override fun buffering(mp: MediaPlayer, c: Float) {
                 if (c < 100f && _status.value !in setOf(Status.PLAYING, Status.PAUSED)) _status.value = Status.BUFFERING
             }
-            override fun playing(mp: MediaPlayer) { _status.value = Status.PLAYING }
+            override fun playing(mp: MediaPlayer) {
+                _status.value = Status.PLAYING
+                if (!tapping) submitSafe { player.audio().setMute(false) }
+            }
             override fun paused(mp: MediaPlayer) { _status.value = Status.PAUSED }
             override fun stopped(mp: MediaPlayer) {
                 if (_status.value != Status.ENDED && _status.value != Status.ERROR) _status.value = Status.IDLE
@@ -254,7 +257,10 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
             if (startMs > 0) add(":start-time=${startMs / 1000.0}")
             add(":http-user-agent=Mozilla/5.0 Melos")
         }
-        submitSafe { player.media().play(mrl, *opts.toTypedArray()) }
+        submitSafe {
+            if (!tapping) player.audio().setMute(false)
+            player.media().play(mrl, *opts.toTypedArray())
+        }
     }
 
     fun pause() = submitSafe { player.controls().setPause(true) }
@@ -262,8 +268,10 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
     fun resume() = submitSafe { player.controls().setPause(false) }
     fun stop() = submitSafe { player.controls().stop() }
     fun seek(ms: Long) { _time.value = ms; submitSafe { player.controls().setTime(ms) } }
-    fun setVolume(v: Int) = submitSafe { player.audio().setVolume(v.coerceIn(0, 150)) }   // >100 — только поправка выравнивания
-    fun setRate(r: Float) = submitSafe { player.controls().setRate(r) }
+    fun setVolume(v: Int) = submitSafe {
+        if (!tapping) player.audio().setMute(false)
+        player.audio().setVolume(v.coerceIn(0, 150))
+    }   // >100 — только поправка выравнивания
     fun setEqualizer(eq: PlayerEqualizer?) = submitSafe { player.audio().setEqualizer((eq as? VlcjEq)?.native) }
 
     fun release() {

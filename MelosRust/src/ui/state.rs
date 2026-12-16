@@ -29,6 +29,7 @@ pub enum Screen {
     Favorites,
     History,
     Downloads,
+    Settings,
 }
 
 impl Screen {
@@ -37,7 +38,8 @@ impl Screen {
             (Screen::Home, Screen::Home)
             | (Screen::Favorites, Screen::Favorites)
             | (Screen::History, Screen::History)
-            | (Screen::Downloads, Screen::Downloads) => true,
+            | (Screen::Downloads, Screen::Downloads)
+            | (Screen::Settings, Screen::Settings) => true,
             (Screen::Search { query: q1, service: s1 }, Screen::Search { query: q2, service: s2 }) => {
                 q1 == q2 && s1 == s2
             }
@@ -57,7 +59,6 @@ pub enum SideTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sheet {
-    Settings,
     Eq,
 }
 
@@ -417,7 +418,6 @@ impl ImmersionState {
         &mut self,
         dt: f32,
         auto_enabled: bool,
-        native_fullscreen: bool,
         click_exit: bool,
         motion: bool,
         compact: bool,
@@ -485,8 +485,8 @@ impl ImmersionState {
             return;
         }
 
-        let idle = native_fullscreen || hold || (auto_enabled && now - self.last_activity_ms >= 2500) || self.manual;
-        if idle && !native_fullscreen && click_exit && !self.locked {
+        let idle = hold || (auto_enabled && now - self.last_activity_ms >= 2500) || self.manual;
+        if idle && click_exit && !self.locked {
             self.locked = true;
         }
         let target_depth = if idle { 1.0 } else { 0.0 };
@@ -495,7 +495,7 @@ impl ImmersionState {
             self.drop_level = 0.0;
             return;
         }
-        let rate = if native_fullscreen || self.manual { 4.0 } else if idle { 1.6 } else { 10.0 };
+        let rate = if self.manual { 4.0 } else if idle { 1.6 } else { 10.0 };
         self.depth += (target_depth - self.depth) * (1.0 - (-dt * rate).exp());
         if self.depth < 0.002 && target_depth == 0.0 {
             self.depth = 0.0;
@@ -531,8 +531,6 @@ pub struct Ripple {
 
 pub struct PulseState {
     pub bands: [f32; BANDS],
-    pub eq_levels: [f32; 10],
-    pub eq_peaks: [f32; 10],
     pub level: f32,
     pub bass: f32,
     pub treble: f32,
@@ -593,8 +591,6 @@ pub struct PulseState {
     last_track_id: String,
     map_pos: i64,
     last_inhale_drop: i64,
-    eq_hold_ms: [f32; 10],
-    eq_vel: [f32; 10],
     raw_bands: [f32; BANDS],
 }
 
@@ -602,8 +598,6 @@ impl PulseState {
     pub fn new() -> Self {
         Self {
             bands: [0.0; BANDS],
-            eq_levels: [0.0; 10],
-            eq_peaks: [0.0; 10],
             level: 0.0,
             bass: 0.0,
             treble: 0.0,
@@ -656,8 +650,6 @@ impl PulseState {
             last_track_id: String::new(),
             map_pos: -1,
             last_inhale_drop: -1,
-            eq_hold_ms: [0.0; 10],
-            eq_vel: [0.0; 10],
             raw_bands: [0.0; BANDS],
         }
     }
@@ -802,7 +794,7 @@ impl PulseState {
         let live = ANALYZER.is_live();
         let frame = if playing { ANALYZER.current(now) } else { None };
         let map_pos_now = (audible_ms + sync_shift_ms).max(0);
-        // Как в Kotlin Vibe.kt: между живыми FFT-хопами удерживаем предыдущий raw_bands (никогда не сбрасываем в 0!)
+        // Между живыми FFT-хопами удерживаем предыдущий raw_bands, чтобы спектр не проваливался в ноль.
         let from_map = frame.is_none()
             && playing
             && !live
@@ -846,7 +838,6 @@ impl PulseState {
             self.intensity *= dk;
         }
 
-        // Оффлайн-карта трека: точные барабаны, доли, фразы, секции и дропы (1-в-1 с Kotlin Vibe.kt)
         let mut map_drop = -1.0_f32;
         if let Some(ref m) = map {
             if playing {
@@ -858,7 +849,6 @@ impl PulseState {
             self.antic *= 1.0 - lerp_k(0.20);
         }
 
-        // Яркость тембра: центр масс полос спектра с коэффициентом 1.8 (1-в-1 с Kotlin Vibe.kt:336)
         let mut sw = 0.0_f32;
         let mut sb = 0.0_f32;
         for (i, &b) in self.bands.iter().enumerate() {
@@ -872,7 +862,6 @@ impl PulseState {
         };
         self.brightness += (target_br - self.brightness) * lerp_k(0.04);
 
-        // Концовка: последние 8 с трека (плавный Lerp 0.10 как в Kotlin Vibe.kt:340)
         let len = PLAYER.length_ms();
         let outro_target = if playing && len > 30_000 {
             ((8000.0 - (len - audible_ms) as f32) / 8000.0).clamp(0.0, 1.0)
@@ -910,7 +899,6 @@ impl PulseState {
             self.st_inhale *= 1.0 - lerp_k(0.20);
         }
 
-        // Дроп: после взрыва держится ~4 с, затем плавно затухает по k(0.018) (1-в-1 с Kotlin Vibe.kt:344-346)
         let hold = if self.drop_at > 0 && now - self.drop_at < 4000 {
             1.0 - ((now - self.drop_at).max(0) as f32 / 4000.0) * 0.3
         } else {
@@ -923,57 +911,6 @@ impl PulseState {
         };
         self.drop += (drop_target - self.drop) * lerp_k(if drop_target > self.drop { 0.30 } else { 0.018 });
         self.buildup = self.tension.max(self.st_tension);
-
-        // Логарифмическое отображение 24 полос FFT на 10 полос VLC EQ (dBFS + удержание пиков 450 мс + гравитация)
-        const EQ_RANGES: [(usize, usize); 10] = [
-            (0, 2),
-            (2, 4),
-            (4, 6),
-            (6, 8),
-            (8, 11),
-            (11, 14),
-            (14, 17),
-            (17, 20),
-            (20, 22),
-            (22, 24),
-        ];
-        if status == DeckStatus::Paused {
-            // На паузе замораживаем столбики EQ, чтобы можно было оценить форму спектра
-        } else {
-            let att = 1.0 - (-dt * 26.0).exp();
-            let rel = 1.0 - (-dt * 6.5).exp();
-            for (i, &(lo, hi)) in EQ_RANGES.iter().enumerate() {
-                let target = if playing {
-                    let mut peak_b = 0.0_f32;
-                    let mut avg_b = 0.0_f32;
-                    for &b in &self.bands[lo..hi.min(BANDS)] {
-                        peak_b = peak_b.max(b);
-                        avg_b += b;
-                    }
-                    let lin = (peak_b * 0.65 + (avg_b / (hi - lo).max(1) as f32) * 0.35).clamp(0.0, 1.0);
-                    if lin <= 0.002 {
-                        0.0
-                    } else {
-                        let db = 20.0 * lin.log10();
-                        ((db + 48.0) / 48.0).clamp(0.0, 1.0)
-                    }
-                } else {
-                    0.0
-                };
-                let k = if target > self.eq_levels[i] { att } else { rel };
-                self.eq_levels[i] += (target - self.eq_levels[i]) * k;
-                if self.eq_levels[i] >= self.eq_peaks[i] {
-                    self.eq_peaks[i] = self.eq_levels[i];
-                    self.eq_hold_ms[i] = 450.0;
-                    self.eq_vel[i] = 0.0;
-                } else if self.eq_hold_ms[i] > 0.0 {
-                    self.eq_hold_ms[i] = (self.eq_hold_ms[i] - dt * 1000.0).max(0.0);
-                } else {
-                    self.eq_vel[i] += 2.6 * dt;
-                    self.eq_peaks[i] = (self.eq_peaks[i] - self.eq_vel[i] * dt).max(self.eq_levels[i]);
-                }
-            }
-        }
     }
 
     fn apply_track_map(&mut self, map: &TrackMap, pos: i64, now: i64, dt: f32) -> f32 {
@@ -1429,6 +1366,7 @@ mod tests {
             Screen::Favorites,
             Screen::History,
             Screen::Downloads,
+            Screen::Settings,
             Screen::Search {
                 query: "daft punk".into(),
                 service: Some("ynd".into()),
@@ -1454,7 +1392,6 @@ mod tests {
         imm.tick(
             0.05,
             false,
-            false,
             true,
             true,
             false,
@@ -1474,7 +1411,6 @@ mod tests {
         imm.tick(
             0.05,
             false,
-            false,
             true,
             true,
             false,
@@ -1492,7 +1428,6 @@ mod tests {
         // Manual enter_now also works when motion = false (fullscreen cannot be disabled)
         imm.tick(
             0.05,
-            false,
             false,
             true,
             false,
@@ -1512,7 +1447,6 @@ mod tests {
         assert!(imm.wake(true));
         imm.tick(
             0.05,
-            false,
             false,
             true,
             false,

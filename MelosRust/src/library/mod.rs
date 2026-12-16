@@ -425,6 +425,10 @@ impl ServiceLikes {
         self.ids.read().contains(media_id)
     }
 
+    pub fn count(&self) -> usize {
+        self.ids.read().len()
+    }
+
     pub fn is_loading(&self) -> bool {
         self.loading.load(Ordering::Relaxed)
     }

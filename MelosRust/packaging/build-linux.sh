@@ -49,7 +49,11 @@ if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
     fi
   fi
   echo "==> Building Melos ${VERSION} for Linux (${TARGET})..."
-  (cd "$RUST_DIR" && cargo build --release --target "$TARGET")
+  CARGO_EXTRA=()
+  if [[ "${MELOS_GITHUB_RELEASE:-0}" == "1" ]]; then
+    CARGO_EXTRA+=(--features github-release)
+  fi
+  (cd "$RUST_DIR" && cargo build --release --target "$TARGET" ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"})
 fi
 
 RAW_BIN="$RUST_DIR/target/${TARGET}/release/melos"
@@ -140,7 +144,8 @@ fi
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 0755 "$DIR/melos" "$BIN_DIR/melos"
 install -m 0644 "$DIR/melos.png" "$ICON_DIR/melos.png"
-sed "s|^Exec=melos|Exec=$BIN_DIR/melos|" "$DIR/melos.desktop" > "$APP_DIR/melos.desktop"
+ESC_BIN_DIR="$(printf '%s\n' "$BIN_DIR" | sed 's/[&|\\]/\\&/g')"
+sed "s|^Exec=melos|Exec=${ESC_BIN_DIR}/melos|" "$DIR/melos.desktop" > "$APP_DIR/melos.desktop"
 chmod 0644 "$APP_DIR/melos.desktop"
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -176,13 +181,15 @@ Melos для Linux — нативный музыкальный плеер (Wayla
   Для нативного выбора папки сохранения (если не стоит в DE):
     xdg-desktop-portal
 
-  Для копирования в буфер на чистом GNOME Wayland без XWayland (опционально):
-    wl-clipboard
+  Для копирования в буфер (опционально, резервный путь):
+    Wayland: wl-clipboard
+    X11:     xclip или xsel
 
 Данные и кэш (XDG Base Directory):
   Настройки: ~/.config/melos
   Кэш:       ~/.cache/melos
   Данные:    ~/.local/share/melos
+  Логи:      ~/.local/state/melos/logs
   Музыка:    ~/Музыка/Melos (или ~/Music/Melos)
 TXT
 

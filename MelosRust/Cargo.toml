@@ -1,12 +1,16 @@
 [package]
 name = "melos"
-version = "1.0.15"
+version = "1.0.16"
 edition = "2021"
 description = "Melos — native Rust music player"
 
 [[bin]]
 name = "melos"
 path = "src/main.rs"
+
+[features]
+default = []
+github-release = []
 
 [dependencies]
 # GUI + GPU rendering (Metal on macOS, DX12/Vulkan on Windows, Vulkan/GLES on Linux)

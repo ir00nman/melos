@@ -1,7 +1,10 @@
 use crate::core::{active_toasts, now_ms};
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::images::ImageCache;
-use crate::ui::theme::{font_bold, font_medium, font_semibold, lerp_c, with_alpha, Palette, R_BTN, R_LG, R_MD, R_SM};
+use crate::ui::theme::{
+    font_bold, font_medium, font_semibold, lerp_c, with_alpha, Palette, FS_BODY, FS_SM, R_BTN,
+    R_LG, R_MD, R_SM,
+};
 use egui::epaint::{Mesh, RectShape, Vertex};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Painter, Pos2,
@@ -15,7 +18,7 @@ pub fn font_id(size: f32, family: FontFamily) -> FontId {
 pub fn cap(ui: &mut Ui, p: &Palette, text: &str) {
     ui.label(
         egui::RichText::new(text.to_uppercase())
-            .font(font_id(11.0, font_bold()))
+            .font(font_id(FS_SM, font_bold()))
             .color(p.muted),
     );
 }
@@ -74,7 +77,6 @@ pub fn is_likes_node(node: &crate::core::model::NodeItem) -> bool {
         )
 }
 
-/// Рисует скруглённую (или круглую) обложку на GPU без артефактов, с фолбэк-иконкой при загрузке.
 pub fn paint_cover(
     ctx: &Context,
     painter: &Painter,
@@ -100,78 +102,20 @@ pub fn paint_cover(
             painter.add(shape);
             return;
         }
-    }
-
-    let is_heart = matches!(fallback, Ic::Heart | Ic::HeartOn);
-    if is_heart {
-        let tex_id = atlas.cover_heart_texture(ctx);
-        let c_tl = lerp_c(p.acc, p.txt, if p.dark { 0.14 } else { 0.08 });
-        let c_tr = p.acc;
-        let c_bl = lerp_c(p.acc, p.c2, 0.55);
-        let c_br = lerp_c(
-            p.c2,
-            if p.dark {
-                lerp_c(p.acc, p.bg, 0.25)
-            } else {
-                lerp_c(p.acc, p.txt, 0.20)
-            },
-            0.35,
-        );
-        let mut mesh = Mesh::with_texture(tex_id);
-        mesh.vertices = vec![
-            Vertex {
-                pos: rect.left_top(),
-                uv: Pos2::new(0.0, 0.0),
-                color: c_tl,
-            },
-            Vertex {
-                pos: rect.right_top(),
-                uv: Pos2::new(1.0, 0.0),
-                color: c_tr,
-            },
-            Vertex {
-                pos: rect.right_bottom(),
-                uv: Pos2::new(1.0, 1.0),
-                color: c_br,
-            },
-            Vertex {
-                pos: rect.left_bottom(),
-                uv: Pos2::new(0.0, 1.0),
-                color: c_bl,
-            },
-        ];
-        mesh.indices = vec![0, 1, 2, 0, 2, 3];
-        painter.add(egui::Shape::mesh(mesh));
+        painter.rect_filled(rect, cr, p.chip);
         return;
     }
 
-    // Авторская процедурная заглушка Melos: тёплый/тёмный градиент, дуохромное свечение, тематический паттерн и центральная эмблема
-    let base_bg = if p.dark {
-        lerp_c(p.bg, p.card2, 0.55)
-    } else {
-        lerp_c(p.card2, p.chip, 0.60)
-    };
-    painter.rect_filled(rect, cr, base_bg);
-
-    let (glow_a, glow_b, pat_tex) = atlas.cover_placeholder_textures(ctx, fallback);
+    painter.rect_filled(rect, cr, p.chip);
     let sz = rect.width().min(rect.height());
-
-    let ga_a = if p.dark { 0.34 } else { 0.22 };
-    let gb_a = if p.dark { 0.22 } else { 0.14 };
-    painter.add(RectShape::filled(rect, cr, with_alpha(p.acc, ga_a)).with_texture(glow_a, uv));
-    painter.add(RectShape::filled(rect, cr, with_alpha(p.c2, gb_a)).with_texture(glow_b, uv));
-
-    let pat_col = with_alpha(lerp_c(p.txt, p.acc, 0.22), if p.dark { 0.42 } else { 0.34 });
-    painter.add(RectShape::filled(rect, cr, pat_col).with_texture(pat_tex, uv));
-
-    let ic_col = with_alpha(lerp_c(p.txt, p.acc, 0.18), if p.dark { 0.88 } else { 0.80 });
-    if sz >= 52.0 {
-        let badge_col = with_alpha(if p.dark { p.bg } else { p.card }, if p.dark { 0.48 } else { 0.54 });
-        painter.circle_filled(rect.center(), sz * 0.21, badge_col);
-        atlas.paint_icon(ctx, painter, rect.center(), sz * 0.29, fallback, ic_col);
-    } else {
-        atlas.paint_icon(ctx, painter, rect.center(), sz * 0.42, fallback, ic_col);
-    }
+    atlas.paint_icon(
+        ctx,
+        painter,
+        rect.center(),
+        (sz * 0.36).clamp(12.0, 42.0),
+        fallback,
+        with_alpha(p.muted, 0.35),
+    );
 }
 
 /// Рисует бесшовную вкладку, втекающую вправо в Stage с вогнутыми ушками (верх/низ) — 100% без выпуклых артефактов.
@@ -378,12 +322,12 @@ pub fn pill(
     on: bool,
     icon: Option<Ic>,
 ) -> Response {
-    let font = font_id(13.5, if on { font_semibold() } else { font_medium() });
+    let font = font_id(FS_BODY, if on { font_semibold() } else { font_medium() });
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), p.txt);
     let icon_w = if icon.is_some() { 21.0 } else { 0.0 };
-    let size = Vec2::new((galley.size().x + icon_w + 24.0).min(280.0), 33.0);
+    let size = Vec2::new((galley.size().x + icon_w + 24.0).min(280.0), 32.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
@@ -430,12 +374,12 @@ pub fn primary_btn(
     text: &str,
     icon: Option<Ic>,
 ) -> Response {
-    let font = font_id(14.5, font_semibold());
+    let font = font_id(FS_BODY, font_semibold());
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), p.acc_ink);
     let icon_w = if icon.is_some() { 24.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 34.0, 40.0);
+    let size = Vec2::new(galley.size().x + icon_w + 32.0, 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
@@ -445,13 +389,13 @@ pub fn primary_btn(
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_BTN as u8), bg);
-    let mut x = rect.left() + 17.0;
+    let mut x = rect.left() + 16.0;
     if let Some(ic) = icon {
         atlas.paint_icon(
             ui.ctx(),
             ui.painter(),
-            Pos2::new(x + 8.5, rect.center().y),
-            17.0,
+            Pos2::new(x + 8.0, rect.center().y),
+            16.0,
             ic,
             p.acc_ink,
         );
@@ -470,13 +414,13 @@ pub fn secondary_btn(
     icon: Option<Ic>,
     danger: bool,
 ) -> Response {
-    let font = font_id(13.5, font_semibold());
+    let font = font_id(FS_BODY, font_semibold());
     let ink = if danger { p.critical } else { p.txt };
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), ink);
     let icon_w = if icon.is_some() { 22.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 28.0, 36.0);
+    let size = Vec2::new(galley.size().x + icon_w + 26.0, 32.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let base = if danger {
@@ -495,13 +439,13 @@ pub fn secondary_btn(
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_BTN as u8), bg);
-    let mut x = rect.left() + 14.0;
+    let mut x = rect.left() + 13.0;
     if let Some(ic) = icon {
         atlas.paint_icon(
             ui.ctx(),
             ui.painter(),
             Pos2::new(x + 8.0, rect.center().y),
-            16.0,
+            15.0,
             ic,
             ink,
         );
@@ -513,11 +457,10 @@ pub fn secondary_btn(
 }
 
 pub fn seg_width<T>(ui: &Ui, p: &Palette, options: &[(T, &str)], small: bool) -> f32 {
-    let pad_x = if small { 11.0 } else { 14.0 };
-    let fsz = if small { 13.0 } else { 13.5 };
+    let pad_x = if small { 11.0 } else { 13.0 };
     let pad = 3.0_f32;
     let gap = 2.0_f32;
-    let bold = font_id(fsz, font_semibold());
+    let bold = font_id(FS_BODY, font_semibold());
     let sum: f32 = options
         .iter()
         .map(|(_, label)| {
@@ -539,13 +482,12 @@ pub fn seg<T: PartialEq + Copy>(
     small: bool,
 ) -> bool {
     let mut changed = false;
-    let h = if small { 28.0 } else { 34.0 };
+    let h = if small { 26.0 } else { 28.0 };
     let pad = 3.0_f32;
     let gap = 2.0_f32;
     let outer_h = h + pad * 2.0;
-    let pad_x = if small { 11.0 } else { 14.0 };
-    let fsz = if small { 13.0 } else { 13.5 };
-    let bold_font = font_id(fsz, font_semibold());
+    let pad_x = if small { 11.0 } else { 13.0 };
+    let bold_font = font_id(FS_BODY, font_semibold());
     let widths: Vec<f32> = options
         .iter()
         .map(|(_, label)| {
@@ -573,24 +515,17 @@ pub fn seg<T: PartialEq + Copy>(
             let resp = ui
                 .interact(rect, control_id.with(("seg_opt", idx)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let bg = if on {
-                p.acc
-            } else if resp.hovered() {
-                with_alpha(p.txt, 0.08)
-            } else {
-                Color32::TRANSPARENT
-            };
-            if bg.a() > 0 {
-                ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+            if on {
+                ui.painter().rect_filled(rect, CornerRadius::same(8), p.acc);
             }
             let tc = if on {
                 p.acc_ink
             } else if resp.hovered() {
                 p.txt
             } else {
-                with_alpha(p.txt, 0.80)
+                with_alpha(p.txt, 0.78)
             };
-            let font = font_id(fsz, if on { font_semibold() } else { font_medium() });
+            let font = font_id(FS_BODY, if on { font_semibold() } else { font_medium() });
             ui.painter()
                 .text(rect.center(), Align2::CENTER_CENTER, label, font, tc);
             if resp.clicked() && !on {
@@ -622,47 +557,61 @@ pub fn seg<T: PartialEq + Copy>(
 pub fn switch_row(ui: &mut Ui, p: &Palette, label: &str, subtitle: Option<&str>, val: &mut bool) -> bool {
     let mut changed = false;
     let avail_w = ui.available_width();
+    let sub_col = with_alpha(p.txt, if p.dark { 0.54 } else { 0.56 });
     let text_w = (avail_w - 58.0).max(60.0);
     let sub_galley = subtitle.map(|sub| {
         ui.painter()
-            .layout(sub.to_string(), font_id(12.0, FontFamily::Proportional), p.muted, text_w)
+            .layout(sub.to_string(), font_id(FS_SM, FontFamily::Proportional), sub_col, text_w)
     });
     let h = if let Some(ref g) = sub_galley {
-        (26.0 + g.size().y + 6.0).max(46.0)
+        (28.0 + g.size().y + 10.0).max(52.0)
     } else {
-        34.0
+        42.0
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        let hi = Rect::from_min_max(
+            Pos2::new(rect.left() - 8.0, rect.top() + 1.0),
+            Pos2::new(rect.right() + 8.0, rect.bottom() - 1.0),
+        );
+        ui.painter().rect_filled(
+            hi,
+            CornerRadius::same(R_SM as u8),
+            with_alpha(p.txt, if p.dark { 0.04 } else { 0.035 }),
+        );
+    }
     if resp.clicked() {
         *val = !*val;
         changed = true;
     }
     if let Some(galley) = sub_galley {
+        let block_h = 18.0 + 3.0 + galley.size().y;
+        let top = rect.center().y - block_h * 0.5;
         text_trunc(
             ui.painter(),
-            Pos2::new(rect.left(), rect.top() + 12.0),
+            Pos2::new(rect.left(), top + 9.0),
             Align2::LEFT_CENTER,
             label,
-            font_id(14.0, font_medium()),
+            font_id(FS_BODY, font_medium()),
             p.txt,
             text_w,
         );
         ui.painter()
-            .galley(Pos2::new(rect.left(), rect.top() + 24.0), galley, p.muted);
+            .galley(Pos2::new(rect.left(), top + 21.0), galley, sub_col);
     } else {
         text_trunc(
             ui.painter(),
             Pos2::new(rect.left(), rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            font_id(14.0, font_medium()),
+            font_id(FS_BODY, font_medium()),
             p.txt,
             text_w,
         );
     }
 
-    let sw = Rect::from_center_size(Pos2::new(rect.right() - 22.0, rect.center().y), Vec2::new(40.0, 22.0));
+    let sw = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), Vec2::new(40.0, 22.0));
     let track_col = if *val {
         p.acc
     } else {
@@ -760,7 +709,6 @@ pub fn text_trunc_highlighted(
     painter.galley(top_left, galley, color);
 }
 
-/// Плавные скелетоны-заглушки при загрузке списков треков (как Kotlin SkeletonRows).
 pub fn skeleton_rows(ui: &mut Ui, p: &Palette, count: usize) {
     let t = (now_ms() % 1400) as f32 / 1400.0;
     let pulse = 0.05 + 0.04 * (t * std::f32::consts::TAU).sin().abs();
@@ -796,13 +744,15 @@ pub fn search_input(
 ) -> (Response, bool) {
     let mut enter = false;
     let avail_w = ui.available_width().max(60.0);
-    // Строго фиксируем размер (avail_w × height): никогда не используем horizontal_centered на внешнем Ui!
     let (rect, bg_resp) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::click());
+    let parent_clip = ui.clip_rect();
+    if !parent_clip.intersects(rect) {
+        return (bg_resp, false);
+    }
     let fill = with_alpha(p.txt, if p.dark { 0.07 } else { 0.055 });
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_MD as u8), fill);
 
-    // Иконка лупы слева
     atlas.paint_icon(
         ui.ctx(),
         ui.painter(),
@@ -823,16 +773,17 @@ pub fn search_input(
             .max_rect(text_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    te_ui.set_clip_rect(text_rect);
+    // Пересекаем с clip_rect родительского ScrollArea, чтобы поле не вылезало в заголовок окна при прокрутке.
+    te_ui.set_clip_rect(parent_clip.intersect(text_rect));
     let resp = te_ui.add_sized(
         Vec2::new(text_rect.width(), height),
         TextEdit::singleline(text)
             .id(id)
             .frame(false)
-            .font(font_id(14.0, FontFamily::Proportional))
+            .font(font_id(FS_BODY, FontFamily::Proportional))
             .hint_text(
                 egui::RichText::new(placeholder)
-                    .font(font_id(13.5, FontFamily::Proportional))
+                    .font(font_id(FS_BODY, FontFamily::Proportional))
                     .color(with_alpha(p.muted, 0.72)),
             )
             .vertical_align(egui::Align::Center),
@@ -882,8 +833,7 @@ pub struct FolderTab<'a, T> {
     pub badge: Option<String>,
 }
 
-/// Полоса вкладок-корешков (Текст | Очередь): 1-в-1 с Kotlin Kit.kt FolderTabBar.
-/// Активная вкладка бесшовно втекает вниз в тело панели через вогнутые ушки (11 px), без наложения альфы.
+/// Полоса вкладок-корешков (Текст | Очередь): активная вкладка бесшовно втекает вниз через вогнутые ушки.
 pub fn folder_tab_bar<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: &Palette,
@@ -998,7 +948,6 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
             .interact(rect, ui.id().with(("ftab", idx)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
 
-        // Тонкий разделитель только между соседними неактивными вкладками (как в Kotlin Kit.kt)
         if idx > 0 && !on && !prev_on {
             ui.painter().line_segment(
                 [
@@ -1025,7 +974,7 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
         }
 
         let ink = if on || resp.hovered() { p.txt } else { p.muted };
-        let font = font_id(13.0, if on { font_semibold() } else { font_medium() });
+        let font = font_id(FS_BODY, if on { font_semibold() } else { font_medium() });
         let galley = ui
             .painter()
             .layout_no_wrap(t.label.to_string(), font.clone(), ink);
@@ -1034,30 +983,35 @@ pub fn folder_tab_bar<T: Copy + PartialEq>(
             .as_ref()
             .map(|b| {
                 ui.painter()
-                    .layout_no_wrap(b.clone(), font_id(11.5, FontFamily::Proportional), ink)
+                    .layout_no_wrap(b.clone(), font_id(FS_SM, FontFamily::Proportional), ink)
                     .size()
                     .x
                     + 6.0
             })
             .unwrap_or(0.0);
-        let content_w = 15.0 + 6.0 + galley.size().x + badge_w;
+        let max_inner = (rect.width() - 16.0).max(20.0);
+        let label_max = (max_inner - 21.0 - badge_w).max(16.0);
+        let label_w = galley.size().x.min(label_max);
+        let content_w = 21.0 + label_w + badge_w;
         let cx = rect.center().x - content_w * 0.5;
         let cy = bar_rect.center().y;
 
         atlas.paint_icon(ui.ctx(), ui.painter(), Pos2::new(cx + 7.5, cy), 15.0, t.icon, ink);
-        ui.painter().text(
+        text_trunc(
+            ui.painter(),
             Pos2::new(cx + 21.0, cy),
             Align2::LEFT_CENTER,
             t.label,
             font,
             ink,
+            label_max,
         );
         if let Some(ref b) = t.badge {
             ui.painter().text(
-                Pos2::new(cx + 21.0 + galley.size().x + 6.0, cy),
+                Pos2::new(cx + 21.0 + label_w + 6.0, cy),
                 Align2::LEFT_CENTER,
                 b,
-                font_id(11.5, FontFamily::Proportional),
+                font_id(FS_SM, FontFamily::Proportional),
                 with_alpha(ink, 0.62),
             );
         }
@@ -1138,7 +1092,7 @@ pub fn paint_toasts(ctx: &Context, p: &Palette) {
         if a <= 0.01 {
             continue;
         }
-        let font = font_id(13.5, font_medium());
+        let font = font_id(FS_BODY, font_medium());
         let max_text_w = (screen.width() - 52.0).clamp(100.0, 440.0);
         let text_col = with_alpha(if t.error { p.critical } else { p.txt }, a);
         let galley = painter.layout(t.text.clone(), font, text_col, max_text_w);

@@ -104,7 +104,16 @@ pub async fn login(start_url: &str, capture: Capture) -> Result<String> {
         .try_lock()
         .context("Уже открыто окно входа. Завершите или закройте его")?;
     let bin = binary().await?;
-    let profile = tempfile::Builder::new().prefix("melos-login-").tempdir()?;
+    // На Linux AppArmor может изолировать /tmp, поэтому профиль входа держим в PATHS.cache.
+    let profile = if cfg!(target_os = "linux") {
+        let _ = std::fs::create_dir_all(&PATHS.cache);
+        tempfile::Builder::new()
+            .prefix("melos-login-")
+            .tempdir_in(&PATHS.cache)
+            .or_else(|_| tempfile::Builder::new().prefix("melos-login-").tempdir())?
+    } else {
+        tempfile::Builder::new().prefix("melos-login-").tempdir()?
+    };
     let mut cmd = Command::new(bin);
     cmd.arg(format!("--user-data-dir={}", profile.path().display()))
         .args([
@@ -349,6 +358,7 @@ async fn binary() -> Result<PathBuf> {
         const NAMES: &[&str] = &[
             "chromium",
             "chromium-browser",
+            "ungoogled-chromium",
             "google-chrome-stable",
             "google-chrome",
             "brave-browser",
@@ -361,6 +371,7 @@ async fn binary() -> Result<PathBuf> {
         const DIRS: &[&str] = &[
             "/usr/bin",
             "/usr/local/bin",
+            "/usr/lib/chromium",
             "/opt/google/chrome",
             "/run/current-system/sw/bin",
         ];

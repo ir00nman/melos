@@ -662,11 +662,10 @@ struct DeckShared {
     cancel: Arc<AtomicBool>,
     seek_req_ms: AtomicI64, // -1 = none
     flush_rb: AtomicBool,
-    gain_bits: AtomicU32,   // linear gain 0.0..2.0 (volume * replaygain * crossfade)
+    gain_bits: AtomicU32,   // linear gain 0.0..2.0 (replaygain * crossfade)
     smooth_gain_bits: AtomicU32, // callback-only smoothed gain
     last_l_bits: AtomicU32,      // callback-only de-click hold sample L
     last_r_bits: AtomicU32,      // callback-only de-click hold sample R
-    rate_bits: AtomicU32,        // playback speed 0.75..2.0
     eq_params: Mutex<(u64, EqParams)>,
     feed_analyzer: AtomicBool,
     ever_played: AtomicBool,
@@ -697,7 +696,6 @@ impl DeckShared {
             smooth_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             last_l_bits: AtomicU32::new(0.0f32.to_bits()),
             last_r_bits: AtomicU32::new(0.0f32.to_bits()),
-            rate_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_params: Mutex::new((0, EqParams::default())),
             feed_analyzer: AtomicBool::new(feed_analyzer),
             ever_played: AtomicBool::new(false),
@@ -767,7 +765,6 @@ impl DeckShared {
         if last_cb_us <= 0 {
             return base_ms.max(0);
         }
-        let speed = self.rate() as f64;
         let elapsed_us = if playing {
             (now_us - last_cb_us).clamp(0, 60_000)
         } else {
@@ -776,7 +773,7 @@ impl DeckShared {
         let track_us = base_ms * 1000
             + buf_start_us
             - self.limiter_delay_us.load(Ordering::Relaxed)
-            + (((elapsed_us - hw_lat_us) as f64) * speed).round() as i64;
+            + (elapsed_us - hw_lat_us);
         (track_us / 1000).max(0)
     }
 
@@ -790,12 +787,6 @@ impl DeckShared {
     }
     fn gain(&self) -> f32 {
         f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
-    }
-    fn set_rate(&self, r: f32) {
-        self.rate_bits.store(r.clamp(0.5, 2.5).to_bits(), Ordering::Relaxed);
-    }
-    fn rate(&self) -> f32 {
-        f32::from_bits(self.rate_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -819,9 +810,8 @@ impl DeckHandle {
             if playing {
                 let at_us = self.shared.vlc_time_at_us.load(Ordering::Relaxed);
                 if at_us > 0 {
-                    let speed = self.shared.rate() as f64;
                     let delta_us = (mono_us() - at_us).clamp(0, 350_000);
-                    let interp = vlc_time + ((delta_us as f64) * speed / 1000.0).round() as i64;
+                    let interp = vlc_time + (delta_us + 500) / 1000;
                     let len = self.shared.length_ms.load(Ordering::Relaxed);
                     return if len > 0 { interp.min(len) } else { interp };
                 }
@@ -854,9 +844,6 @@ impl DeckHandle {
     }
     pub fn set_gain(&self, linear_gain: f32) {
         self.shared.set_gain(linear_gain);
-    }
-    pub fn set_rate(&self, rate: f32) {
-        self.shared.set_rate(rate);
     }
     pub fn set_eq(&self, eq: EqParams) {
         let mut g = self.shared.eq_params.lock();
@@ -1011,8 +998,7 @@ fn build_cpal_stream(
                     d.shared.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
                     d.shared.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
                     if consumed > 0 {
-                        let speed = d.shared.rate() as f64;
-                        let delta_us = (consumed as f64 * 1_000_000.0 / rate as f64 * speed).round() as i64;
+                        let delta_us = (consumed as f64 * 1_000_000.0 / rate as f64).round() as i64;
                         let prev_pushed = d.shared.pushed_us.load(Ordering::Relaxed);
                         d.shared.pushed_us.store(prev_pushed + delta_us, Ordering::Relaxed);
                         d.shared.clock_commit(prev_pushed, cb_us, hw_lat_us);
@@ -1557,7 +1543,6 @@ impl AudioEngine {
         user_agent: Option<String>,
         start_ms: i64,
         gain: f32,
-        rate: f32,
         eq: EqParams,
         feed_analyzer: bool,
     ) -> Arc<DeckHandle> {
@@ -1567,7 +1552,6 @@ impl AudioEngine {
         let (mut prod, cons) = rb.split();
         let shared = DeckShared::new(feed_analyzer, start_ms);
         shared.set_initial_gain(gain);
-        shared.set_rate(rate);
         *shared.eq_params.lock() = (1, eq);
         *shared.status.lock() = DeckStatus::Opening;
 
@@ -1741,7 +1725,6 @@ impl StereoResampler {
         chs: usize,
         in_rate: u32,
         out_rate: u32,
-        speed: f64,
         out: &mut Vec<f32>,
     ) {
         out.clear();
@@ -1749,8 +1732,8 @@ impl StereoResampler {
         if frames == 0 {
             return;
         }
-        let step = (in_rate as f64 / out_rate.max(1) as f64) * speed;
-        if in_rate == out_rate && (speed - 1.0).abs() < 1e-6 && self.fifo_l.is_empty() {
+        let step = in_rate as f64 / out_rate.max(1) as f64;
+        if in_rate == out_rate && self.fifo_l.is_empty() {
             out.reserve(frames * 2);
             if chs >= 2 {
                 for f in 0..frames {
@@ -2077,9 +2060,8 @@ fn run_decoder(
         sb.copy_interleaved_ref(decoded);
         let samples = sb.samples();
 
-        // Continuous windowed-Sinc resample to cur_out_rate * playback_speed (zero packet-boundary clicks or aliasing hiss)
-        let speed = shared.rate() as f64;
-        resampler.push_and_process(samples, chs, in_rate, cur_out_rate, speed, &mut resampled);
+        // Continuous windowed-Sinc resample to cur_out_rate (zero packet-boundary clicks or aliasing hiss)
+        resampler.push_and_process(samples, chs, in_rate, cur_out_rate, &mut resampled);
 
         // Apply EQ if version changed
         {
@@ -2165,7 +2147,7 @@ mod tests {
         let mut off = 0usize;
         while off < total_in {
             let n = pkt_frames.min(total_in - off);
-            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, 1.0, &mut tmp);
+            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, &mut tmp);
             out_all.extend_from_slice(&tmp);
             off += n;
         }
@@ -2189,7 +2171,7 @@ mod tests {
         let mut rs = StereoResampler::new();
         let input = vec![0.123f32, -0.456, 0.789, -0.012, 0.5, 0.25];
         let mut out = Vec::new();
-        rs.push_and_process(&input, 2, 44100, 44100, 1.0, &mut out);
+        rs.push_and_process(&input, 2, 44100, 44100, &mut out);
         assert_eq!(out, input);
     }
 
@@ -2213,7 +2195,7 @@ mod tests {
         let mut off = 0usize;
         while off < total_in {
             let n = pkt_frames.min(total_in - off);
-            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, 1.0, &mut tmp);
+            rs.push_and_process(&input[off * 2..(off + n) * 2], 2, in_rate, out_rate, &mut tmp);
             out_all.extend_from_slice(&tmp);
             off += n;
         }

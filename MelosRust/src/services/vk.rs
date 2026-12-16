@@ -531,9 +531,9 @@ impl MusicService for VkService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через Chromium"),
+            web_label: Some("Войти через браузер"),
             web_url_hint: Some("https://vk.com/".into()),
-            help_text: "Войдите в VK в отдельном окне Chromium. Melos подключит аккаунт автоматически.",
+            help_text: "Откроется окно входа VK. После авторизации аккаунт подключится автоматически.",
             variants: vec![
                 CredentialVariant {
                     id: "password",

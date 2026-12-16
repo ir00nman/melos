@@ -497,9 +497,9 @@ impl MusicService for SoundCloudService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через Chromium"),
+            web_label: Some("Войти через браузер"),
             web_url_hint: None,
-            help_text: "Поиск работает без входа. Для лайков и ленты войдите в отдельном окне Chromium.",
+            help_text: "Поиск работает без входа. Для лайков и ленты войдите через браузер.",
             variants: vec![CredentialVariant {
                 id: "token",
                 label: "Адрес / Токен",

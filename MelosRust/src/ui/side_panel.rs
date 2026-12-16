@@ -8,7 +8,7 @@ use crate::ui::immersion::spring_step;
 use crate::ui::kit::{folder_tab_bar, search_input, FolderTab};
 use crate::ui::rows::track_row;
 use crate::ui::state::{LyricsTracker, NavState, PulseState, SideTab};
-use crate::ui::theme::{font_medium, lerp_c, mul_alpha, with_alpha, Look, Palette, R_LG, R_SM};
+use crate::ui::theme::{font_medium, lerp_c, mul_alpha, with_alpha, Look, Palette, FS_BODY, R_LG, R_SM};
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use std::sync::Arc;
 
@@ -144,7 +144,7 @@ pub fn draw_side_panel(
     ];
 
     let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    sp_ui.set_clip_rect(rect);
+    sp_ui.set_clip_rect(ui.clip_rect().intersect(rect));
     sp_ui.multiply_opacity(chrome_alpha);
     let mut tab = nav.side_tab;
     let mut closed = false;
@@ -173,7 +173,7 @@ pub fn draw_side_panel(
         Pos2::new(rect.right() - 10.0, rect.bottom() - 8.0),
     );
     let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_r));
-    body_ui.set_clip_rect(body_r);
+    body_ui.set_clip_rect(ui.clip_rect().intersect(body_r));
     body_ui.multiply_opacity(chrome_alpha);
 
     match nav.side_tab {
@@ -198,7 +198,7 @@ fn draw_lyrics_tab(
         ui.centered_and_justified(|ui| {
             ui.label(
                 egui::RichText::new("Текст появится у играющего трека")
-                    .font(FontId::new(13.5, font_medium()))
+                    .font(FontId::new(FS_BODY, font_medium()))
                     .color(p.muted),
             );
         });
@@ -206,13 +206,21 @@ fn draw_lyrics_tab(
     }
     if lyrics.loading {
         ui.centered_and_justified(|ui| {
-            ui.label(egui::RichText::new("Ищу текст…").color(p.muted));
+            ui.label(
+                egui::RichText::new("Ищу текст…")
+                    .font(FontId::new(FS_BODY, font_medium()))
+                    .color(p.muted),
+            );
         });
         return;
     }
     let Some(ref l) = lyrics.lyrics else {
         ui.centered_and_justified(|ui| {
-            ui.label(egui::RichText::new("Текст не найден").color(p.muted));
+            ui.label(
+                egui::RichText::new("Текст не найден")
+                    .font(FontId::new(FS_BODY, font_medium()))
+                    .color(p.muted),
+            );
         });
         return;
     };
@@ -274,7 +282,7 @@ fn draw_lyrics_tab(
         );
         if st.lyric_cache_key != cache_key || st.lyric_galleys.len() != lines.len() {
             st.lyric_cache_key = cache_key;
-            let font = FontId::new(15.5, font_medium());
+            let font = FontId::new(FS_BODY, font_medium());
             st.lyric_galleys = lines
                 .iter()
                 .map(|line| {
@@ -408,7 +416,7 @@ fn draw_lyrics_tab(
         );
         if st.plain_cache_key != cache_key || st.plain_rows.is_empty() {
             st.plain_cache_key = cache_key;
-            let font = FontId::new(14.5, font_medium());
+            let font = FontId::new(FS_BODY, font_medium());
             let mut rows = Vec::new();
             let mut prev_gap = true;
             for raw in l.plain.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
@@ -501,7 +509,7 @@ fn draw_queue_tab(
         ui.centered_and_justified(|ui| {
             ui.label(
                 egui::RichText::new("Очередь пуста")
-                    .font(FontId::new(13.5, font_medium()))
+                    .font(FontId::new(FS_BODY, font_medium()))
                     .color(p.muted),
             );
         });

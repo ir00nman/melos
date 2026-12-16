@@ -34,7 +34,7 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{
     apply_egui_style, font_bold, font_semibold, mul_alpha, setup_fonts, to_straight_srgba,
-    with_alpha, Look, Palette, PaletteAnimator, R_LG,
+    with_alpha, Look, Palette, PaletteAnimator, FS_BODY, FS_DISPLAY, R_LG,
 };
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Ui, Vec2};
@@ -334,11 +334,15 @@ impl MelosApp {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma))
         {
             self.nav.login_for = None;
-            self.nav.sheet = if self.nav.sheet == Some(Sheet::Settings) {
-                None
+            if matches!(self.nav.current(), Screen::Settings) {
+                if self.nav.can_back() {
+                    self.nav.back();
+                } else {
+                    self.nav.go(Screen::Home);
+                }
             } else {
-                Some(Sheet::Settings)
-            };
+                self.nav.go(Screen::Settings);
+            }
             self.imm.wake(true);
             return;
         }
@@ -439,10 +443,10 @@ impl MelosApp {
         if !ctx.is_context_menu_open()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
-            if self.player_bar.has_open_popup() {
-                self.player_bar.close_popups();
-            } else if self.sheets.has_open_eq_menu() {
+            if self.sheets.has_open_eq_menu() {
                 self.sheets.close_eq_menu();
+            } else if self.sheets.has_open_settings_menu() {
+                self.sheets.close_settings_menus();
             } else if self.screens.has_open_sort() {
                 self.screens.close_open_sorts();
             } else if self.nav.palette_open {
@@ -457,6 +461,7 @@ impl MelosApp {
             } else if self.imm.depth > 0.01 || self.imm.locked || self.imm.manual {
                 self.imm.wake(true);
             } else if self.nav.can_back() {
+                self.nav.login_for = None;
                 self.nav.back();
             }
             return;
@@ -491,7 +496,10 @@ impl MelosApp {
                             pressed: true,
                             key,
                             ..
-                        } if !matches!(key, Key::Space | Key::ArrowLeft | Key::ArrowRight | Key::Escape)
+                        } if !matches!(
+                            key,
+                            Key::Space | Key::ArrowLeft | Key::ArrowRight | Key::Escape
+                        )
                     )
                 })
             });
@@ -607,7 +615,7 @@ impl MelosApp {
             return;
         }
         let start_x = if cfg!(target_os = "macos") { 80.0 } else { 12.0 };
-        let top_y = if cfg!(target_os = "macos") { 4.0 } else { 6.0 };
+        let top_y = if cfg!(target_os = "macos") { 4.0 } else { 3.0 };
         egui::Area::new(Id::new("top_nav_arrows"))
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::new(win_rect.left() + start_x, win_rect.top() + top_y))
@@ -737,7 +745,7 @@ impl MelosApp {
                                     );
                                     ui.label(
                                         egui::RichText::new(format!("Доступна Melos {version}"))
-                                            .font(FontId::new(14.5, font_semibold()))
+                                            .font(FontId::new(FS_BODY, font_semibold()))
                                             .color(p.txt),
                                     );
                                 });
@@ -787,7 +795,7 @@ impl MelosApp {
                                 };
                                 ui.label(
                                     egui::RichText::new(status_line)
-                                        .font(FontId::new(13.5, font_semibold()))
+                                        .font(FontId::new(FS_BODY, font_semibold()))
                                         .color(p.txt),
                                 );
                                 ui.add_space(8.0);
@@ -821,7 +829,7 @@ impl MelosApp {
                                         egui::RichText::new(format!(
                                             "Устанавливаю Melos {version}…"
                                         ))
-                                        .font(FontId::new(14.0, font_semibold()))
+                                        .font(FontId::new(FS_BODY, font_semibold()))
                                         .color(p.txt),
                                     );
                                 });
@@ -886,12 +894,11 @@ impl MelosApp {
                 &mut self.atlas,
             );
         } else {
-            // Без «Мозга» и без играющего трека — чистый бренд-заголовок по центру
             ui.painter().text(
                 Pos2::new(rect.center().x, rect.center().y - 24.0),
                 Align2::CENTER_CENTER,
                 "Melos",
-                FontId::new(34.0, font_bold()),
+                FontId::new(FS_DISPLAY, font_bold()),
                 with_alpha(p.txt, 0.24),
             );
         }
@@ -967,7 +974,7 @@ impl eframe::App for MelosApp {
             self.nav.side_drawer = false;
         }
 
-        // Компактный MiniPlayer держится поверх окон (как в Kotlin Main.kt)
+        // Компактный MiniPlayer держится поверх окон.
         if compact != self.last_compact {
             self.last_compact = compact;
             self.imm.wake(true);
@@ -1016,12 +1023,10 @@ impl eframe::App for MelosApp {
         let overlay_open =
             self.nav.sheet.is_some() || self.nav.palette_open || self.nav.side_drawer;
         let raw_drop = self.pulse.drop.max(self.pulse.st_drop);
-        let native_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
         self.imm.tick(
             dt,
             self.look.immersion,
-            native_fullscreen,
             self.look.fullscreen_click_exit,
             self.look.motion,
             compact,
@@ -1050,7 +1055,7 @@ impl eframe::App for MelosApp {
                 // Округляем границы панелей по физическим пикселям, чтобы на дробном DPI Windows (125%/150%) не было 1px швов.
                 let ppp = ctx.pixels_per_point().max(1.0);
                 let snap_px = |v: f32| (v * ppp).round() / ppp;
-                let top_inset = if cfg!(target_os = "macos") { 32.0 } else { 36.0 };
+                let top_inset = 32.0;
                 let pad = 10.0;
                 let gap = 10.0;
                 let bar_h = 94.0;
@@ -1293,7 +1298,6 @@ impl eframe::App for MelosApp {
                     );
                 }
 
-                // Деликатный фоновый Brain (8% прозрачности) позади контента подэкранов (как в Kotlin Stage.kt)
                 if !on_home && self.look.brain && chrome_alpha > 0.05 {
                     self.brain.draw(
                         ui,
@@ -1325,8 +1329,7 @@ impl eframe::App for MelosApp {
                         }
                         other => {
                             if chrome_alpha > 0.05 {
-                                let inner = stage_rect.shrink2(Vec2::new(18.0, 14.0));
-                                let mut st_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                                let mut st_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
                                 st_ui.set_clip_rect(stage_rect);
                                 match other {
                                     Screen::Search { query, service } => {
@@ -1392,7 +1395,9 @@ impl eframe::App for MelosApp {
                                         self.screens.draw_history_screen(
                                             &mut st_ui,
                                             &p,
+                                            &self.look,
                                             &mut self.nav,
+                                            &self.pulse,
                                             &mut self.images,
                                             &mut self.atlas,
                                         );
@@ -1403,6 +1408,17 @@ impl eframe::App for MelosApp {
                                             &p,
                                             &self.look,
                                             &self.pulse,
+                                            &mut self.images,
+                                            &mut self.atlas,
+                                        );
+                                    }
+                                    Screen::Settings => {
+                                        self.sheets.draw_settings_screen(
+                                            &mut st_ui,
+                                            full,
+                                            &p,
+                                            &mut self.look,
+                                            &mut self.nav,
                                             &mut self.images,
                                             &mut self.atlas,
                                         );
@@ -1543,30 +1559,15 @@ impl eframe::App for MelosApp {
                 );
                 draw_bursts_and_ripples(ctx, &self.pulse, &p);
 
-                // 12) Оверлеи: Настройки / Эквалайзер / Палитра команд (⌘K)
-                match self.nav.sheet {
-                    Some(Sheet::Settings) => {
-                        self.sheets.draw_settings_sheet(
-                            ctx,
-                            full,
-                            &p,
-                            &mut self.look,
-                            &mut self.nav,
-                            &mut self.images,
-                            &mut self.atlas,
-                        );
-                    }
-                    Some(Sheet::Eq) => {
-                        self.sheets.draw_eq_sheet(
-                            ctx,
-                            full,
-                            &p,
-                            &mut self.nav,
-                            &self.pulse,
-                            &mut self.atlas,
-                        );
-                    }
-                    None => {}
+                // 12) Оверлеи: Эквалайзер / Палитра команд (⌘K)
+                if let Some(Sheet::Eq) = self.nav.sheet {
+                    self.sheets.draw_eq_sheet(
+                        ctx,
+                        full,
+                        &p,
+                        &mut self.nav,
+                        &mut self.atlas,
+                    );
                 }
                 if self.nav.palette_open {
                     self.palette_ui
@@ -1659,6 +1660,14 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(not(feature = "github-release"))]
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            crate::core::log_error(&format!("PANIC: {info}"));
+            prev(info);
+        }));
+    }
     crate::audio::engine::configure_vlc_plugins();
 
     // Гарантируем поднятие Tokio-рантайма до старта UI
@@ -1695,7 +1704,7 @@ fn main() -> eframe::Result<()> {
     let wgpu_setup = {
         let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
         // На Windows (DX12 → Vulkan → GL) и Linux (Vulkan → GL) отдаём приоритет форматам Bgra8Unorm/Rgba8Unorm
-        // (gamma framebuffer), чтобы альфа-смешивание стеклянных карточек, свечений и фонов совпадало 1-в-1 с Metal на macOS.
+        // (gamma framebuffer), чтобы альфа-смешивание совпадало с Metal на macOS.
         setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
             adapters
                 .iter()
@@ -1710,6 +1719,7 @@ fn main() -> eframe::Result<()> {
                             )
                         })
                     });
+                    let is_cpu = u8::from(info.device_type == wgpu::DeviceType::Cpu);
                     let fb_rank = if has_gamma_fb { 0u8 } else { 1 };
                     let dev_rank = match info.device_type {
                         wgpu::DeviceType::IntegratedGpu => 0u8,
@@ -1732,7 +1742,8 @@ fn main() -> eframe::Result<()> {
                             _ => 2,
                         }
                     };
-                    (fb_rank, dev_rank, backend_rank)
+                    // Аппаратный GPU всегда выше программного llvmpipe, даже если llvmpipe отдал Unorm-формат.
+                    (is_cpu, fb_rank, dev_rank, backend_rank)
                 })
                 .cloned()
                 .ok_or_else(|| "No compatible GPU adapter found".to_string())

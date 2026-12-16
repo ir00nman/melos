@@ -814,9 +814,9 @@ impl MusicService for YtmService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через Chromium"),
+            web_label: Some("Войти через браузер"),
             web_url_hint: Some(ORIGIN.into()),
-            help_text: "Для библиотеки и лайков войдите в Google в отдельном окне Chromium, затем откройте YouTube Music.",
+            help_text: "Для библиотеки и лайков войдите в Google и откройте YouTube Music.",
             variants: vec![CredentialVariant {
                 id: "cookie",
                 label: "Cookie",

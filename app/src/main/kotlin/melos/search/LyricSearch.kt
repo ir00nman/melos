@@ -28,7 +28,7 @@ object LyricSearch {
 
     private val cache = ConcurrentHashMap<String, List<Hit>>()
     private val timeTag = Regex("""\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?]""")
-    private val nonWord = Regex("(?U)[^\\p{L}\\p{N}]+")
+    private val nonWord = Regex("[^\\p{L}\\p{N}]+")
 
     private fun norm(s: String) = s.lowercase().replace('ё', 'е').replace(nonWord, " ").trim()
 

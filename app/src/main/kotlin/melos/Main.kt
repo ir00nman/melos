@@ -83,7 +83,6 @@ fun main() {
     melos.library.ServiceLikes.start()
     melos.host.NetStatus.start()           // фоновое отслеживание сети
     melos.host.MacMediaHub.init()          // macOS: Now Playing + медиа-клавиши
-    System.getenv("MELOS_VOLUME")?.toIntOrNull()?.let { Player.volume.value = it }
     System.getenv("MELOS_PLAY")?.let(::demoPlay)
     System.getenv("MELOS_WEBTEST")?.let { url ->               // отладка: ловит ли окно входа адрес с токеном
         Thread {

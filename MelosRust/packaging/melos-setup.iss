@@ -1,7 +1,7 @@
 ; Inno Setup 6 script for Melos (pure-Rust x64 native player, no Java/VLC required)
 #define MyAppName "Melos"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.15"
+  #define MyAppVersion "1.0.16"
 #endif
 #define MyAppPublisher "Melos"
 #define MyAppURL "https://github.com/ir00nman/melos"

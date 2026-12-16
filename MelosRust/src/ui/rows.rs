@@ -16,7 +16,7 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{
     fmt_ms, font_medium, font_semibold, service_name_in, tracks_count, with_alpha, Look, Palette,
-    R_BTN, R_MD, R_SM,
+    FS_BODY, FS_SM, R_BTN, R_MD, R_SM,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, Sense, Ui,
@@ -25,7 +25,7 @@ use egui::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-/// Защита от случайного двойного клика по строке трека (400 мс, как в Kotlin TrackRow).
+// Антидребезг случайного двойного клика по строке трека.
 static LAST_ROW_PLAY_MS: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +147,7 @@ pub fn sort_pill_width(ui: &Ui, p: &Palette, sort: TrackSort) -> f32 {
     } else {
         format!("{} {}", sort.key.label(), if sort.asc { "↑" } else { "↓" })
     };
-    let font = FontId::new(13.0, font_medium());
+    let font = FontId::new(FS_BODY, font_medium());
     let tw = ui
         .painter()
         .layout_no_wrap(label, font, p.txt)
@@ -171,7 +171,7 @@ pub fn sort_pill(
     } else {
         format!("{} {}", sort.key.label(), if sort.asc { "↑" } else { "↓" })
     };
-    let font = FontId::new(13.0, if active { font_semibold() } else { font_medium() });
+    let font = FontId::new(FS_BODY, if active { font_semibold() } else { font_medium() });
     let tw = ui
         .painter()
         .layout_no_wrap(label.clone(), font.clone(), p.txt)
@@ -223,23 +223,9 @@ pub fn sort_pill(
             *open_flag = false;
             return changed;
         }
-        // Невидимая подложка блокирует прокликивание по трекам под выпадающим меню сортировки
-        let screen_r = ui.ctx().screen_rect();
-        egui::Area::new(id.with("sort_scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen_r.min)
-            .show(ui.ctx(), |ui| {
-                let (_, scrim_resp) =
-                    ui.allocate_exact_size(screen_r.size(), Sense::click_and_drag());
-                if scrim_resp.is_pointer_button_down_on()
-                    && ui.ctx().input(|i| i.pointer.any_pressed())
-                {
-                    *open_flag = false;
-                }
-            });
         let pop_w = 186.0f32.max(rect.width());
         let pos = Pos2::new((rect.right() - pop_w).max(8.0), rect.bottom() + 4.0);
-        let _area = egui::Area::new(id.with("sort_pop"))
+        let area = egui::Area::new(id.with("sort_pop"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -271,7 +257,7 @@ pub fn sort_pill(
                                 Pos2::new(ir.left() + 10.0, ir.center().y),
                                 Align2::LEFT_CENTER,
                                 k.label(),
-                                FontId::new(13.0, if on { font_semibold() } else { font_medium() }),
+                                FontId::new(FS_BODY, if on { font_semibold() } else { font_medium() }),
                                 if on { p.acc } else { p.txt },
                             );
                             if on {
@@ -289,7 +275,7 @@ pub fn sort_pill(
                                         Pos2::new(ir.right() - 10.0, ir.center().y),
                                         Align2::RIGHT_CENTER,
                                         if sort.asc { "↑" } else { "↓" },
-                                        FontId::new(13.0, font_semibold()),
+                                        FontId::new(FS_BODY, font_semibold()),
                                         p.acc,
                                     );
                                 }
@@ -307,6 +293,27 @@ pub fn sort_pill(
                             }
                         }
                     });
+            });
+        // Подложка на Order::Middle блокирует прокликивание под меню, но всегда ниже sort_pop (Order::Foreground).
+        let pop_rect = area.response.rect;
+        let screen_r = ui.ctx().screen_rect();
+        egui::Area::new(id.with("sort_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_r.min)
+            .show(ui.ctx(), |ui| {
+                let (_, scrim_resp) =
+                    ui.allocate_exact_size(screen_r.size(), Sense::click_and_drag());
+                if scrim_resp.is_pointer_button_down_on()
+                    && ui.ctx().input(|i| i.pointer.any_pressed())
+                {
+                    let in_pop = ui
+                        .ctx()
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|pos| pop_rect.contains(pos));
+                    if !in_pop {
+                        *open_flag = false;
+                    }
+                }
             });
     }
     changed
@@ -514,14 +521,13 @@ fn track_row_inner(
                 nr.center(),
                 Align2::CENTER_CENTER,
                 format!("{}", index + 1),
-                FontId::new(12.0, FontFamily::Proportional),
+                FontId::new(FS_SM, FontFamily::Proportional),
                 with_alpha(p.muted, dim_alpha),
             );
         }
         x += 34.0;
     }
 
-    // Правые фиксированные колонки: длительность + статус загрузки + бейдж качества/оригинала + лайк + hover-кнопки
     let mut rx = rect.right() - 8.0;
     let dur_str = if track.duration_ms > 0 {
         fmt_ms(track.duration_ms)
@@ -533,26 +539,26 @@ fn track_row_inner(
     } else {
         p.critical
     };
-    ui.painter().text(
-        Pos2::new(rx, cy),
-        Align2::RIGHT_CENTER,
-        dur_str,
-        FontId::new(12.0, FontFamily::Proportional),
-        dur_col,
-    );
-    rx -= 46.0;
+    let dur_font = FontId::new(FS_SM, FontFamily::Proportional);
+    let dur_w = ui
+        .painter()
+        .layout_no_wrap(dur_str.clone(), dur_font.clone(), dur_col)
+        .size()
+        .x;
+    ui.painter()
+        .text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, dur_str, dur_font, dur_col);
+    rx -= dur_w.max(36.0) + 10.0;
 
-    // Индикатор «скачано» или % прогресса
     match DOWNLOADS.state_of(&track.media_id) {
         Some(DownloadState::Running { progress, .. }) => {
             ui.painter().text(
                 Pos2::new(rx, cy),
                 Align2::RIGHT_CENTER,
                 format!("{}%", (progress * 100.0) as i32),
-                FontId::new(11.0, font_medium()),
+                FontId::new(FS_SM, font_medium()),
                 p.acc,
             );
-            rx -= 30.0;
+            rx -= 34.0;
         }
         _ => {
             if DOWNLOAD_INDEX.has(&track.media_id) {
@@ -569,52 +575,53 @@ fn track_row_inner(
         }
     }
 
-    // Бейдж качества, площадок и «✓ оригинал» (для общего поиска)
     if let Some((qlabel, svcs, best_sid, original, best_kbps)) = extra_badge {
-        let logo_w = svcs.len() as f32 * 17.0;
-        for (si, sid) in svcs.iter().rev().enumerate() {
-            let a = if sid == best_sid { 1.0 } else { 0.45 };
-            atlas.paint_logo(
-                ui.ctx(),
-                ui.painter(),
-                Pos2::new(rx - 7.0 - si as f32 * 17.0, cy),
-                13.5,
-                sid,
-                a,
-            );
-        }
-        rx -= logo_w + 6.0;
-        let qf = FontId::new(11.5, font_medium());
-        let qw = ui
-            .painter()
-            .layout_no_wrap(qlabel.to_string(), qf.clone(), p.muted)
-            .size()
-            .x;
-        let qcol = if best_kbps >= 1411 || qlabel.contains("FLAC") || qlabel.contains("Hi-Res") {
-            p.acc
-        } else {
-            p.muted
-        };
-        ui.painter()
-            .text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, qlabel, qf, qcol);
-        rx -= qw + 8.0;
-        if original {
-            let of = FontId::new(11.0, font_semibold());
-            let ot = "✓ оригинал";
-            let ow = ui.painter().layout_no_wrap(ot.into(), of.clone(), p.ok).size().x;
-            let pill_r = Rect::from_min_max(
-                Pos2::new(rx - ow - 12.0, cy - 9.5),
-                Pos2::new(rx, cy + 9.5),
-            );
+        if rx - x > 210.0 {
+            let logo_w = svcs.len() as f32 * 17.0;
+            for (si, sid) in svcs.iter().rev().enumerate() {
+                let a = if sid == best_sid { 1.0 } else { 0.45 };
+                atlas.paint_logo(
+                    ui.ctx(),
+                    ui.painter(),
+                    Pos2::new(rx - 7.0 - si as f32 * 17.0, cy),
+                    13.5,
+                    sid,
+                    a,
+                );
+            }
+            rx -= logo_w + 6.0;
+            let qf = FontId::new(FS_SM, font_medium());
+            let qw = ui
+                .painter()
+                .layout_no_wrap(qlabel.to_string(), qf.clone(), p.muted)
+                .size()
+                .x;
+            let qcol = if best_kbps >= 1411 || qlabel.contains("FLAC") || qlabel.contains("Hi-Res") {
+                p.acc
+            } else {
+                p.muted
+            };
             ui.painter()
-                .rect_filled(pill_r, CornerRadius::same(6), with_alpha(p.ok, 0.14));
-            ui.painter()
-                .text(pill_r.center(), Align2::CENTER_CENTER, ot, of, p.ok);
-            rx -= ow + 18.0;
+                .text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, qlabel, qf, qcol);
+            rx -= qw + 8.0;
+            if original && rx - x > 200.0 {
+                let of = FontId::new(FS_SM, font_semibold());
+                let ot = "✓ оригинал";
+                let ow = ui.painter().layout_no_wrap(ot.into(), of.clone(), p.ok).size().x;
+                let pill_r = Rect::from_min_max(
+                    Pos2::new(rx - ow - 12.0, cy - 10.0),
+                    Pos2::new(rx, cy + 10.0),
+                );
+                ui.painter()
+                    .rect_filled(pill_r, CornerRadius::same(6), with_alpha(p.ok, 0.14));
+                ui.painter()
+                    .text(pill_r.center(), Align2::CENTER_CENTER, ot, of, p.ok);
+                rx -= ow + 18.0;
+            }
         }
     }
 
-    // Фиксированный слот 36 px под лайк (ровные колонки даже без наведения + тряска при ошибке лайка)
+    // Фиксированный слот 36 px сохраняет ровность колонок без наведения.
     if show_like {
         let fail_age = now_ms() - PLAYER.like_failed_at();
         let shake_dx = if is_cur && (0..420).contains(&fail_age) {
@@ -651,7 +658,6 @@ fn track_row_inner(
         rx -= 36.0;
     }
 
-    // Hover-кнопки: «убрать», «скачать», а в избранном — «вверх коллекции» / «вниз коллекции»
     if hovered {
         if can_remove {
             let rr = Rect::from_center_size(Pos2::new(rx - 15.0, cy), Vec2::splat(28.0));
@@ -757,7 +763,7 @@ fn track_row_inner(
         Align2::LEFT_CENTER,
         &full_t,
         highlight_query,
-        13.8,
+        FS_BODY,
         font_medium(),
         title_col,
         p.acc,
@@ -778,7 +784,7 @@ fn track_row_inner(
         Align2::LEFT_CENTER,
         &sub,
         highlight_query,
-        12.0,
+        FS_SM,
         FontFamily::Proportional,
         with_alpha(p.muted, dim_alpha),
         p.acc,
@@ -892,7 +898,6 @@ fn track_row_inner(
     action
 }
 
-/// Карточка плейлиста / альбома / исполнителя с 2-строчным переносом заголовка, кнопкой «Поделиться» и контекстным меню.
 pub fn node_card(
     ui: &mut Ui,
     node: &NodeItem,
@@ -903,7 +908,7 @@ pub fn node_card(
 ) -> bool {
     let mut clicked = false;
     let card_w = 150.0;
-    let card_h = 212.0;
+    let card_h = 216.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if !ui.is_rect_visible(rect.expand(80.0)) {
         return false;
@@ -1000,7 +1005,6 @@ pub fn node_card(
         }
     }
 
-    // Название до 2 строк + подпись до 2 строк (как в Kotlin NodeCard)
     let mut name_job = egui::text::LayoutJob::default();
     name_job.wrap.max_width = 134.0;
     name_job.wrap.max_rows = 2;
@@ -1009,7 +1013,7 @@ pub fn node_card(
         &node.name,
         0.0,
         egui::TextFormat {
-            font_id: FontId::new(13.2, font_medium()),
+            font_id: FontId::new(FS_BODY, font_medium()),
             color: p.txt,
             ..Default::default()
         },
@@ -1033,7 +1037,7 @@ pub fn node_card(
                     sub,
                     0.0,
                     egui::TextFormat {
-                        font_id: FontId::new(11.8, FontFamily::Proportional),
+                        font_id: FontId::new(FS_SM, FontFamily::Proportional),
                         color: p.muted,
                         ..Default::default()
                     },

@@ -2,11 +2,15 @@ use crate::core::SETTINGS;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow, Stroke, Visuals};
 use std::sync::Arc;
 
-// Единые радиусы интерфейса (совпадают с Kotlin Theme.kt R.*)
 pub const R_LG: f32 = 16.0;
 pub const R_MD: f32 = 10.0;
 pub const R_BTN: f32 = 10.0;
 pub const R_SM: f32 = 8.0;
+
+pub const FS_SM: f32 = 12.0;
+pub const FS_BODY: f32 = 14.0;
+pub const FS_TITLE: f32 = 18.0;
+pub const FS_DISPLAY: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -559,7 +563,12 @@ pub fn setup_fonts(ctx: &egui::Context) {
 
 pub fn apply_egui_style(ctx: &egui::Context, p: &Palette) {
     let mut style = (*ctx.style()).clone();
-    // Полностью убираем видимые ползунки скролла во всём интерфейсе (прокрутка колесом/трекпадом остаётся)
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(FS_SM, FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::new(FS_BODY, FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::new(FS_BODY, font_medium()));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(FS_TITLE, font_semibold()));
+    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::new(FS_BODY, FontFamily::Monospace));
+    // Скрываем полосы скролла; прокрутка колесом и трекпадом работает.
     style.spacing.scroll.bar_width = 0.0;
     style.spacing.scroll.bar_inner_margin = 0.0;
     style.spacing.scroll.bar_outer_margin = 0.0;

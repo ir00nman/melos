@@ -50,12 +50,16 @@ object SmartNav {
         )
     }
 
-    /** Клик по бренду «Melos»: возвращаем меню Melos и переходим на Главную (или сразу в Иммерсивный режим). */
+    /** Клик по бренду «Melos»: если не на Главной — переходим на Главную; если уже на Главной — входим в Иммерсивный режим. */
     fun onMelosBrandClick() {
+        val alreadyOnHome = Nav.current is Screen.Home
         Nav.selectSection(MELOS_SECTION)
-        Nav.go(Screen.Home)
-        if (Look.immersion && Look.motion && Player.current.value != null) {
-            Immersion.enterNow(force = false)
+        if (alreadyOnHome) {
+            if (Look.motion && Player.current.value != null) {
+                Immersion.enterNow(force = true)
+            }
+        } else {
+            Nav.go(Screen.Home)
         }
     }
 

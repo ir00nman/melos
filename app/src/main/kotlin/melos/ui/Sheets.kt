@@ -439,7 +439,6 @@ fun EqSheet() {
 
     val density = androidx.compose.ui.platform.LocalDensity.current
     Box(Modifier.fillMaxSize()) {
-        EqMeter.Driver()                      // живой уровень: считаем только пока панель открыта
         Column(Modifier.align(Alignment.BottomCenter).padding(start = 10.dp, end = 10.dp, top = 12.dp, bottom = 112.dp).widthIn(max = 740.dp).fillMaxWidth()
             .enter(0, "eq").shadow(24.dp, R.lg).clip(R.lg).background(lerpC(p.bg, p.card2.copy(alpha = 1f), 0.9f))
             .border(1.dp, p.bd, R.lg)
@@ -479,7 +478,7 @@ fun EqSheet() {
             @Composable fun bar(i: Int) {
                 val hz = bands.getOrNull(i - 1) ?: 0f
                 if (i == 0) EqBar("Усил.", preamp, reset = Player.VLC_UNITY_PREAMP) { v -> edit { Player.eqPreamp.value = v } }
-                else EqBar(if (hz >= 1000) "${(hz / 1000).roundToInt()} кГц" else "${hz.roundToInt()} Гц", amps[i - 1], band = i - 1) { nv ->
+                else EqBar(if (hz >= 1000) "${(hz / 1000).roundToInt()} кГц" else "${hz.roundToInt()} Гц", amps[i - 1]) { nv ->
                     edit { Player.eqAmps.value = Player.eqAmps.value.toMutableList().also { it[i - 1] = nv } }
                 }
             }
@@ -494,7 +493,7 @@ fun EqSheet() {
 }
 
 @Composable
-private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: Float = 0f, band: Int = -1, onChange: (Float) -> Unit) {
+private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: Float = 0f, onChange: (Float) -> Unit) {
     val p = pal
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     fun snap(v: Float) = v.roundToInt().toFloat().coerceIn(-20f, 20f)       // шаг 1 дБ, как в Murglar
@@ -514,14 +513,6 @@ private fun EqBar(label: String, value: Float, reset: Float = 0f, shownOffset: F
             val f = (value + 20f) / 40f
             val y = size.height * (1 - f)
             drawRoundRect(p.txt.copy(alpha = .12f), Offset(x, 0f), Size(w, size.height), r)
-            // живой уровень этой частоты читаем прямо в фазе Draw — без 60-120 Гц рекомпозиции EqBar
-            val lw = 6.dp.toPx(); val lx = size.width / 2 - lw / 2
-            val lv = if (band >= 0) EqMeter.level(band) else 0f
-            if (lv > 0.005f) drawRoundRect(p.acc.copy(alpha = .28f),
-                Offset(lx, size.height * (1 - lv)), Size(lw, size.height * lv), androidx.compose.ui.geometry.CornerRadius(lw / 2))
-            val pk = if (band >= 0) EqMeter.peak(band) else 0f
-            if (pk > 0.005f) drawRoundRect(p.acc.copy(alpha = .5f),
-                Offset(lx, size.height * (1 - pk) - 1.dp.toPx()), Size(lw, 2.dp.toPx()), androidx.compose.ui.geometry.CornerRadius(1.dp.toPx()))
             if (size.height - y > 0.5f) {
                 drawRoundRect(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(topCol, p.acc), startY = y, endY = size.height),
                     Offset(x, y), Size(w, size.height - y), r)

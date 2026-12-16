@@ -12,20 +12,16 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{
     fmt_ms, font_bold, font_medium, font_semibold, lerp_c, mul_alpha, with_alpha, Look, Palette,
-    R_BTN, R_LG, R_MD, R_SM,
+    FS_BODY, FS_SM, FS_TITLE, R_BTN, R_LG, R_MD, R_SM,
 };
 use egui::epaint::{Mesh, Vertex};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, Sense,
-    Shape, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Sense, Shape,
+    Ui, Vec2,
 };
 
 pub struct PlayerBarState {
     pub drag_frac: Option<f32>,
-    pub vol_open: bool,
-    pub speed_open: bool,
-    pub sleep_open: bool,
-    pub saved_vol: i32,
     pub seek_h: f32,
     marquee_id: String,
     marquee_t: f32,
@@ -35,24 +31,10 @@ impl PlayerBarState {
     pub fn new() -> Self {
         Self {
             drag_frac: None,
-            vol_open: false,
-            speed_open: false,
-            sleep_open: false,
-            saved_vol: 80,
             seek_h: 4.0,
             marquee_id: String::new(),
             marquee_t: 0.0,
         }
-    }
-
-    pub fn has_open_popup(&self) -> bool {
-        self.vol_open || self.speed_open || self.sleep_open
-    }
-
-    pub fn close_popups(&mut self) {
-        self.vol_open = false;
-        self.speed_open = false;
-        self.sleep_open = false;
     }
 }
 
@@ -81,17 +63,7 @@ pub fn draw_player_bar(
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_LG as u8), card_col);
 
-    if st.has_open_popup()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        st.close_popups();
-    }
-
     let tight = rect.width() < 860.0;
-    let compact_r = rect.width() < 1120.0;
-    if compact_r {
-        st.sleep_open = false;
-    }
     let inner = rect.shrink2(Vec2::new(14.0, 6.0));
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     bar_ui.multiply_opacity(chrome_alpha);
@@ -119,42 +91,50 @@ pub fn draw_player_bar(
         row_rect.max,
     );
 
-    // ── Левая часть: обложка → Иммерсивный, название (marquee) → альбом, авторы → страницы авторов, лайк и разбитое сердечко ──
     let track = PLAYER.current();
+    let cover_url = track.as_ref().and_then(|t| t.small_cover());
     let cov_sz = if tight { 48.0 } else { 58.0 };
-    let cov_rect = Rect::from_min_size(
-        Pos2::new(left_rect.left(), cy - cov_sz * 0.5),
-        Vec2::splat(cov_sz),
-    );
-    pulse.anchor_cover = Some(cov_rect.center());
-
-    let cov_resp = bar_ui
-        .interact(cov_rect, Id::new("pb_cover"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Полноэкранный режим");
-    paint_cover(
-        &ctx,
-        bar_ui.painter(),
-        cov_rect,
-        R_MD,
-        false,
-        track.as_ref().and_then(|t| t.small_cover()),
-        Ic::Note,
-        images,
-        atlas,
-        p,
-    );
-    if cov_resp.clicked() && track.is_some() {
-        nav.go(Screen::Home);
-        post_ui(UiCmd::EnterImmersion(true));
-    }
+    let (text_left, burst_origin) = if let Some(url) = cover_url {
+        let cov_rect = Rect::from_min_size(
+            Pos2::new(left_rect.left(), cy - cov_sz * 0.5),
+            Vec2::splat(cov_sz),
+        );
+        pulse.anchor_cover = Some(cov_rect.center());
+        let cov_resp = bar_ui
+            .interact(cov_rect, Id::new("pb_cover"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Полноэкранный режим");
+        paint_cover(
+            &ctx,
+            bar_ui.painter(),
+            cov_rect,
+            R_MD,
+            false,
+            Some(url),
+            Ic::Note,
+            images,
+            atlas,
+            p,
+        );
+        if cov_resp.clicked() && track.is_some() {
+            nav.go(Screen::Home);
+            post_ui(UiCmd::EnterImmersion(true));
+        }
+        (
+            cov_rect.right() + if tight { 9.0 } else { 12.0 },
+            cov_rect.center(),
+        )
+    } else {
+        let anchor = Pos2::new(left_rect.left() + 20.0, cy);
+        pulse.anchor_cover = Some(anchor);
+        (left_rect.left() + 4.0, anchor)
+    };
 
     let btns_w = if track.is_some() {
         if tight { 40.0 } else { 78.0 }
     } else {
         0.0
     };
-    let text_left = cov_rect.right() + if tight { 9.0 } else { 12.0 };
     let text_right = (left_rect.right() - btns_w - 6.0).max(text_left + 40.0);
 
     if let Some(ref t) = track {
@@ -171,7 +151,7 @@ pub fn draw_player_bar(
             .on_hover_cursor(CursorIcon::PointingHand);
         let t_col = if t_resp.hovered() { p.acc } else { p.txt };
         let t_str = t.full_title();
-        let t_font = FontId::new(14.5, font_semibold());
+        let t_font = FontId::new(FS_BODY, font_semibold());
         let t_galley = bar_ui
             .painter()
             .layout_no_wrap(t_str.clone(), t_font.clone(), t_col);
@@ -224,11 +204,10 @@ pub fn draw_player_bar(
             smart_open_track_in_album(t.clone(), look.preferred_service.clone());
         }
 
-        // Индивидуально кликабельные исполнители (без висячей запятой при обрезке)
         let artists = split_artists(&t.artists_str());
         let mut ax = text_left;
         let ay = cy + 11.0;
-        let a_font = FontId::new(12.5, FontFamily::Proportional);
+        let a_font = FontId::new(FS_SM, FontFamily::Proportional);
         let sep_w = bar_ui
             .painter()
             .layout_no_wrap(", ".into(), a_font.clone(), p.muted)
@@ -316,7 +295,7 @@ pub fn draw_player_bar(
                 PLAYER.toggle_like(t.clone());
                 if !liked {
                     post_ui(UiCmd::BrainHeart);
-                    pulse.fire_burst(cov_rect.center(), p.acc, 1.0);
+                    pulse.fire_burst(burst_origin, p.acc, 1.0);
                 }
             }
             if !tight {
@@ -347,80 +326,16 @@ pub fn draw_player_bar(
             Pos2::new(text_left, cy),
             Align2::LEFT_CENTER,
             "Не играет",
-            FontId::new(14.0, font_medium()),
+            FontId::new(FS_BODY, font_medium()),
             p.muted,
         );
     }
 
-    // ── Центр: Транспорт строго по центру окна (с записью next_btn_pos для щупальца) ──
     draw_transport(&mut bar_ui, center_rect, p, look, pulse, atlas, tight);
 
-    // ── Правая часть: громкость (со скроллом), эквалайзер, правая панель, таймер сна (с MM:SS), скорость ──
     let mut right_ui = bar_ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
     right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = if tight { 2.0 } else { 4.0 };
-
-        // Скорость воспроизведения (в узком окне включает индикацию таймера сна)
-        let rate = PLAYER.rate();
-        let sp_active = st.speed_open
-            || (rate - 1.0).abs() > 0.01
-            || (compact_r && PLAYER.sleep_at().is_some());
-        let sp_resp = icon_btn(
-            ui,
-            p,
-            atlas,
-            Ic::Speed,
-            34.0,
-            17.0,
-            sp_active,
-            None,
-            false,
-            Some(if compact_r { "Скорость и таймер сна" } else { "Скорость" }),
-        );
-        if sp_resp.clicked() {
-            st.speed_open = !st.speed_open;
-            st.vol_open = false;
-            st.sleep_open = false;
-        }
-        if st.speed_open {
-            draw_speed_popup(&ctx, sp_resp.rect, p, atlas, st, compact_r);
-        }
-
-        // Таймер сна + живой обратный отсчёт MM:SS на широких экранах
-        if !compact_r {
-            let sleep_at = PLAYER.sleep_at();
-            let sl_on = sleep_at.is_some();
-            if let Some(at) = sleep_at {
-                let left_ms = (at - now_ms()).max(0);
-                let txt = fmt_ms(left_ms);
-                ui.label(
-                    egui::RichText::new(txt)
-                        .font(FontId::new(11.5, font_semibold()))
-                        .color(p.acc),
-                );
-                ctx.request_repaint_after(std::time::Duration::from_millis(500));
-            }
-            let sl_resp = icon_btn(
-                ui,
-                p,
-                atlas,
-                Ic::Moon,
-                34.0,
-                16.5,
-                st.sleep_open || sl_on,
-                None,
-                false,
-                Some("Таймер сна"),
-            );
-            if sl_resp.clicked() {
-                st.sleep_open = !st.sleep_open;
-                st.vol_open = false;
-                st.speed_open = false;
-            }
-            if st.sleep_open {
-                draw_sleep_popup(&ctx, sl_resp.rect, p, atlas, st);
-            }
-        }
 
         // Выдвижная правая панель на узких окнах
         if show_side_toggle {
@@ -468,44 +383,6 @@ pub fn draw_player_bar(
             } else {
                 Some(Sheet::Eq)
             };
-        }
-
-        // Громкость + колёсико мыши (±3%)
-        let vol = PLAYER.volume();
-        let v_resp = icon_btn(
-            ui,
-            p,
-            atlas,
-            if vol == 0 { Ic::Mute } else { Ic::Volume },
-            34.0,
-            17.5,
-            st.vol_open,
-            None,
-            false,
-            Some(&format!("Громкость {vol}%")),
-        );
-        if v_resp.hovered() {
-            let dy = ctx.input(|i| i.raw_scroll_delta.y);
-            if dy.abs() > 1.0 {
-                let delta = if dy > 0.0 { 3 } else { -3 };
-                PLAYER.set_volume((vol + delta).clamp(0, 100));
-            }
-        }
-        if v_resp.clicked() {
-            st.vol_open = !st.vol_open;
-            st.speed_open = false;
-            st.sleep_open = false;
-        }
-        if v_resp.secondary_clicked() {
-            if vol > 0 {
-                st.saved_vol = vol;
-                PLAYER.set_volume(0);
-            } else {
-                PLAYER.set_volume(st.saved_vol.max(20));
-            }
-        }
-        if st.vol_open {
-            draw_volume_popup(&ctx, v_resp.rect, p, atlas, st);
         }
     });
 }
@@ -735,7 +612,7 @@ pub fn draw_seek(
         .map(|f| (f * len as f32) as i64)
         .unwrap_or(time);
 
-    let num_font = FontId::new(11.5, FontFamily::Proportional);
+    let num_font = FontId::new(FS_SM, FontFamily::Proportional);
     ui.painter().text(
         Pos2::new(rect.left() + time_w, cy),
         Align2::RIGHT_CENTER,
@@ -871,7 +748,7 @@ pub fn draw_seek(
                 tr.center(),
                 Align2::CENTER_CENTER,
                 at,
-                FontId::new(16.0, font_semibold()),
+                FontId::new(FS_TITLE, font_semibold()),
                 p.acc,
             );
         } else if let Some(hf) = hover_frac.filter(|_| len > 0) {
@@ -888,258 +765,13 @@ pub fn draw_seek(
                 tr.center(),
                 Align2::CENTER_CENTER,
                 at,
-                FontId::new(11.5, font_medium()),
+                FontId::new(FS_SM, font_medium()),
                 p.txt,
             );
         }
     }
 }
 
-fn draw_popup_scrim(ctx: &egui::Context, id: Id, open: &mut bool) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            if resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.any_pressed()) {
-                *open = false;
-            }
-        });
-}
-
-fn draw_volume_popup(
-    ctx: &egui::Context,
-    anchor: Rect,
-    p: &Palette,
-    atlas: &mut IconAtlas,
-    st: &mut PlayerBarState,
-) {
-    draw_popup_scrim(ctx, Id::new("vol_popup_scrim"), &mut st.vol_open);
-    let area = egui::Area::new(Id::new("vol_popup"))
-        .order(egui::Order::Foreground)
-        .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(Pos2::new(anchor.center().x, anchor.top() - 8.0))
-        .constrain(true)
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(with_alpha(p.card2, 1.0))
-                .corner_radius(CornerRadius::same(R_MD as u8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    let vol = PLAYER.volume();
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{vol}%"))
-                                .font(FontId::new(11.5, font_medium()))
-                                .color(p.muted),
-                        );
-                        ui.add_space(6.0);
-                        let (bar, resp) =
-                            ui.allocate_exact_size(Vec2::new(28.0, 128.0), Sense::click_and_drag());
-                        let _ = resp.clone().on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() || resp.dragged() {
-                            if let Some(ptr) = resp.interact_pointer_pos() {
-                                let f = (1.0 - (ptr.y - bar.top()) / bar.height()).clamp(0.0, 1.0);
-                                PLAYER.set_volume((f * 100.0).round() as i32);
-                            }
-                        }
-                        let v = PLAYER.volume() as f32 / 100.0;
-                        let tr = Rect::from_center_size(bar.center(), Vec2::new(8.0, bar.height()));
-                        ui.painter()
-                            .rect_filled(tr, CornerRadius::same(4), with_alpha(p.txt, 0.14));
-                        let fh = tr.height() * v;
-                        if fh > 0.5 {
-                            let fr =
-                                Rect::from_min_max(Pos2::new(tr.left(), tr.bottom() - fh), tr.max);
-                            ui.painter().rect_filled(fr, CornerRadius::same(4), p.acc);
-                        }
-                        let ky = (tr.bottom() - fh).clamp(tr.top() + 6.0, tr.bottom() - 6.0);
-                        ui.painter().circle_filled(
-                            Pos2::new(tr.center().x, ky),
-                            6.5,
-                            if p.dark { Color32::WHITE } else { p.txt },
-                        );
-                        ui.add_space(6.0);
-                        if icon_btn(
-                            ui,
-                            p,
-                            atlas,
-                            if vol == 0 { Ic::Mute } else { Ic::Volume },
-                            28.0,
-                            15.0,
-                            vol == 0,
-                            None,
-                            false,
-                            Some(if vol == 0 { "Включить звук" } else { "Без звука" }),
-                        )
-                        .clicked()
-                        {
-                            if vol > 0 {
-                                st.saved_vol = vol;
-                                PLAYER.set_volume(0);
-                            } else {
-                                PLAYER.set_volume(st.saved_vol.max(20));
-                            }
-                        }
-                    });
-                });
-        });
-    // Колёсико мыши поверх открытого попапа громкости (±3%)
-    if let Some(ptr) = ctx.pointer_hover_pos() {
-        if area.response.rect.contains(ptr) {
-            let dy = ctx.input(|i| i.raw_scroll_delta.y);
-            if dy.abs() > 1.0 {
-                let delta = if dy > 0.0 { 3 } else { -3 };
-                PLAYER.set_volume((PLAYER.volume() + delta).clamp(0, 100));
-            }
-        }
-    }
-}
-
-fn draw_speed_popup(
-    ctx: &egui::Context,
-    anchor: Rect,
-    p: &Palette,
-    atlas: &mut IconAtlas,
-    st: &mut PlayerBarState,
-    with_sleep: bool,
-) {
-    draw_popup_scrim(ctx, Id::new("speed_popup_scrim"), &mut st.speed_open);
-    egui::Area::new(Id::new("speed_popup"))
-        .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_BOTTOM)
-        .fixed_pos(Pos2::new(anchor.right(), anchor.top() - 8.0))
-        .constrain(true)
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(with_alpha(p.card2, 1.0))
-                .corner_radius(CornerRadius::same(R_MD as u8))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(140.0);
-                    crate::ui::kit::cap(ui, p, "Скорость");
-                    ui.add_space(4.0);
-                    let cur = PLAYER.rate();
-                    for r in [0.75f32, 1.0, 1.25, 1.5, 2.0] {
-                        let on = (cur - r).abs() < 0.02;
-                        // Меню скорости остаётся открытым после выбора, чтобы легко пробовать темп
-                        if popup_menu_item(ui, p, atlas, &format!("{r}×"), on) {
-                            PLAYER.set_rate(r);
-                        }
-                    }
-                    if with_sleep {
-                        ui.add_space(6.0);
-                        if let Some(at) = PLAYER.sleep_at() {
-                            let left_ms = (at - now_ms()).max(0);
-                            crate::ui::kit::cap(ui, p, &format!("Сон · {}", fmt_ms(left_ms)));
-                            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                        } else {
-                            crate::ui::kit::cap(ui, p, "Таймер сна");
-                        }
-                        ui.add_space(4.0);
-                        for m in [15i64, 30, 45, 60, 90] {
-                            if popup_menu_item(ui, p, atlas, &format!("{m} минут"), false) {
-                                PLAYER.sleep_in(Some(m));
-                                st.speed_open = false;
-                            }
-                        }
-                        if PLAYER.sleep_at().is_some()
-                            && popup_menu_item(ui, p, atlas, "Выключить", false)
-                        {
-                            PLAYER.sleep_in(None);
-                            st.speed_open = false;
-                        }
-                    }
-                });
-        });
-}
-
-fn draw_sleep_popup(
-    ctx: &egui::Context,
-    anchor: Rect,
-    p: &Palette,
-    atlas: &mut IconAtlas,
-    st: &mut PlayerBarState,
-) {
-    draw_popup_scrim(ctx, Id::new("sleep_popup_scrim"), &mut st.sleep_open);
-    egui::Area::new(Id::new("sleep_popup"))
-        .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_BOTTOM)
-        .fixed_pos(Pos2::new(anchor.right(), anchor.top() - 8.0))
-        .constrain(true)
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(with_alpha(p.card2, 1.0))
-                .corner_radius(CornerRadius::same(R_MD as u8))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(146.0);
-                    if let Some(at) = PLAYER.sleep_at() {
-                        let left_ms = (at - now_ms()).max(0);
-                        crate::ui::kit::cap(ui, p, &format!("Осталось {}", fmt_ms(left_ms)));
-                        ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                    } else {
-                        crate::ui::kit::cap(ui, p, "Таймер сна");
-                    }
-                    ui.add_space(4.0);
-                    for m in [15i64, 30, 45, 60, 90] {
-                        if popup_menu_item(ui, p, atlas, &format!("{m} минут"), false) {
-                            PLAYER.sleep_in(Some(m));
-                            st.sleep_open = false;
-                        }
-                    }
-                    if PLAYER.sleep_at().is_some()
-                        && popup_menu_item(ui, p, atlas, "Выключить таймер", false)
-                    {
-                        PLAYER.sleep_in(None);
-                        st.sleep_open = false;
-                    }
-                });
-        });
-}
-
-fn popup_menu_item(
-    ui: &mut Ui,
-    p: &Palette,
-    atlas: &mut IconAtlas,
-    label: &str,
-    active: bool,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let bg = if active {
-        with_alpha(p.acc, 0.18)
-    } else if resp.hovered() {
-        with_alpha(p.txt, 0.08)
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg.a() > 0 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(R_SM as u8), bg);
-    }
-    ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(13.0, if active { font_semibold() } else { font_medium() }),
-        if active { p.acc } else { p.txt },
-    );
-    if active {
-        atlas.paint_icon(
-            ui.ctx(),
-            ui.painter(),
-            Pos2::new(rect.right() - 12.0, rect.center().y),
-            13.0,
-            Ic::Check,
-            p.acc,
-        );
-    }
-    resp.clicked()
-}
-
-/// Компактный режим MiniPlayer — 1-в-1 с Kotlin `MiniPlayer.kt` (бесшовный Brain поверх фона, кнопки 40 px / 34 px).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_mini_player(
     ui: &mut Ui,
@@ -1221,7 +853,7 @@ pub fn draw_mini_player(
                 Pos2::new(stage_r.center().x, title_y),
                 Align2::CENTER_CENTER,
                 &t.full_title(),
-                FontId::new(18.0, font_bold()),
+                FontId::new(FS_TITLE, font_bold()),
                 p.txt,
                 stage_r.width().max(20.0),
             );
@@ -1231,7 +863,7 @@ pub fn draw_mini_player(
                     Pos2::new(stage_r.center().x, stage_r.center().y + 11.0),
                     Align2::CENTER_CENTER,
                     &artists,
-                    FontId::new(12.5, FontFamily::Proportional),
+                    FontId::new(FS_SM, FontFamily::Proportional),
                     p.muted,
                     stage_r.width().max(20.0),
                 );
@@ -1242,7 +874,7 @@ pub fn draw_mini_player(
                 stage_r.center(),
                 Align2::CENTER_CENTER,
                 "Melos",
-                FontId::new(18.0, font_bold()),
+                FontId::new(FS_TITLE, font_bold()),
                 p.txt,
                 stage_r.width().max(20.0),
             );
@@ -1251,7 +883,6 @@ pub fn draw_mini_player(
 
     draw_seek(ui, seek_rect, p, st, 1.0, dt);
 
-    // 5 кнопок транспорта 1-в-1 с Kotlin MiniPlayer.kt: [Лайк 40, Пред 40, Play/Pause 34, След 40, Дизлайк 40]
     let mut tr_ui = ui.new_child(egui::UiBuilder::new().max_rect(tr_rect));
     tr_ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;

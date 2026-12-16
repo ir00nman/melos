@@ -54,24 +54,34 @@ pub fn pick_folder(start: &Path) -> Option<PathBuf> {
 static CLIPBOARD: Lazy<Mutex<Option<arboard::Clipboard>>> = Lazy::new(|| Mutex::new(None));
 
 #[cfg(target_os = "linux")]
-fn copy_via_wl_copy(text: &str) -> bool {
+fn copy_via_linux_cli(text: &str) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return false;
-    }
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
+
+    let run = |cmd: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && run("wl-copy", &[]) {
+        return true;
     }
-    child.wait().is_ok_and(|s| s.success())
+    if std::env::var_os("DISPLAY").is_some() {
+        return run("xclip", &["-selection", "clipboard"])
+            || run("xsel", &["--clipboard", "--input"]);
+    }
+    false
 }
 
 pub fn copy_to_clipboard(text: &str) {
@@ -94,7 +104,7 @@ pub fn copy_to_clipboard(text: &str) {
     drop(slot);
     #[cfg(target_os = "linux")]
     if !ok {
-        let _ = copy_via_wl_copy(text);
+        let _ = copy_via_linux_cli(text);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = ok;
@@ -344,11 +354,22 @@ fn is_linux_system_deb_install() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn is_linux_appimage() -> bool {
+    std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_appimage() -> bool {
+    false
+}
+
 fn pick_asset_for_platform(
     assets: &[(String, String, u64)],
     os: &str,
     arch: &str,
     system_deb_install: bool,
+    running_appimage: bool,
 ) -> Option<(String, String, u64)> {
     let find_first = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String, u64)> {
         assets
@@ -359,13 +380,11 @@ fn pick_asset_for_platform(
 
     match os {
         "macos" => {
-            // Предпочитаем .dmg: позволяет монтировать в фоне, заменить Melos.app и перезапустить в 1 клик
             find_first(&|n| n.ends_with(".dmg") && !n.contains("kotlin"))
                 .or_else(|| find_first(&|n| n.ends_with(".pkg")))
                 .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("macos")))
         }
         "windows" => {
-            // Предпочитаем портативный .exe: заменяется на лету и сразу перезапускается без мастера установки
             find_first(&|n| n.ends_with(".exe") && !n.contains("setup"))
                 .or_else(|| find_first(&|n| n.ends_with(".exe")))
                 .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("windows")))
@@ -375,7 +394,11 @@ fn pick_asset_for_platform(
                 "aarch64" => ("aarch64", "arm64"),
                 _ => ("x86_64", "amd64"),
             };
-            if system_deb_install {
+            if running_appimage {
+                find_first(&|n| n.ends_with(".appimage") && n.contains(arch_tok))
+                    .or_else(|| find_first(&|n| n.ends_with(".tar.gz") && n.contains(arch_tok)))
+                    .or_else(|| find_first(&|n| n.ends_with(".deb") && n.contains(deb_arch)))
+            } else if system_deb_install {
                 find_first(&|n| n.ends_with(".deb") && n.contains(deb_arch))
                     .or_else(|| find_first(&|n| n.ends_with(".tar.gz") && n.contains(arch_tok)))
                     .or_else(|| find_first(&|n| n.ends_with(".appimage") && n.contains(arch_tok)))
@@ -437,6 +460,7 @@ async fn check_github() -> anyhow::Result<Option<ReleaseInfo>> {
         std::env::consts::OS,
         std::env::consts::ARCH,
         is_linux_system_deb_install(),
+        is_linux_appimage(),
     );
     let (asset_name, asset_url, asset_size) = match picked {
         Some((n, u, s)) => (Some(n), Some(u), s),
@@ -728,7 +752,7 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
 done
 install -m 0755 "$src" "$dst"
 rm -rf "$stg" "$arc" 2>/dev/null || true
-nohup "$dst" >/dev/null 2>&1 &
+nohup "$dst" </dev/null >/dev/null 2>&1 &
 "#;
                 Command::new("/bin/sh")
                     .args(["-c", script, "melos-updater"])
@@ -752,7 +776,7 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
 done
 pkexec install -m 0755 "$src" "$dst"
 rm -rf "$stg" "$arc" 2>/dev/null || true
-nohup "$dst" >/dev/null 2>&1 &
+nohup "$dst" </dev/null >/dev/null 2>&1 &
 "#;
                 Command::new("/bin/sh")
                     .args(["-c", script, "melos-updater"])
@@ -782,7 +806,7 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
 done
 pkexec dpkg -i "$deb"
 rm -f "$deb" 2>/dev/null || true
-nohup melos >/dev/null 2>&1 &
+nohup melos </dev/null >/dev/null 2>&1 &
 "#;
         Command::new("/bin/sh")
             .args(["-c", script, "melos-updater"])
@@ -807,7 +831,7 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   i=$((i + 1))
 done
 mv -f "$src" "$dst" && chmod +x "$dst"
-nohup "$dst" >/dev/null 2>&1 &
+nohup "$dst" </dev/null >/dev/null 2>&1 &
 "#;
                 Command::new("/bin/sh")
                     .args(["-c", script, "melos-updater"])
@@ -868,12 +892,13 @@ fn is_newer(tag: &str, cur: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_session_dbus() -> bool {
+    use std::os::unix::fs::FileTypeExt;
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
         return true;
     }
     std::env::var_os("XDG_RUNTIME_DIR")
-        .map(|d| PathBuf::from(d).join("bus").exists())
-        .unwrap_or(false)
+        .and_then(|d| std::fs::metadata(PathBuf::from(d).join("bus")).ok())
+        .is_some_and(|m| m.file_type().is_socket())
 }
 
 #[cfg(target_os = "linux")]
@@ -888,8 +913,6 @@ pub struct MediaKeyBridge {
     last_status: Option<DeckStatus>,
     last_pos_sync_ms: i64,
     last_synced_pos_ms: i64,
-    #[cfg(target_os = "linux")]
-    last_volume: i32,
 }
 
 impl MediaKeyBridge {
@@ -900,8 +923,6 @@ impl MediaKeyBridge {
             last_status: None,
             last_pos_sync_ms: 0,
             last_synced_pos_ms: -1,
-            #[cfg(target_os = "linux")]
-            last_volume: -1,
         };
         if !SETTINGS.bool("mediakeys.enabled").unwrap_or(true) {
             return empty();
@@ -946,9 +967,6 @@ impl MediaKeyBridge {
                         SeekDirection::Backward => -ms,
                     });
                 }
-                MediaControlEvent::SetVolume(vol) => {
-                    PLAYER.set_volume((vol.clamp(0.0, 1.0) * 100.0).round() as i32);
-                }
                 MediaControlEvent::Raise => {
                     RAISE_WINDOW_REQ.store(true, Ordering::Release);
                 }
@@ -964,8 +982,6 @@ impl MediaKeyBridge {
             last_status: None,
             last_pos_sync_ms: 0,
             last_synced_pos_ms: -1,
-            #[cfg(target_os = "linux")]
-            last_volume: -1,
         }
     }
 
@@ -983,19 +999,8 @@ impl MediaKeyBridge {
                 } else {
                     None
                 };
-                // На Windows souvlaki ожидает локальный путь вида file://C:\... (без лишнего ведущего / и %20)
                 let raw_cover = t.big_cover_url.as_deref().or(t.small_cover_url.as_deref());
-                let cover_owned: Option<String> = raw_cover.map(|u| {
-                    #[cfg(windows)]
-                    if u.starts_with("file://") {
-                        if let Ok(parsed) = url::Url::parse(u) {
-                            if let Ok(path) = parsed.to_file_path() {
-                                return format!("file://{}", path.display());
-                            }
-                        }
-                    }
-                    u.to_string()
-                });
+                let cover_owned: Option<String> = raw_cover.map(normalize_media_cover_url);
                 let meta = MediaMetadata {
                     title: Some(&t.title),
                     artist: Some(&artists),
@@ -1040,20 +1045,30 @@ impl MediaKeyBridge {
             };
             let _ = mc.set_playback(pb);
         }
-        #[cfg(target_os = "linux")]
-        {
-            let vol = PLAYER.volume().clamp(0, 100);
-            if vol != self.last_volume {
-                self.last_volume = vol;
-                let _ = mc.set_volume(vol as f64 / 100.0);
+    }
+}
+
+fn normalize_media_cover_url(raw: &str) -> String {
+    #[cfg(windows)]
+    if raw.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(raw) {
+            if let Ok(path) = parsed.to_file_path() {
+                return format!("file://{}", path.display());
             }
         }
     }
+    // MPRIS2 на Linux требует валидный URI (file:///...), сырой локальный путь обложки игнорируется.
+    if !raw.starts_with("http://") && !raw.starts_with("https://") && !raw.starts_with("file://") {
+        if let Ok(uri) = url::Url::from_file_path(raw) {
+            return uri.into();
+        }
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, pick_asset_for_platform};
+    use super::{is_newer, normalize_media_cover_url, pick_asset_for_platform};
 
     #[test]
     fn semver_comparison_handles_releases_and_prereleases() {
@@ -1073,23 +1088,40 @@ mod tests {
             ("Melos-windows-x64.exe".into(), "https://example.com/Melos-windows-x64.exe".into(), 20_000_000),
             ("Melos-windows-x64.zip".into(), "https://example.com/Melos-windows-x64.zip".into(), 9_000_000),
             ("Melos-linux-x86_64.tar.gz".into(), "https://example.com/Melos-linux-x86_64.tar.gz".into(), 12_000_000),
+            ("Melos-linux-x86_64.AppImage".into(), "https://example.com/Melos-linux-x86_64.AppImage".into(), 14_000_000),
             ("melos_amd64.deb".into(), "https://example.com/melos_amd64.deb".into(), 9_000_000),
         ];
         assert_eq!(
-            pick_asset_for_platform(&assets, "macos", "aarch64", false).map(|a| a.0),
+            pick_asset_for_platform(&assets, "macos", "aarch64", false, false).map(|a| a.0),
             Some("Melos.dmg".to_string())
         );
         assert_eq!(
-            pick_asset_for_platform(&assets, "windows", "x86_64", false).map(|a| a.0),
+            pick_asset_for_platform(&assets, "windows", "x86_64", false, false).map(|a| a.0),
             Some("Melos-windows-x64.exe".to_string())
         );
         assert_eq!(
-            pick_asset_for_platform(&assets, "linux", "x86_64", false).map(|a| a.0),
+            pick_asset_for_platform(&assets, "linux", "x86_64", false, false).map(|a| a.0),
             Some("Melos-linux-x86_64.tar.gz".to_string())
         );
         assert_eq!(
-            pick_asset_for_platform(&assets, "linux", "x86_64", true).map(|a| a.0),
+            pick_asset_for_platform(&assets, "linux", "x86_64", true, false).map(|a| a.0),
             Some("melos_amd64.deb".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "linux", "x86_64", false, true).map(|a| a.0),
+            Some("Melos-linux-x86_64.AppImage".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_media_cover_url_converts_local_unix_path_to_file_uri() {
+        assert_eq!(
+            normalize_media_cover_url("https://example.com/a.jpg"),
+            "https://example.com/a.jpg"
+        );
+        assert_eq!(
+            normalize_media_cover_url("/tmp/my cover.jpg"),
+            "file:///tmp/my%20cover.jpg"
         );
     }
 }

@@ -6,10 +6,10 @@ use crate::services::SERVICES;
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::kit::{search_input, text_trunc};
 use crate::ui::state::{open_node, post_ui, NavState, Screen, Sheet, SideTab, UiCmd, PINS};
-use crate::ui::theme::{font_medium, with_alpha, Palette, R_LG, R_SM};
+use crate::ui::theme::{font_medium, with_alpha, Palette, FS_BODY, FS_SM, R_LG, R_SM};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, ScrollArea,
-    Sense, Vec2,
+    Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, ScrollArea, Sense,
+    Vec2,
 };
 
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl PaletteState {
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("Ничего не нашлось")
-                                    .font(FontId::new(13.5, FontFamily::Proportional))
+                                    .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                     .color(p.muted),
                             );
                         }
@@ -192,7 +192,7 @@ impl PaletteState {
                                 ui.painter()
                                     .layout_no_wrap(
                                         cmd.kind.clone(),
-                                        FontId::new(12.0, FontFamily::Proportional),
+                                        FontId::new(FS_SM, FontFamily::Proportional),
                                         p.muted,
                                     )
                                     .size()
@@ -204,7 +204,7 @@ impl PaletteState {
                                 Pos2::new(r.left() + 38.0, r.center().y),
                                 Align2::LEFT_CENTER,
                                 &cmd.label,
-                                FontId::new(13.5, font_medium()),
+                                FontId::new(FS_BODY, font_medium()),
                                 p.txt,
                                 (r.width() - 48.0 - kind_w).max(40.0),
                             );
@@ -213,7 +213,7 @@ impl PaletteState {
                                     Pos2::new(r.right() - 10.0, r.center().y),
                                     Align2::RIGHT_CENTER,
                                     &cmd.kind,
-                                    FontId::new(12.0, FontFamily::Proportional),
+                                    FontId::new(FS_SM, FontFamily::Proportional),
                                     p.muted,
                                 );
                             }
@@ -236,11 +236,16 @@ impl PaletteState {
                         nav.side_drawer = true;
                     }
                     PaletteAction::ContinueHistory => continue_history(),
-                    PaletteAction::Go(sc) => nav.go(sc),
+                    PaletteAction::Go(sc) => {
+                        if matches!(sc, Screen::Settings) {
+                            nav.login_for = None;
+                        }
+                        nav.go(sc);
+                    }
                     PaletteAction::OpenNode(node) => open_node(node),
                     PaletteAction::LoginService(sid) => {
                         nav.login_for = Some(sid);
-                        nav.sheet = Some(Sheet::Settings);
+                        nav.go(Screen::Settings);
                     }
                 }
             }
@@ -257,7 +262,7 @@ fn build_palette_cmds() -> Vec<PaletteCmd> {
             label: "Настройки".into(),
             icon: Some(Ic::Gear),
             kind: String::new(),
-            action: PaletteAction::OpenSheet(Sheet::Settings),
+            action: PaletteAction::Go(Screen::Settings),
         },
         PaletteCmd {
             label: "Эквалайзер".into(),

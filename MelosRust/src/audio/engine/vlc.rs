@@ -71,7 +71,6 @@ vlc_api! {
     media_player_get_time: unsafe extern "C" fn(Handle) -> i64,
     media_player_set_time: unsafe extern "C" fn(Handle, i64),
     media_player_get_length: unsafe extern "C" fn(Handle) -> i64,
-    media_player_set_rate: unsafe extern "C" fn(Handle, f32) -> c_int,
     audio_output_list_get: unsafe extern "C" fn(Handle) -> *mut LibVlcAudioOutput,
     audio_output_list_release: unsafe extern "C" fn(*mut LibVlcAudioOutput),
     audio_output_device_list_get: unsafe extern "C" fn(Handle, *const c_char) -> *mut LibVlcAudioOutputDevice,
@@ -362,9 +361,20 @@ fn plugins_dir_for(library: &Path) -> Option<PathBuf> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        for cand in [dir.join("vlc").join("plugins"), dir.join("plugins")] {
-            if cand.is_dir() {
-                return Some(cand);
+        // На NixOS/Guix и при симлинках в /usr/lib плагины лежат рядом с реальным файлом библиотеки.
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Ok(canon) = library.canonicalize() {
+            if let Some(cdir) = canon.parent() {
+                if !dirs.iter().any(|d| d == cdir) {
+                    dirs.push(cdir.to_path_buf());
+                }
+            }
+        }
+        for d in dirs {
+            for cand in [d.join("vlc").join("plugins"), d.join("plugins")] {
+                if cand.is_dir() {
+                    return Some(cand);
+                }
             }
         }
         None
@@ -416,14 +426,36 @@ unsafe fn load_api(path: &Path) -> Result<Api> {
     let core = {
         use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
         let mut loaded = None;
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
         if path.is_absolute() {
+            if let Some(p) = path.parent() {
+                search_dirs.push(p.to_path_buf());
+            }
+            if let Ok(canon) = path.canonicalize() {
+                if let Some(p) = canon.parent() {
+                    if !search_dirs.iter().any(|d| d == p) {
+                        search_dirs.push(p.to_path_buf());
+                    }
+                }
+            }
+        }
+        'outer: for dir in &search_dirs {
             for name in ["libvlccore.so.9", "libvlccore.so"] {
-                let core_path = path.with_file_name(name);
+                let core_path = dir.join(name);
                 if core_path.is_file() {
                     if let Ok(lib) = UnixLibrary::open(Some(&core_path), RTLD_NOW | RTLD_GLOBAL) {
                         loaded = Some(lib.into());
-                        break;
+                        break 'outer;
                     }
+                }
+            }
+        }
+        // При загрузке по имени (NixOS/Gentoo/LD_LIBRARY_PATH) тоже поднимаем libvlccore с RTLD_GLOBAL для плагинов.
+        if loaded.is_none() {
+            for name in ["libvlccore.so.9", "libvlccore.so"] {
+                if let Ok(lib) = UnixLibrary::open(Some(name), RTLD_NOW | RTLD_GLOBAL) {
+                    loaded = Some(lib.into());
+                    break;
                 }
             }
         }
@@ -483,6 +515,7 @@ fn instance_args(silent: bool) -> (Vec<*const c_char>, &'static str) {
         c"--no-video-title-show".as_ptr(),
         c"--no-lua".as_ptr(),
         c"--no-stats".as_ptr(),
+        c"--no-audio-time-stretch".as_ptr(),
         c"--quiet".as_ptr(),
         c"--http-reconnect".as_ptr(),
         c"--network-caching=1500".as_ptr(),
@@ -1095,7 +1128,7 @@ pub(super) fn vlc_eq_preamp(vlc_preamp: f32) -> f32 {
     vlc_preamp.clamp(-20.0, 20.0)
 }
 
-/// Converts Melos's linear amplitude gain (`vol^3 * replaygain`) back to libVLC's
+/// Converts Melos's linear amplitude gain (`replaygain * crossfade`) to libVLC's
 /// cubic volume scale (`0..150`, where VLC applies `(v/100)^3` internally).
 #[inline]
 pub(super) fn linear_gain_to_vlc_vol(linear_gain: f32) -> c_int {
@@ -1126,11 +1159,10 @@ pub(super) fn play(
         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), true);
     }
     let initial_vol = linear_gain_to_vlc_vol(shared.gain());
-    let initial_rate = shared.rate();
-    // Не считаем громкость/скорость применёнными до подтверждения в Playing/Paused:
+    // Не считаем громкость применённой до подтверждения в Playing/Paused:
     // до открытия aout libvlc_audio_set_volume часто возвращает -1 или сбрасывается драйвером (CoreAudio/MMDevice).
     let mut vol: c_int = -1;
-    let mut rate: f32 = -1.0;
+    let mut vol_confirmed = false;
     let mut unmuted_once = false;
     let (mut eq_version, eq) = *shared.eq_params.lock();
     vlc.set_eq(eq);
@@ -1139,7 +1171,6 @@ pub(super) fn play(
             (api.audio_set_mute)(player, 0);
         }
         (api.audio_set_volume)(player, initial_vol);
-        (api.media_player_set_rate)(player, initial_rate);
         ensure!(
             (api.media_player_play)(player) == 0,
             "VLC не начал воспроизведение"
@@ -1196,19 +1227,9 @@ pub(super) fn play(
         let pause_requested = shared.paused.load(Ordering::Relaxed);
         if matches!(status, DeckStatus::Playing | DeckStatus::Paused) {
             let next_vol = linear_gain_to_vlc_vol(shared.gain());
-            let next_rate = shared.rate();
             unsafe {
-                // На Windows (MMDevice / WASAPI) и Linux (PulseAudio / PipeWire) ОС запоминает mute сессии
-                // между запусками; libvlc_audio_set_volume не снимает mute — снимаем явно при ненулевой громкости.
-                if next_vol > 0 && (!unmuted_once || vol != next_vol) {
-                    let muted = (api.audio_get_mute)(player);
-                    if muted > 0 {
-                        (api.audio_set_mute)(player, 0);
-                    } else if muted == 0 {
-                        unmuted_once = true;
-                    }
-                }
                 let actual_vol = (api.audio_get_volume)(player);
+                let mut vol_changed = vol != next_vol;
                 if !silent {
                     let cur_epoch = device_epoch.load(Ordering::Acquire);
                     if cur_epoch != applied_dev_epoch {
@@ -1216,24 +1237,44 @@ pub(super) fn play(
                         desired_dev = output_device.lock().clone();
                         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), false);
                         dev_confirmed_on_aout = true;
+                        vol_confirmed = false;
+                        vol_changed = true;
                     } else if !dev_confirmed_on_aout && actual_vol >= 0 {
                         // После открытия aout повторно подтверждаем выбранное устройство (нужно для MMDevice/PulseAudio/CoreAudio)
                         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), false);
                         dev_confirmed_on_aout = true;
+                        vol_confirmed = false;
+                        vol_changed = true;
                     }
                 }
-                let vol_drifted = actual_vol >= 0
-                    && (actual_vol - next_vol).abs() > 1
-                    && last_vol_retry.elapsed() >= Duration::from_millis(120);
-                if !started || vol != next_vol || vol_drifted {
-                    if (api.audio_set_volume)(player, next_vol) == 0 {
+                if vol_changed {
+                    vol_confirmed = false;
+                }
+                // На Windows MMDevice/WASAPI audio_get_volume возвращает уровень микшера Windows:
+                // подтверждаем целевую громкость один раз при старте / смене gain / смене устройства,
+                // и после подтверждения не перетираем ручные изменения в системном микшере громкости.
+                if !vol_confirmed {
+                    if next_vol > 0 && !unmuted_once {
+                        let muted = (api.audio_get_mute)(player);
+                        if muted > 0 {
+                            (api.audio_set_mute)(player, 0);
+                        } else if muted == 0 {
+                            unmuted_once = true;
+                        }
+                    }
+                    if !vol_changed && actual_vol >= 0 && (actual_vol - next_vol).abs() <= 1 {
+                        vol = next_vol;
+                        vol_confirmed = true;
+                    } else if !started
+                        || vol_changed
+                        || last_vol_retry.elapsed() >= Duration::from_millis(150)
+                    {
+                        if next_vol > 0 && (api.audio_get_mute)(player) > 0 {
+                            (api.audio_set_mute)(player, 0);
+                        }
+                        let _ = (api.audio_set_volume)(player, next_vol);
                         vol = next_vol;
                         last_vol_retry = Instant::now();
-                    }
-                }
-                if !started || (next_rate - rate).abs() > 1e-4 {
-                    if (api.media_player_set_rate)(player, next_rate) == 0 {
-                        rate = next_rate;
                     }
                 }
                 if pause_requested != paused {

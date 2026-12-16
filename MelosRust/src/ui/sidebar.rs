@@ -1,12 +1,15 @@
 use crate::audio::player::PLAYER;
 use crate::core::model::{NodeItem, NodeKind};
 use crate::download::DOWNLOAD_INDEX;
-use crate::library::LIBRARY;
+use crate::library::{LIBRARY, SERVICE_LIKES};
 use crate::services::{site_menu_layout, MusicService, SERVICES};
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::kit::{paint_concave_corner_fan, paint_concave_tab_right, text_trunc};
-use crate::ui::state::{open_node, NavState, Screen, Sheet, MELOS_SECTION};
-use crate::ui::theme::{font_bold, font_medium, font_semibold, mul_alpha, with_alpha, Look, Palette, R_BTN, R_LG};
+use crate::ui::state::{open_node, NavState, Screen, MELOS_SECTION};
+use crate::ui::theme::{
+    font_bold, font_medium, font_semibold, mul_alpha, with_alpha, Look, Palette, FS_BODY, FS_SM,
+    FS_TITLE, R_LG,
+};
 use egui::{Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use std::sync::Arc;
 
@@ -17,23 +20,13 @@ pub const SIDEBAR_FULL_W: f32 = 220.0;
 pub struct GlideState {
     pub active_y: f32,
     pub active_alpha: f32,
-    pub hover_y: f32,
-    pub hover_alpha: f32,
     pub active_inited: bool,
-    pub hover_inited: bool,
     pub animating: bool,
 }
 
 impl GlideState {
-    pub fn step(
-        &mut self,
-        dt: f32,
-        motion: bool,
-        active_target: Option<f32>,
-        hover_target: Option<f32>,
-    ) {
+    pub fn step(&mut self, dt: f32, motion: bool, active_target: Option<f32>) {
         let k_act = if motion { 1.0 - (-dt * 26.0).exp() } else { 1.0 };
-        let k_hov = if motion { 1.0 - (-dt * 34.0).exp() } else { 1.0 };
         let k_fade = if motion { 1.0 - (-dt * 18.0).exp() } else { 1.0 };
         let mut anim = false;
 
@@ -63,33 +56,6 @@ impl GlideState {
                 self.active_alpha = 0.0;
             }
         }
-
-        if let Some(ty) = hover_target {
-            if !self.hover_inited || self.hover_alpha < 0.05 {
-                self.hover_y = ty;
-                self.hover_inited = true;
-            } else {
-                self.hover_y += (ty - self.hover_y) * k_hov;
-                if (ty - self.hover_y).abs() > 0.2 {
-                    anim = true;
-                } else {
-                    self.hover_y = ty;
-                }
-            }
-            self.hover_alpha += (1.0 - self.hover_alpha) * k_fade;
-            if (1.0 - self.hover_alpha).abs() > 0.004 {
-                anim = true;
-            } else {
-                self.hover_alpha = 1.0;
-            }
-        } else {
-            self.hover_alpha += (0.0 - self.hover_alpha) * k_fade;
-            if self.hover_alpha > 0.004 {
-                anim = true;
-            } else {
-                self.hover_alpha = 0.0;
-            }
-        }
         self.animating = motion && anim;
     }
 }
@@ -98,7 +64,6 @@ pub struct SidebarAnim {
     pub expand_p: f32,
     pub pinned_glide: GlideState,
     pub nav_glide: GlideState,
-    pub footer_glide: GlideState,
     width_animating: bool,
     last_pin_cut: Option<(f32, f32)>,
     last_nav_cut: Option<(f32, f32)>,
@@ -110,7 +75,6 @@ impl SidebarAnim {
             expand_p: if collapsed { 0.0 } else { 1.0 },
             pinned_glide: GlideState::default(),
             nav_glide: GlideState::default(),
-            footer_glide: GlideState::default(),
             width_animating: false,
             last_pin_cut: None,
             last_nav_cut: None,
@@ -118,10 +82,7 @@ impl SidebarAnim {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.width_animating
-            || self.pinned_glide.animating
-            || self.nav_glide.animating
-            || self.footer_glide.animating
+        self.width_animating || self.pinned_glide.animating || self.nav_glide.animating
     }
 
     pub fn step_width(&mut self, collapsed: bool, motion: bool, dt: f32, full_w: f32) -> f32 {
@@ -311,13 +272,13 @@ pub fn draw_sidebar(
     let mut y = rect.top() + 8.0;
     let right_x = rect.right();
 
-    // 1) Шапка «Melos» (40 px, центр логотипа жёстко в x = rect.left() + 32 px — 0 px скачка при сворачивании)
     let brand_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(right_x, y + 40.0));
     let brand_resp = ui
         .interact(brand_rect, Id::new("sb_brand"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let brand_tip = if PLAYER.current().is_some() {
-        "Главная · Полноэкранный режим"
+    let already_on_home = matches!(nav.current(), Screen::Home);
+    let brand_tip = if already_on_home && PLAYER.current().is_some() {
+        "Полноэкранный режим"
     } else {
         "На главную"
     };
@@ -335,25 +296,27 @@ pub fn draw_sidebar(
             Pos2::new(rect.left() + SIDEBAR_RAIL_W, brand_rect.top()),
             Pos2::new(right_x - 10.0, brand_rect.bottom()),
         );
-        let lp = ui.painter().with_clip_rect(clip_r);
+        let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_r));
         lp.text(
             Pos2::new(rect.left() + SIDEBAR_RAIL_W, brand_rect.center().y),
             Align2::LEFT_CENTER,
             "Melos",
-            FontId::new(17.5, font_bold()),
+            FontId::new(FS_TITLE, font_bold()),
             with_alpha(p.txt, label_alpha),
         );
     }
     if brand_resp.clicked() {
         nav.select_section(MELOS_SECTION.to_string());
-        nav.go(Screen::Home);
-        if PLAYER.current().is_some() {
-            *enter_immersion_on_brand = true;
+        if already_on_home {
+            if PLAYER.current().is_some() {
+                *enter_immersion_on_brand = true;
+            }
+        } else {
+            nav.go(Screen::Home);
         }
     }
     y += 40.0;
 
-    // 2) Закреплённые сервисы: активный так же вогнуто втекает в Stage (как в Kotlin Stage.kt!)
     if !pinned.is_empty() {
         y += 2.0;
         let item_h = 36.0;
@@ -367,7 +330,6 @@ pub fn draw_sidebar(
         let mut hovered_idx = None;
         let mut clicked_svc: Option<(String, bool)> = None;
         for (i, s) in pinned.iter().enumerate() {
-            // Включаем 2px зазор в хитбокс, чтобы подсветка не моргала между строками
             let slot_bot = if i + 1 < pinned.len() { gap } else { 0.0 };
             let r = Rect::from_min_max(
                 Pos2::new(rect.left(), list_top + i as f32 * step),
@@ -391,28 +353,9 @@ pub fn draw_sidebar(
             dt,
             look.motion,
             active_idx.map(|i| list_top + i as f32 * step),
-            hovered_idx
-                .filter(|&i| active_idx != Some(i))
-                .map(|i| list_top + i as f32 * step),
         );
 
         let pad_l = rect.left() + 12.0;
-        let rail_r = rect.left() + 52.0;
-        let exp_r = (right_x - 12.0).max(rail_r);
-        let cur_r = rail_r + (exp_r - rail_r) * expand_p;
-
-        if anim.pinned_glide.hover_alpha > 0.005 {
-            let hr = Rect::from_min_max(
-                Pos2::new(pad_l, anim.pinned_glide.hover_y),
-                Pos2::new(cur_r, anim.pinned_glide.hover_y + item_h),
-            );
-            let tint = with_alpha(
-                p.txt,
-                (if p.dark { 0.042 } else { 0.045 }) * anim.pinned_glide.hover_alpha * chrome_alpha,
-            );
-            ui.painter()
-                .rect_filled(hr, CornerRadius::same(R_BTN as u8), tint);
-        }
         if anim.pinned_glide.active_alpha > 0.005 {
             let ty0 = snap_px(anim.pinned_glide.active_y);
             let ty1 = snap_px(ty0 + item_h);
@@ -448,7 +391,7 @@ pub fn draw_sidebar(
                     Pos2::new(rect.left() + SIDEBAR_RAIL_W * 0.5, cy),
                     Align2::CENTER_CENTER,
                     s.name().chars().next().unwrap_or('?').to_uppercase().to_string(),
-                    FontId::new(13.0, font_bold()),
+                    FontId::new(FS_BODY, font_bold()),
                     with_alpha(if on { p.acc } else { p.txt }, chrome_alpha),
                 );
             }
@@ -457,14 +400,14 @@ pub fn draw_sidebar(
                     Pos2::new(rect.left() + SIDEBAR_RAIL_W, list_top + i as f32 * step),
                     Pos2::new(right_x - 14.0, list_top + i as f32 * step + item_h),
                 );
-                let lp = ui.painter().with_clip_rect(clip_r);
+                let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_r));
                 let tc = if on || hov { p.txt } else { with_alpha(p.txt, 0.84) };
                 text_trunc(
                     &lp,
                     Pos2::new(rect.left() + SIDEBAR_RAIL_W, cy),
                     Align2::LEFT_CENTER,
                     s.name(),
-                    FontId::new(13.5, if on { font_semibold() } else { font_medium() }),
+                    FontId::new(FS_BODY, if on { font_semibold() } else { font_medium() }),
                     mul_alpha(tc, label_alpha),
                     clip_r.width(),
                 );
@@ -480,7 +423,6 @@ pub fn draw_sidebar(
         }
 
         y = list_top + pinned.len() as f32 * step - gap + 2.0;
-        // Разделитель под закреплёнными сервисами (отступ 9 px даёт чистый зазор под нижнее вогнутое ушко 12 px)
         y += 9.0;
         ui.painter().line_segment(
             [Pos2::new(rect.left() + 14.0, y), Pos2::new(right_x - 14.0, y)],
@@ -489,7 +431,6 @@ pub fn draw_sidebar(
         y += 2.0;
     }
 
-    // 3) Футер «Настройки» закреплён снизу (компактный 36 px + разделитель)
     let footer_h = 36.0;
     let footer_top = rect.bottom() - 8.0 - footer_h;
     let div2_y = footer_top - 6.0;
@@ -498,7 +439,6 @@ pub fn draw_sidebar(
         egui::Stroke::new(1.0_f32, with_alpha(p.bd, 0.45 * chrome_alpha)),
     );
 
-    // 4) Средняя зона меню: MelosMenu или ServiceMenu (компактные строки 36 px — Яндекс Музыка помещается целиком без скролла!)
     let mid_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(right_x, div2_y - 5.0));
     let groups = build_menu_groups(active_svc.as_ref(), nav);
 
@@ -510,7 +450,6 @@ pub fn draw_sidebar(
             let item_h = 36.0;
             let gap = 2.0;
             let pad_v = 12.0;
-            // Вычисляем точные Y-координаты всех строк внутри скролла для единого перетекающего вогнутого таба
             let mut total_h = pad_v;
             let mut row_ys: Vec<(f32, usize, usize)> = Vec::new();
             let mut header_ys: Vec<(f32, &'static str, bool)> = Vec::new();
@@ -534,7 +473,6 @@ pub fn draw_sidebar(
             let r_x = area_rect.right();
 
             let mut active_y: Option<f32> = None;
-            let mut hover_y: Option<f32> = None;
             let mut hovered_pair: Option<(usize, usize)> = None;
             let mut triggered: Option<NavAction> = None;
 
@@ -555,9 +493,6 @@ pub fn draw_sidebar(
                     active_y = Some(ry);
                 }
                 if resp.hovered() {
-                    if !e.active {
-                        hover_y = Some(ry);
-                    }
                     hovered_pair = Some((gi, ei));
                 }
                 if resp.clicked() {
@@ -569,28 +504,9 @@ pub fn draw_sidebar(
                 }
             }
 
-            anim.nav_glide.step(dt, look.motion, active_y, hover_y);
+            anim.nav_glide.step(dt, look.motion, active_y);
 
             let pad_l = left_x + 12.0;
-            let rail_r = left_x + 52.0;
-            let exp_r = (r_x - 12.0).max(rail_r);
-            let cur_r = rail_r + (exp_r - rail_r) * expand_p;
-
-            // 4a) Перетекающая подсветка наведения (мягче активной вкладки, чтобы не сливалась с p.card)
-            if anim.nav_glide.hover_alpha > 0.005 {
-                let hr = Rect::from_min_max(
-                    Pos2::new(pad_l, base_y + anim.nav_glide.hover_y),
-                    Pos2::new(cur_r, base_y + anim.nav_glide.hover_y + item_h),
-                );
-                let tint = with_alpha(
-                    p.txt,
-                    (if p.dark { 0.042 } else { 0.045 }) * anim.nav_glide.hover_alpha * chrome_alpha,
-                );
-                ui.painter()
-                    .rect_filled(hr, CornerRadius::same(R_BTN as u8), tint);
-            }
-
-            // 4b) Активная вкладка: бесшовно вогнуто втекает в Stage (с точной альфой p.card в стеклянном режиме!)
             if anim.nav_glide.active_alpha > 0.005 {
                 let ty0 = snap_px(base_y + anim.nav_glide.active_y);
                 let ty1 = snap_px(ty0 + item_h);
@@ -610,7 +526,6 @@ pub fn draw_sidebar(
                 );
             }
 
-            // 4c) Заголовки групп («КОЛЛЕКЦИЯ», «БИБЛИОТЕКА»…) с плавным переходом в черту при сворачивании
             for &(hy, title, show_line) in &header_ys {
                 let h_cy = base_y + hy + 11.0;
                 if show_line && label_alpha < 0.99 {
@@ -625,18 +540,17 @@ pub fn draw_sidebar(
                         Pos2::new(left_x, base_y + hy),
                         Pos2::new(r_x - 10.0, base_y + hy + 22.0),
                     );
-                    let lp = ui.painter().with_clip_rect(clip_r);
+                    let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_r));
                     lp.text(
                         Pos2::new(left_x + 22.0, h_cy + 2.0),
                         Align2::LEFT_CENTER,
                         title.to_uppercase(),
-                        FontId::new(10.5, font_bold()),
+                        FontId::new(FS_SM, font_bold()),
                         with_alpha(p.muted, label_alpha),
                     );
                 }
             }
 
-            // 4d) Иконки и подписи строк
             for &(ry, gi, ei) in &row_ys {
                 let e = &groups[gi].1[ei];
                 let hov = hovered_pair == Some((gi, ei));
@@ -661,13 +575,13 @@ pub fn draw_sidebar(
                         Pos2::new(left_x + SIDEBAR_RAIL_W, base_y + ry),
                         Pos2::new(r_x - 16.0, base_y + ry + item_h),
                     );
-                    let lp = ui.painter().with_clip_rect(clip_r);
+                    let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_r));
                     let tx_col = if e.active || hov { p.txt } else { with_alpha(p.txt, 0.82) };
                     let badge_w = e
                         .badge
                         .as_ref()
                         .map(|b| {
-                            lp.layout_no_wrap(b.clone(), FontId::new(11.5, FontFamily::Proportional), p.muted)
+                            lp.layout_no_wrap(b.clone(), FontId::new(FS_SM, FontFamily::Proportional), p.muted)
                                 .size()
                                 .x
                                 + 8.0
@@ -678,7 +592,7 @@ pub fn draw_sidebar(
                         Pos2::new(left_x + SIDEBAR_RAIL_W, cy),
                         Align2::LEFT_CENTER,
                         &e.label,
-                        FontId::new(14.0, if e.active { font_semibold() } else { font_medium() }),
+                        FontId::new(FS_BODY, if e.active { font_semibold() } else { font_medium() }),
                         mul_alpha(tx_col, label_alpha),
                         (clip_r.width() - badge_w).max(10.0),
                     );
@@ -687,7 +601,7 @@ pub fn draw_sidebar(
                             Pos2::new(clip_r.right(), cy),
                             Align2::RIGHT_CENTER,
                             b,
-                            FontId::new(11.5, FontFamily::Proportional),
+                            FontId::new(FS_SM, FontFamily::Proportional),
                             with_alpha(p.muted, label_alpha),
                         );
                     }
@@ -700,13 +614,12 @@ pub fn draw_sidebar(
                     NavAction::OpenNode(node) => open_node(node),
                     NavAction::Login(sid) => {
                         nav.login_for = Some(sid);
-                        nav.sheet = Some(Sheet::Settings);
+                        nav.go(Screen::Settings);
                     }
                 }
             }
         });
 
-    // 5) Нижняя кнопка «Настройки» (одна ровная строка, фиксированная колонка иконок 64 px)
     let set_rect = Rect::from_min_max(
         Pos2::new(rect.left(), footer_top),
         Pos2::new(right_x, footer_top + footer_h),
@@ -717,37 +630,18 @@ pub fn draw_sidebar(
     if expand_p < 0.25 {
         set_resp.clone().on_hover_text("Настройки");
     }
-    let set_on = nav.sheet == Some(Sheet::Settings);
-    anim.footer_glide.step(
-        dt,
-        look.motion,
-        if set_on { Some(footer_top) } else { None },
-        if set_resp.hovered() { Some(footer_top) } else { None },
-    );
+    let set_on = matches!(nav.current(), Screen::Settings);
     let pad_l = rect.left() + 12.0;
-    let rail_r = rect.left() + 52.0;
-    let exp_r = (right_x - 12.0).max(rail_r);
-    let cur_r = rail_r + (exp_r - rail_r) * expand_p;
-    if anim.footer_glide.hover_alpha > 0.005 {
-        let hr = Rect::from_min_max(
-            Pos2::new(pad_l, footer_top),
-            Pos2::new(cur_r, footer_top + footer_h),
-        );
-        ui.painter().rect_filled(
-            hr,
-            CornerRadius::same(R_BTN as u8),
-            with_alpha(p.txt, (if p.dark { 0.06 } else { 0.048 }) * anim.footer_glide.hover_alpha * chrome_alpha),
-        );
-    }
     if set_on {
-        let ar = Rect::from_min_max(
-            Pos2::new(pad_l, footer_top),
-            Pos2::new(cur_r, footer_top + footer_h),
-        );
-        ui.painter().rect_filled(
-            ar,
-            CornerRadius::same(R_BTN as u8),
-            with_alpha(p.acc, 0.16 * chrome_alpha),
+        paint_concave_tab_right(
+            ui.painter(),
+            pad_l,
+            right_x,
+            footer_top,
+            footer_top + footer_h,
+            10.0,
+            9.0,
+            mul_alpha(p.card, chrome_alpha),
         );
     }
     let set_col = if set_on {
@@ -770,10 +664,8 @@ pub fn draw_sidebar(
             Pos2::new(rect.left() + SIDEBAR_RAIL_W, set_rect.top()),
             Pos2::new(right_x - 16.0, set_rect.bottom()),
         );
-        let lp = ui.painter().with_clip_rect(clip_r);
-        let set_tx = if set_on {
-            p.acc
-        } else if set_resp.hovered() {
+        let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_r));
+        let set_tx = if set_on || set_resp.hovered() {
             p.txt
         } else {
             with_alpha(p.txt, 0.84)
@@ -783,14 +675,22 @@ pub fn draw_sidebar(
             Pos2::new(rect.left() + SIDEBAR_RAIL_W, set_rect.center().y),
             Align2::LEFT_CENTER,
             "Настройки",
-            FontId::new(14.0, if set_on { font_semibold() } else { font_medium() }),
+            FontId::new(FS_BODY, if set_on { font_semibold() } else { font_medium() }),
             mul_alpha(set_tx, label_alpha),
             clip_r.width(),
         );
     }
     if set_resp.clicked() {
         nav.login_for = None;
-        nav.sheet = if set_on { None } else { Some(Sheet::Settings) };
+        if set_on {
+            if nav.can_back() {
+                nav.back();
+            } else {
+                nav.go(Screen::Home);
+            }
+        } else {
+            nav.go(Screen::Settings);
+        }
     }
 }
 
@@ -879,8 +779,14 @@ fn build_menu_groups(
         return groups;
     }
 
-    // Главное меню Melos (с бейджами количества для Медиатеки и Загрузок!)
-    let fav_count = LIBRARY.favorites.len();
+    let svc_likes = SERVICE_LIKES.count();
+    let extra_local = LIBRARY
+        .favorites
+        .snapshot()
+        .iter()
+        .filter(|s| !SERVICE_LIKES.is_liked(&s.media_id))
+        .count();
+    let fav_count = svc_likes + extra_local;
     let dl_count = DOWNLOAD_INDEX.all().len();
     let cur = nav.current();
     vec![(

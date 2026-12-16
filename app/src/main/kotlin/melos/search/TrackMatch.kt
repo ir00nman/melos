@@ -84,15 +84,22 @@ object TrackMatch {
         "speed" to listOf("sped up", "speed up", "speedup", "slowed", "reverb", "nightcore", "daycore", "8d", "bass boosted", "tiktok"),
         "extended" to listOf("extended", "club mix", "dub mix"),
     )
-    private val tagRegex = TAGS.mapValues { (_, words) -> Regex("(?U)\\b(" + words.joinToString("|") { Regex.escape(it) } + ")\\b") }
+    // Android ICU поддерживает Unicode \b из коробки и падает на флаге (?U); на JVM флаг (?U) нужен для кириллицы
+    private fun uRegex(pattern: String, ignoreCase: Boolean = false): Regex {
+        val flag = if (ignoreCase) "(?iU)" else "(?U)"
+        val fallback = if (ignoreCase) "(?i)" else ""
+        return runCatching { Regex(flag + pattern) }.getOrElse { Regex(fallback + pattern) }
+    }
+
+    private val tagRegex = TAGS.mapValues { (_, words) -> uRegex("\\b(" + words.joinToString("|") { Regex.escape(it) } + ")\\b") }
 
     // скобки, которые к самому треку отношения не имеют
-    private val NOISE = Regex("(?U)[(\\[]\\s*(official|lyrics?|lyric video|audio|video|music video|hq|hd|4k|explicit|clean|premiere|original mix|original|remaster(ed)?( \\d{4})?|\\d{4} remaster(ed)?|mono|stereo|free download|radio edit|single version|album version|radio version)[^)\\]]*[)\\]]")
-    private val FEAT = Regex("(?U)[(\\[]\\s*(feat|ft|featuring|with|при участии|при уч)\\.?\\s[^)\\]]*[)\\]]|\\s(feat|ft|featuring)\\.?\\s.*$")
-    private val NON_ALNUM = Regex("(?U)[^\\p{L}\\p{N}]+")
+    private val NOISE = uRegex("[(\\[]\\s*(official|lyrics?|lyric video|audio|video|music video|hq|hd|4k|explicit|clean|premiere|original mix|original|remaster(ed)?( \\d{4})?|\\d{4} remaster(ed)?|mono|stereo|free download|radio edit|single version|album version|radio version)[^)\\]]*[)\\]]")
+    private val FEAT = uRegex("[(\\[]\\s*(feat|ft|featuring|with|при участии|при уч)\\.?\\s[^)\\]]*[)\\]]|\\s(feat|ft|featuring)\\.?\\s.*$")
+    private val NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
     private val WS = Regex("\\s+")
-    private val ARTIST_SEP = Regex("(?iU)\\s*(,|&|/|\\bx\\b|×|\\bfeat\\.?|\\bft\\.?|\\band\\b|\\bи\\b)\\s*")
-    private val ALL_TAGS = Regex("(?U)\\b(" + TAGS.values.flatten().sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")\\b")
+    private val ARTIST_SEP = uRegex("\\s*(,|&|/|\\bx\\b|×|\\bfeat\\.?|\\bft\\.?|\\band\\b|\\bи\\b)\\s*", ignoreCase = true)
+    private val ALL_TAGS = uRegex("\\b(" + TAGS.values.flatten().sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")\\b")
 
     fun norm(s: String): String = s.lowercase().replace('ё', 'е')
         .replace(NOISE, " ").replace(FEAT, " ")
@@ -104,7 +111,7 @@ object TrackMatch {
     fun tags(s: String): Set<String> { val n = s.lowercase().replace('ё', 'е').replace(NOISE, " "); return tagRegex.filterValues { it.containsMatchIn(n) }.keys }
 
     /** Название без исполнителя в начале («Daft Punk - One More Time» на SoundCloud), без пометок версии. */
-    private val SHORT = Regex("(?U)[(\\[]\\s*[\\p{L}\\p{N}]{1,3}\\s*[)\\]]")      // «[NR]», «(1)» — служебные пометки загрузивших
+    private val SHORT = Regex("[(\\[]\\s*[\\p{L}\\p{N}]{1,3}\\s*[)\\]]")      // «[NR]», «(1)» — служебные пометки загрузивших
 
     private fun core(title: String, artists: List<String>): String {
         var t = norm(title.replace(SHORT, " "))
