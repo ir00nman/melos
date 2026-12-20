@@ -65,7 +65,10 @@ impl Limiter {
             let base = i * chs;
             let mut peak = 0.0f32;
             for c in 0..chs {
-                peak = peak.max(x[base + c].abs());
+                let s = x[base + c];
+                let clean = if s.is_finite() { s } else { 0.0 };
+                x[base + c] = clean;
+                peak = peak.max(clean.abs());
             }
             let q = if peak > self.ceiling {
                 self.ceiling / peak
@@ -125,5 +128,20 @@ mod tests {
         lim.process(&mut buf);
         let max_after = buf[512..].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         assert!(max_after <= 0.985, "max_after={max_after}");
+    }
+
+    #[test]
+    fn limiter_sanitizes_nan_and_inf_without_poisoning() {
+        let mut lim = Limiter::new(44100, 2);
+        let mut buf = vec![0.5f32; 512];
+        buf[10] = f32::NAN;
+        buf[11] = f32::INFINITY;
+        buf[12] = f32::NEG_INFINITY;
+        lim.process(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        let mut next = vec![0.4f32; 512];
+        lim.process(&mut next);
+        assert!(next.iter().all(|v| v.is_finite()));
+        assert!(next[500].abs() > 0.3);
     }
 }

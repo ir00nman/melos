@@ -84,6 +84,7 @@ impl Quality {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct RadioState {
     pub service_id: String,
     pub path: String,
@@ -130,6 +131,7 @@ pub struct Player {
     rev: AtomicU64,
     last_end_handled: AtomicU64,
     fallback_tried_gen: AtomicU64,
+    last_play_tick: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
 struct ExtendingGuard;
@@ -209,6 +211,7 @@ impl Player {
             rev: AtomicU64::new(1),
             last_end_handled: AtomicU64::new(0),
             fallback_tried_gen: AtomicU64::new(0),
+            last_play_tick: parking_lot::Mutex::new(None),
         }
     }
 
@@ -308,7 +311,7 @@ impl Player {
             } else {
                 None
             };
-            let tr = if err && g.index >= 0 {
+            let tr = if (err || playing) && g.index >= 0 {
                 g.queue.get(g.index as usize).cloned()
             } else {
                 None
@@ -339,8 +342,24 @@ impl Player {
             )
         };
 
-        if is_playing && consec_errors > 0 {
-            self.inner.write().consec_errors = 0;
+        if is_playing {
+            let now = std::time::Instant::now();
+            let dt_ms = {
+                let mut prev = self.last_play_tick.lock();
+                let d = prev
+                    .map(|p| now.saturating_duration_since(p).as_millis().min(2000) as u64)
+                    .unwrap_or(0);
+                *prev = Some(now);
+                d
+            };
+            if dt_ms > 0 {
+                crate::library::STATS.add_listened_ms(cur_track.as_ref(), dt_ms);
+            }
+            if consec_errors > 0 {
+                self.inner.write().consec_errors = 0;
+            }
+        } else {
+            *self.last_play_tick.lock() = None;
         }
 
         if finished && !self.is_fading_current() {
@@ -385,12 +404,15 @@ impl Player {
                                         ua.clone(),
                                         start_ms,
                                         gain,
+                                        1.0,
                                         eq,
                                         true,
                                     );
                                     {
                                         let mut g = PLAYER.inner.write();
-                                        if PLAYER.play_gen.load(Ordering::SeqCst) != cur_gen {
+                                        if PLAYER.play_gen.load(Ordering::SeqCst) != cur_gen
+                                            || g.status_override == Some(DeckStatus::Paused)
+                                        {
                                             PLAYER.engine.remove_deck(&deck);
                                             return;
                                         }
@@ -431,8 +453,11 @@ impl Player {
         }
 
         // 2. Auto-crossfade watcher (spawned asynchronously so poll_tick never freezes)
+        // На Windows libVLC (mmdevice) громкость общая на процесс WASAPI — два параллельных плеера конфликтуют
+        let can_dual_xf = !(cfg!(target_os = "windows") && self.engine.is_vlc());
         let repeat = self.inner.read().repeat;
         if xf_on
+            && can_dual_xf
             && repeat != RepeatMode::One
             && !self.is_fading_current()
             && self.xf_attempted_gen.load(Ordering::Acquire) != cur_gen
@@ -500,19 +525,23 @@ impl Player {
         let is_hls = src.container == crate::core::model::StreamContainer::Hls;
         let ua = src.user_agent.clone();
         let old_deck = self.inner.read().deck.clone();
+        let init_rg = self.linear_gain_for(Some(&track));
         let new_deck = self.engine.spawn_deck(
             url.clone(),
             src.ext,
             is_hls,
             ua.clone(),
             0,
+            init_rg,
             0.0,
             eq,
             false,
         );
         {
             let mut g = self.inner.write();
-            if self.play_gen.load(Ordering::SeqCst) != start_gen {
+            if self.play_gen.load(Ordering::SeqCst) != start_gen
+                || g.queue.get(next_idx).map(|t| &t.media_id) != Some(&track.media_id)
+            {
                 self.engine.remove_deck(&new_deck);
                 return;
             }
@@ -541,14 +570,19 @@ impl Player {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if new_deck.is_errored() || self.play_gen.load(Ordering::SeqCst) != start_gen {
+        // Если новая дека так и не вышла из Opening за 4 с или упала в ошибку — прерываем кроссфейд
+        if new_deck.status() == DeckStatus::Opening
+            || new_deck.is_errored()
+            || self.play_gen.load(Ordering::SeqCst) != start_gen
+        {
+            let failed_new = new_deck.is_errored() || new_deck.status() == DeckStatus::Opening;
             self.engine.remove_deck(&new_deck);
             let mut g = self.inner.write();
             if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
                 g.xf_deck = None;
             }
             drop(g);
-            if new_deck.is_errored()
+            if failed_new
                 && fallback_on_fail
                 && self.play_gen.load(Ordering::SeqCst) == start_gen
             {
@@ -558,7 +592,6 @@ impl Player {
         }
 
         let steps = (dur_ms / 40).max(6) as usize;
-        let mut swapped_meta = false;
         let mut s = 1usize;
         while s <= steps {
             if self.play_gen.load(Ordering::SeqCst) != start_gen {
@@ -566,6 +599,21 @@ impl Player {
                 let mut g = self.inner.write();
                 if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
+                }
+                return;
+            }
+            if new_deck.is_errored() || new_deck.is_finished() {
+                self.engine.remove_deck(&new_deck);
+                if let Some(ref od) = old_deck {
+                    od.set_fade_gain(1.0);
+                }
+                let mut g = self.inner.write();
+                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                    g.xf_deck = None;
+                }
+                drop(g);
+                if fallback_on_fail && self.play_gen.load(Ordering::SeqCst) == start_gen {
+                    self.play_index(next_idx, 0);
                 }
                 return;
             }
@@ -581,17 +629,11 @@ impl Player {
             let live_old = self.linear_gain_for(old_track.as_ref());
             let live_new = self.linear_gain_for(Some(&track));
             if let Some(ref od) = old_deck {
-                od.set_gain(live_old * ang.cos());
+                od.set_replay_gain(live_old);
+                od.set_fade_gain(ang.cos());
             }
-            new_deck.set_gain(live_new * ang.sin());
-            if !swapped_meta && f >= 0.5 {
-                swapped_meta = true;
-                let mut g = self.inner.write();
-                if self.play_gen.load(Ordering::SeqCst) == start_gen {
-                    g.index = next_idx as isize;
-                    self.rev.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            new_deck.set_replay_gain(live_new);
+            new_deck.set_fade_gain(ang.sin());
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             s += 1;
         }
@@ -600,6 +642,21 @@ impl Player {
         let target_gain = self.linear_gain_for(Some(&track));
         {
             let mut g = self.inner.write();
+            let final_idx = if g.queue.get(next_idx).map(|t| &t.media_id) == Some(&track.media_id) {
+                Some(next_idx)
+            } else {
+                g.queue.iter().position(|t| t.media_id == track.media_id)
+            };
+            let Some(final_idx) = final_idx else {
+                self.engine.remove_deck(&new_deck);
+                if let Some(ref od) = g.deck {
+                    od.set_fade_gain(1.0);
+                }
+                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                    g.xf_deck = None;
+                }
+                return;
+            };
             if self
                 .play_gen
                 .compare_exchange(
@@ -620,12 +677,13 @@ impl Player {
                 self.engine.remove_deck(&od);
             }
             self.engine.stop_all_except(&new_deck);
-            new_deck.set_gain(target_gain);
+            new_deck.set_replay_gain(target_gain);
+            new_deck.set_fade_gain(1.0);
             new_deck.set_feed_analyzer(true);
             g.deck = Some(new_deck);
             g.xf_deck = None;
             g.status_override = None;
-            g.index = next_idx as isize;
+            g.index = final_idx as isize;
             g.started_at_ms = now_ms();
             g.saved_pos_ms = 0;
             g.consec_errors = 0;
@@ -636,14 +694,12 @@ impl Player {
         ANALYZER.flush();
         TRACK_ANALYSIS.request(&track.media_id, &url, is_hls, ua.as_deref());
         LIBRARY.history.add_first(track.to_snap());
+        crate::library::STATS.record_play(&track);
         self.notify_service_event(&track, true, 0);
         self.maybe_extend_radio();
         self.rev.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn is_available(&self) -> bool {
-        true
-    }
     pub fn audio_backend_info(&self) -> AudioBackendInfo {
         self.engine.backend_info()
     }
@@ -695,6 +751,7 @@ impl Player {
             }
         }
     }
+    #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.rev.load(Ordering::Relaxed)
     }
@@ -743,9 +800,6 @@ impl Player {
         } else {
             0
         }
-    }
-    pub fn is_live(track: Option<&Track>) -> bool {
-        track.map(|t| t.duration_ms <= 0).unwrap_or(false)
     }
     pub fn has_radio(&self) -> bool {
         self.inner.read().radio.is_some()
@@ -968,7 +1022,19 @@ impl Player {
     fn apply_volume(&self) {
         let gain = self.effective_linear_gain();
         if let Some(ref d) = self.inner.read().deck {
-            d.set_gain(gain);
+            d.set_replay_gain(gain);
+        }
+    }
+
+    fn cancel_crossfade_locked(&self, g: &mut PlayerInner) {
+        if g.xf_deck.is_some() || self.is_fading_current() {
+            self.play_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(xf) = g.xf_deck.take() {
+                self.engine.remove_deck(&xf);
+            }
+            if let Some(ref d) = g.deck {
+                d.set_fade_gain(1.0);
+            }
         }
     }
 
@@ -1111,7 +1177,16 @@ impl Player {
         let (radio, left) = {
             let g = self.inner.read();
             let left = if g.index >= 0 {
-                g.queue.len().saturating_sub(g.index as usize + 1)
+                if g.shuffle && g.order.len() == g.queue.len() {
+                    let pos = g
+                        .order
+                        .iter()
+                        .position(|&i| i as isize == g.index)
+                        .unwrap_or(0);
+                    g.order.len().saturating_sub(pos + 1)
+                } else {
+                    g.queue.len().saturating_sub(g.index as usize + 1)
+                }
             } else {
                 0
             };
@@ -1140,11 +1215,11 @@ impl Player {
                         if let Some(rad) = g.radio.as_mut() {
                             rad.cursor = cur_cursor.clone();
                         }
-                        let existing: std::collections::HashSet<String> =
+                        let mut existing: std::collections::HashSet<String> =
                             g.queue.iter().map(|t| t.media_id.clone()).collect();
                         let start_idx = g.queue.len();
                         for t in upd.tracks {
-                            if !existing.contains(&t.media_id) && !LIBRARY.is_disliked(&t) {
+                            if !LIBRARY.is_disliked(&t) && existing.insert(t.media_id.clone()) {
                                 let new_idx = g.queue.len();
                                 g.queue.push(t);
                                 g.order.push(new_idx);
@@ -1181,6 +1256,7 @@ impl Player {
         });
     }
 
+    #[allow(dead_code)]
     pub fn play_next(&self, track: Track) {
         let mut g = self.inner.write();
         if g.queue.is_empty() {
@@ -1216,8 +1292,18 @@ impl Player {
             return;
         }
         let mut g = self.inner.write();
+        let old_len = g.queue.len();
         g.queue.extend(tracks);
-        Self::rebuild_order_locked(&mut g);
+        let new_len = g.queue.len();
+        if g.order.len() == old_len {
+            let mut tail: Vec<usize> = (old_len..new_len).collect();
+            if g.shuffle && tail.len() > 1 {
+                tail.shuffle(&mut rand::thread_rng());
+            }
+            g.order.extend(tail);
+        } else {
+            Self::rebuild_order_locked(&mut g);
+        }
         self.rev.fetch_add(1, Ordering::Relaxed);
         toast_short("Добавлено в очередь");
     }
@@ -1242,6 +1328,8 @@ impl Player {
             if idx >= g.queue.len() {
                 return;
             }
+            self.cancel_crossfade_locked(&mut g);
+            let old_len = g.queue.len();
             g.queue.remove(idx);
             let cur = g.index;
             let res = if g.queue.is_empty() {
@@ -1267,7 +1355,16 @@ impl Player {
             } else {
                 None
             };
-            Self::rebuild_order_locked(&mut g);
+            if g.order.len() == old_len {
+                g.order.retain(|&i| i != idx);
+                for x in &mut g.order {
+                    if *x > idx {
+                        *x -= 1;
+                    }
+                }
+            } else {
+                Self::rebuild_order_locked(&mut g);
+            }
             res
         };
         if let Some(n) = need_play {
@@ -1281,6 +1378,8 @@ impl Player {
         if from >= g.queue.len() || to >= g.queue.len() || from == to {
             return;
         }
+        self.cancel_crossfade_locked(&mut g);
+        let old_len = g.queue.len();
         let item = g.queue.remove(from);
         g.queue.insert(to, item);
         let cur = g.index;
@@ -1291,7 +1390,20 @@ impl Player {
         } else if (from as isize) > cur && (to as isize) <= cur {
             g.index += 1;
         }
-        Self::rebuild_order_locked(&mut g);
+        if g.order.len() == old_len {
+            // Обновляем индексы в g.order без перетасовки остальной очереди
+            for x in &mut g.order {
+                if *x == from {
+                    *x = to;
+                } else if from < to && *x > from && *x <= to {
+                    *x -= 1;
+                } else if from > to && *x >= to && *x < from {
+                    *x += 1;
+                }
+            }
+        } else {
+            Self::rebuild_order_locked(&mut g);
+        }
         self.rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1344,7 +1456,23 @@ impl Player {
     pub fn pause(&self) {
         let mut g = self.inner.write();
         if g.status_override == Some(DeckStatus::Opening) {
-            g.status_override = Some(DeckStatus::Paused);
+            // Отменяем асинхронный резолв/открытие, чтобы трек не заиграл самопроизвольно после паузы
+            self.play_gen.fetch_add(1, Ordering::SeqCst);
+            self.want_play_after_extend.store(false, Ordering::SeqCst);
+            if let Some(d) = g.deck.take() {
+                self.engine.remove_deck(&d);
+            }
+            if let Some(d) = g.xf_deck.take() {
+                self.engine.remove_deck(&d);
+            }
+            self.engine.stop_all_decks();
+            g.status_override = if g.index >= 0 {
+                Some(DeckStatus::Paused)
+            } else {
+                None
+            };
+            self.rev.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         if let Some(ref d) = g.deck {
             d.set_paused(true);
@@ -1356,15 +1484,25 @@ impl Player {
     }
 
     pub fn resume(&self) {
-        let mut g = self.inner.write();
-        if g.status_override == Some(DeckStatus::Paused) && g.deck.is_some() {
-            g.status_override = None;
-        }
-        if let Some(ref d) = g.deck {
-            d.set_paused(false);
-        }
-        if let Some(ref d) = g.xf_deck {
-            d.set_paused(false);
+        let restore = {
+            let mut g = self.inner.write();
+            if g.deck.is_none() && g.index >= 0 {
+                Some((g.index as usize, g.saved_pos_ms))
+            } else {
+                if g.status_override == Some(DeckStatus::Paused) && g.deck.is_some() {
+                    g.status_override = None;
+                }
+                if let Some(ref d) = g.deck {
+                    d.set_paused(false);
+                }
+                if let Some(ref d) = g.xf_deck {
+                    d.set_paused(false);
+                }
+                None
+            }
+        };
+        if let Some((idx, pos)) = restore {
+            self.play_index(idx, pos);
         }
     }
 
@@ -1385,7 +1523,9 @@ impl Player {
 
     fn switch_to(&self, idx: usize, allow_short_xf: bool) {
         let start_gen = self.play_gen.load(Ordering::SeqCst);
+        let can_dual_xf = !(cfg!(target_os = "windows") && self.engine.is_vlc());
         let do_xf = allow_short_xf
+            && can_dual_xf
             && self.xf_on()
             && self.status() == DeckStatus::Playing
             && !self.is_fading_current();
@@ -1436,8 +1576,13 @@ impl Player {
                     .or(Some(cur.min(g.queue.len() - 1)))
             }
         };
+        let cur_idx = self.inner.read().index;
         if let Some(idx) = prev_idx {
-            self.switch_to(idx, true);
+            if idx as isize == cur_idx {
+                self.seek(0);
+            } else {
+                self.switch_to(idx, true);
+            }
         }
     }
 
@@ -1496,11 +1641,15 @@ impl Player {
             if !self.extending_radio.load(Ordering::SeqCst)
                 && self.want_play_after_extend.swap(false, Ordering::SeqCst)
             {
+                if self.play_gen.load(Ordering::SeqCst) != start_gen {
+                    return;
+                }
                 if let Some(idx) = self.next_index_for(false) {
                     self.play_index(idx, 0);
                     return;
                 }
                 if self.extending_radio.swap(true, Ordering::SeqCst) {
+                    self.extend_wait_gen.store(start_gen, Ordering::SeqCst);
                     self.want_play_after_extend.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -1527,11 +1676,11 @@ impl Player {
                         if let Some(rad) = g.radio.as_mut() {
                             rad.cursor = cur_cursor.clone();
                         }
-                        let existing: std::collections::HashSet<String> =
+                        let mut existing: std::collections::HashSet<String> =
                             g.queue.iter().map(|t| t.media_id.clone()).collect();
                         let start_idx = g.queue.len();
                         for t in upd.tracks {
-                            if !existing.contains(&t.media_id) && !LIBRARY.is_disliked(&t) {
+                            if !LIBRARY.is_disliked(&t) && existing.insert(t.media_id.clone()) {
                                 let idx = g.queue.len();
                                 g.queue.push(t);
                                 g.order.push(idx);
@@ -1567,6 +1716,9 @@ impl Player {
         if let Some(cur) = self.current() {
             let dur = cur.duration_ms.max(self.time_ms());
             self.notify_service_event(&cur, false, dur);
+        }
+        if natural {
+            self.inner.write().saved_pos_ms = 0;
         }
         if let Some(idx) = self.next_index_for(natural) {
             self.play_index(idx, 0);
@@ -1631,12 +1783,15 @@ impl Player {
                         ua.clone(),
                         start_ms,
                         gain,
+                        1.0,
                         eq,
                         true,
                     );
                     {
                         let mut g = PLAYER.inner.write();
-                        if PLAYER.play_gen.load(Ordering::SeqCst) != gen {
+                        if PLAYER.play_gen.load(Ordering::SeqCst) != gen
+                            || g.status_override == Some(DeckStatus::Paused)
+                        {
                             PLAYER.engine.remove_deck(&deck);
                             return;
                         }
@@ -1652,6 +1807,7 @@ impl Player {
                     }
                     TRACK_ANALYSIS.request(&track.media_id, &url, is_hls, ua.as_deref());
                     LIBRARY.history.add_first(track.to_snap());
+        crate::library::STATS.record_play(&track);
                     PLAYER.notify_service_event(&track, true, 0);
                     PLAYER.rev.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1723,6 +1879,15 @@ impl Player {
                 if crate::core::NetStatus::is_offline() && track.service_id != "local" {
                     anyhow::bail!("Нет сети — трек не скачан");
                 }
+                // Если основной источник не разрешился — пробуем резервный до того, как сдаться
+                if let Ok(Some(fb)) = svc.resolve_fallback_source(track).await {
+                    if fb.url.is_some() {
+                        if track.service_id != "local" {
+                            crate::core::NetStatus::set_net_down(false);
+                        }
+                        return Ok(fb);
+                    }
+                }
                 Err(e)
             }
         }
@@ -1735,17 +1900,27 @@ impl Player {
     }
 
     pub fn toggle_like(&self, track: Track) {
-        let was = self.is_liked(&track.media_id);
+        let was_service = SERVICE_LIKES.is_liked(&track.media_id);
+        let was_fav = LIBRARY.is_favorite(&track.media_id);
+        let was = was_service || was_fav;
         let target = !was;
         if let Some(svc) = SERVICES.by_id(&track.service_id) {
             if svc.supports_likes() {
+                // Снятие лайка с трека, который был только в локальном Избранном Melos, не требует API-запроса
+                if !target && !was_service && was_fav {
+                    LIBRARY.favorites.remove(&track.media_id);
+                    return;
+                }
                 SERVICE_LIKES.mark(&track, target);
                 if !target {
                     LIBRARY.favorites.remove(&track.media_id);
                 }
                 RUNTIME.spawn(async move {
                     if let Err(e) = svc.set_like(&track, target).await {
-                        SERVICE_LIKES.mark(&track, was);
+                        SERVICE_LIKES.mark(&track, was_service);
+                        if !target && was_fav {
+                            LIBRARY.favorites.add_first(track.to_snap());
+                        }
                         PLAYER.inner.write().like_failed_at = now_ms();
                         toast_error(format!("Лайк: {e}"));
                     }
@@ -1763,33 +1938,45 @@ impl Player {
     pub fn toggle_dislike(&self, track: Track) {
         let was = LIBRARY.is_disliked(&track);
         let on = !was;
+        let is_cur = self.current().as_ref().map(|t| &t.media_id) == Some(&track.media_id);
+        let played_ms = if is_cur { Some(self.time_ms().max(0)) } else { None };
+        let mut was_service_liked = false;
+        let mut need_radio_extend = false;
+        let mut refresh_radio_after_feedback = false;
+        let mut dislike_wait_gen: Option<u64> = None;
         if on {
             if self.is_liked(&track.media_id) {
-                self.toggle_like(track.clone());
+                if let Some(svc) = SERVICES.by_id(&track.service_id) {
+                    if svc.supports_likes() && SERVICE_LIKES.is_liked(&track.media_id) {
+                        SERVICE_LIKES.mark(&track, false);
+                        was_service_liked = true;
+                    }
+                }
+                LIBRARY.favorites.remove(&track.media_id);
             }
             LIBRARY.add_dislike(track.to_snap());
             toast_short(format!(
                 "Больше не включу «{}» сам — включить можно вручную",
                 track.title
             ));
-            let is_cur = self.current().as_ref().map(|t| &t.media_id) == Some(&track.media_id);
             let next_target_id: Option<String> = if is_cur {
                 self.next_index_for(false)
                     .and_then(|i| self.inner.read().queue.get(i).map(|t| t.media_id.clone()))
             } else {
                 None
             };
-            let (switch_idx, need_radio_extend, cleared_all) = {
+            let (switch_idx, need_ext, cleared_all, trim_for_radio_refresh, ext_gen) = {
                 let mut g = self.inner.write();
+                self.cancel_crossfade_locked(&mut g);
                 let cur_id = if g.index >= 0 {
                     g.queue.get(g.index as usize).map(|t| t.media_id.clone())
                 } else {
                     None
                 };
+                let in_radio = g.radio.is_some();
                 g.queue.retain(|t| t.media_id != track.media_id && !LIBRARY.is_disliked(t));
                 if g.queue.is_empty() {
-                    let had_radio = g.radio.is_some();
-                    if !had_radio {
+                    if !in_radio {
                         self.play_gen.fetch_add(1, Ordering::SeqCst);
                         g.index = -1;
                         g.status_override = None;
@@ -1801,7 +1988,10 @@ impl Player {
                             self.engine.remove_deck(&d);
                         }
                         self.engine.stop_all_decks();
+                        Self::rebuild_order_locked(&mut g);
+                        (None, false, true, false, None)
                     } else {
+                        let eg = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         if let Some(d) = g.deck.take() {
                             self.engine.remove_deck(&d);
                         }
@@ -1810,9 +2000,12 @@ impl Player {
                         }
                         self.engine.stop_all_decks();
                         g.index = -1;
+                        if is_cur {
+                            g.status_override = Some(DeckStatus::Opening);
+                        }
+                        Self::rebuild_order_locked(&mut g);
+                        (None, is_cur, false, false, is_cur.then_some(eg))
                     }
-                    Self::rebuild_order_locked(&mut g);
-                    (None, is_cur && had_radio, !had_radio)
                 } else if is_cur {
                     // Мгновенно глушим дизлайкнутый трек, чтобы он не мог продолжать играть поверх нового индекса
                     if let Some(d) = g.deck.take() {
@@ -1825,18 +2018,25 @@ impl Player {
                     let target = next_target_id
                         .as_deref()
                         .and_then(|id| g.queue.iter().position(|t| t.media_id == id));
-                    if target.is_none() && g.radio.is_some() {
+                    if target.is_none() && in_radio {
+                        let eg = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         g.index = (g.queue.len() as isize) - 1;
+                        g.status_override = Some(DeckStatus::Opening);
                         Self::rebuild_order_locked(&mut g);
-                        (None, true, false)
+                        (None, true, false, false, Some(eg))
                     } else {
                         let target = target
                             .or_else(|| Some((g.index.max(0) as usize).min(g.queue.len() - 1)));
                         if let Some(ti) = target {
                             g.index = ti as isize;
+                            // В активной волне/рекомендациях оставляем максимум 1 предзагруженный трек,
+                            // чтобы следующую порцию сервис собрал уже с учётом отправленного дизлайка.
+                            if in_radio && !g.shuffle && ti + 1 < g.queue.len() {
+                                g.queue.truncate(ti + 1);
+                            }
                         }
                         Self::rebuild_order_locked(&mut g);
-                        (target, false, false)
+                        (target, false, false, in_radio, None)
                     }
                 } else {
                     if let Some(cid) = cur_id {
@@ -1845,15 +2045,16 @@ impl Player {
                         }
                     }
                     Self::rebuild_order_locked(&mut g);
-                    (None, false, false)
+                    (None, false, false, in_radio, None)
                 }
             };
+            need_radio_extend = need_ext;
+            refresh_radio_after_feedback = trim_for_radio_refresh;
+            dislike_wait_gen = ext_gen;
             self.rev.fetch_add(1, Ordering::Relaxed);
             if let Some(idx) = switch_idx {
                 self.play_index(idx, 0);
-            } else if need_radio_extend {
-                self.extend_radio_and_play_next();
-            } else if is_cur && !cleared_all {
+            } else if is_cur && !cleared_all && !need_radio_extend {
                 self.pause();
             }
         } else {
@@ -1862,20 +2063,43 @@ impl Player {
         let sid = track.service_id.clone();
         RUNTIME.spawn(async move {
             if let Some(svc) = SERVICES.by_id(&sid) {
-                let _ = svc.set_dislike(&track, on).await;
+                // Для YouTube Music `like/dislike` атомарно заменяет лайк; для остальных сервисов сначала снимаем лайк.
+                if was_service_liked && sid != "ytm" {
+                    let _ = svc.set_like(&track, false).await;
+                }
+                if let Err(e) = svc.set_dislike(&track, on, played_ms).await {
+                    crate::core::log_error(&format!("set_dislike ({sid}): {e}"));
+                    if svc.is_logged() {
+                        toast_error(format!("Дизлайк ({}): {e}", svc.name()));
+                    }
+                }
+            }
+            // Подгружаем следующую порцию рекомендаций ПОСЛЕ того, как сервис получил сигнал дизлайка,
+            // но только если пользователь не успел вручную включить другой трек.
+            if need_radio_extend {
+                if dislike_wait_gen
+                    .map_or(true, |eg| PLAYER.play_gen.load(Ordering::SeqCst) == eg)
+                {
+                    PLAYER.extend_radio_and_play_next();
+                }
+            } else if refresh_radio_after_feedback {
+                PLAYER.maybe_extend_radio();
             }
         });
     }
 
     pub fn shutdown(&self) {
-        let mut g = self.inner.write();
-        if let Some(d) = g.deck.take() {
-            self.engine.remove_deck(&d);
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut g = self.inner.write();
+            if let Some(d) = g.deck.take() {
+                self.engine.remove_deck(&d);
+            }
+            if let Some(d) = g.xf_deck.take() {
+                self.engine.remove_deck(&d);
+            }
         }
-        if let Some(d) = g.xf_deck.take() {
-            self.engine.remove_deck(&d);
-        }
-        self.engine.stop_all_decks();
+        self.engine.shutdown();
     }
 }
 
@@ -1928,5 +2152,43 @@ mod tests {
             "toggle during Opening must cancel in-flight load by advancing play_gen"
         );
         assert_eq!(p.status(), DeckStatus::Paused);
+    }
+
+    #[test]
+    fn pause_during_opening_cancels_load_and_queue_edits_preserve_shuffle_order() {
+        let p = Player::new();
+        {
+            let mut g = p.inner.write();
+            g.queue = vec![
+                dummy_track("t0", "Zero"),
+                dummy_track("t1", "One"),
+                dummy_track("t2", "Two"),
+                dummy_track("t3", "Three"),
+            ];
+            g.index = 1;
+            g.shuffle = true;
+            g.order = vec![1, 3, 0, 2];
+            g.status_override = Some(DeckStatus::Opening);
+        }
+        let gen_before = p.play_gen.load(Ordering::SeqCst);
+        p.pause();
+        assert!(p.play_gen.load(Ordering::SeqCst) > gen_before);
+        assert_eq!(p.status(), DeckStatus::Paused);
+
+        // move_item(3 -> 0): индекс 3 становится 0, индексы 0..3 сдвигаются на +1 (1->2, 0->1, 2->3)
+        p.move_item(3, 0);
+        {
+            let g = p.inner.read();
+            assert_eq!(g.index, 2);
+            assert_eq!(g.order, vec![2, 0, 1, 3]);
+        }
+
+        // remove_at(0) (не текущий трек): 0 удаляется из order, остальные > 0 уменьшаются на 1
+        p.remove_at(0);
+        {
+            let g = p.inner.read();
+            assert_eq!(g.index, 1);
+            assert_eq!(g.order, vec![1, 0, 2]);
+        }
     }
 }

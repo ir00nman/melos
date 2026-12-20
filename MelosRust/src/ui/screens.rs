@@ -184,24 +184,22 @@ impl NodeLoader {
                     self.end = true;
                 }
                 self.loading = false;
-                // Фоновая ревалидация кэша (по номеру страницы, без смещения плоских индексов)
+                // Фоновая ревалидация кэша (обновляем даже если плейлист опустел на сервере)
                 let inc = self.incoming.clone();
                 RUNTIME.spawn(async move {
                     if let Ok(fresh) = svc
                         .get_node_content(&path, if pageable { Some(page) } else { None })
                         .await
                     {
-                        if !fresh.is_empty() {
-                            PageCache::put_json(&cache_key, &fresh);
-                            inc.lock().push(NodeFetchResult {
-                                items: fresh,
-                                error: None,
-                                page,
-                                is_revalidate: true,
-                            });
-                            if let Some(c) = ctx {
-                                c.request_repaint();
-                            }
+                        PageCache::put_json(&cache_key, &fresh);
+                        inc.lock().push(NodeFetchResult {
+                            items: fresh,
+                            error: None,
+                            page,
+                            is_revalidate: true,
+                        });
+                        if let Some(c) = ctx {
+                            c.request_repaint();
                         }
                     }
                 });
@@ -285,6 +283,7 @@ pub struct ScreensState {
     fav_drag_scope: String,
     fav_dragging_idx: Option<usize>,
     fav_drag_dy: f32,
+    history_clear_confirm_until: i64,
 }
 
 impl ScreensState {
@@ -320,6 +319,7 @@ impl ScreensState {
             fav_drag_scope: String::new(),
             fav_dragging_idx: None,
             fav_drag_dy: 0.0,
+            history_clear_confirm_until: 0,
         }
     }
 
@@ -342,6 +342,19 @@ impl ScreensState {
         }
         if self.loaders.len() > 48 {
             self.loaders.clear();
+        }
+        if self.node_filter.len() > 128 {
+            self.node_filter.retain(|_, v| !v.is_empty());
+            if self.node_filter.len() > 128 {
+                self.node_filter.clear();
+            }
+        }
+        if self.node_sort.len() > 128 {
+            self.node_sort.clear();
+            self.node_sort_open.clear();
+        }
+        if self.node_sup_edit.len() > 128 {
+            self.node_sup_edit.clear();
         }
         if self.path_pending.len() > 48 {
             self.path_pending.clear();
@@ -601,6 +614,7 @@ impl ScreensState {
 
         ScrollArea::vertical()
             .id_salt(("node_scroll", &path))
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -854,7 +868,7 @@ impl ScreensState {
                             let pinned = PINS.is_pinned(&path);
                             if ui.button(if pinned { "Открепить" } else { "Закрепить" }).clicked() {
                                 if PINS.toggle(node) {
-                                    toast_short("Закреплено на Главной");
+                                    toast_short("Закреплено в быстром поиске (⌘K)");
                                 }
                                 ui.close_menu();
                             }
@@ -891,8 +905,12 @@ impl ScreensState {
                                             fresp.request_focus();
                                             nav.focus_filter_req = false;
                                         }
-                                        if nav.clear_filter_req && !entry.is_empty() {
-                                            entry.clear();
+                                        if nav.clear_filter_req {
+                                            if !entry.is_empty() {
+                                                entry.clear();
+                                            } else {
+                                                ui.memory_mut(|m| m.surrender_focus(fid));
+                                            }
                                             nav.clear_filter_req = false;
                                         }
                                     });
@@ -1018,7 +1036,8 @@ impl ScreensState {
                                             Vec2::new(18.0, 50.0),
                                             Sense::drag(),
                                         );
-                                        if ui.is_rect_visible(hr.expand(80.0)) {
+                                        let vis = ui.is_rect_visible(hr.expand(80.0));
+                                        if vis || is_dragged {
                                             let hresp = hresp
                                                 .on_hover_cursor(CursorIcon::Grab)
                                                 .on_hover_text("Перетащить");
@@ -1039,25 +1058,27 @@ impl ScreensState {
                                                 self.fav_dragging_idx = None;
                                                 self.fav_drag_dy = 0.0;
                                             }
-                                            if is_dragged {
-                                                ui.painter().rect_filled(
-                                                    hr,
-                                                    CornerRadius::same(R_SM as u8),
-                                                    with_alpha(p.acc, 0.20),
+                                            if vis {
+                                                if is_dragged {
+                                                    ui.painter().rect_filled(
+                                                        hr,
+                                                        CornerRadius::same(R_SM as u8),
+                                                        with_alpha(p.acc, 0.20),
+                                                    );
+                                                }
+                                                atlas.paint_icon(
+                                                    ui.ctx(),
+                                                    ui.painter(),
+                                                    hr.center(),
+                                                    13.0,
+                                                    Ic::Grip,
+                                                    if is_dragged {
+                                                        p.acc
+                                                    } else {
+                                                        with_alpha(p.muted, 0.55)
+                                                    },
                                                 );
                                             }
-                                            atlas.paint_icon(
-                                                ui.ctx(),
-                                                ui.painter(),
-                                                hr.center(),
-                                                13.0,
-                                                Ic::Grip,
-                                                if is_dragged {
-                                                    p.acc
-                                                } else {
-                                                    with_alpha(p.muted, 0.55)
-                                                },
-                                            );
                                         }
                                     }
                                     track_row_collection(
@@ -1199,44 +1220,44 @@ impl ScreensState {
                                 );
                             });
                         } else if let Some(ref err) = error {
+                            let auth_err = err.contains("войдите")
+                                || err.contains("Нужен вход")
+                                || err.contains("сессия")
+                                || err.contains("токен")
+                                || err.contains("401");
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(err)
                                         .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                         .color(p.critical),
                                 );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if let Some(ref s) = svc {
-                                        if !s.is_logged() && s.login_descriptor().is_some() {
-                                            if secondary_btn(
-                                                ui,
-                                                p,
-                                                atlas,
-                                                &format!("Войти в {}", s.name()),
-                                                Some(Ic::User),
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                nav.login_for = Some(s.id().to_string());
-                                                nav.go(Screen::Settings);
-                                            }
-                                        }
-                                    }
-                                    if secondary_btn(
-                                        ui,
-                                        p,
-                                        atlas,
-                                        "Повторить",
-                                        Some(Ic::Refresh),
-                                        false,
-                                    )
-                                    .clicked()
+                                ui.add_space(8.0);
+                                if let Some(ref s) = svc {
+                                    if (!s.is_logged() || auth_err) && s.login_descriptor().is_some()
                                     {
-                                        retry = true;
+                                        let lbl = if s.is_logged() {
+                                            format!("Войти заново в {}", s.name())
+                                        } else {
+                                            format!("Войти в {}", s.name())
+                                        };
+                                        if secondary_btn(ui, p, atlas, &lbl, Some(Ic::User), false)
+                                            .clicked()
+                                        {
+                                            if s.is_logged() {
+                                                s.logout();
+                                                SERVICES.bump();
+                                            }
+                                            nav.login_for = Some(s.id().to_string());
+                                            nav.go(Screen::Settings);
+                                        }
+                                        ui.add_space(6.0);
                                     }
-                                });
+                                }
+                                if secondary_btn(ui, p, atlas, "Повторить", Some(Ic::Refresh), false)
+                                    .clicked()
+                                {
+                                    retry = true;
+                                }
                             });
                         } else if filtered_tracks.is_empty()
                             && filtered_dirs.is_empty()
@@ -1352,14 +1373,42 @@ impl ScreensState {
                 }
             }
             Some(Err(e)) => {
+                let svc = SERVICES.for_path(path);
+                let auth_err = e.contains("войдите")
+                    || e.contains("Нужен вход")
+                    || e.contains("сессия")
+                    || e.contains("токен")
+                    || e.contains("401");
                 ui.vertical_centered(|ui| {
                     ui.add_space(64.0);
                     ui.label(
-                        egui::RichText::new(e)
+                        egui::RichText::new(&e)
                             .font(FontId::new(FS_BODY, FontFamily::Proportional))
                             .color(p.critical),
                     );
                     ui.add_space(10.0);
+                    if let Some(ref s) = svc {
+                        if (!s.is_logged() || auth_err) && s.login_descriptor().is_some() {
+                            if secondary_btn(
+                                ui,
+                                p,
+                                atlas,
+                                &format!("Войти в {}", s.name()),
+                                Some(Ic::User),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                if s.is_logged() {
+                                    s.logout();
+                                    SERVICES.bump();
+                                }
+                                nav.login_for = Some(s.id().to_string());
+                                nav.go(Screen::Settings);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
                     if secondary_btn(ui, p, atlas, "Повторить", Some(Ic::Refresh), false).clicked() {
                         retry_path = true;
                     }
@@ -1444,6 +1493,7 @@ impl ScreensState {
 
         ScrollArea::vertical()
             .id_salt(("track_scroll", &mid))
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -2020,6 +2070,7 @@ impl ScreensState {
 
         ScrollArea::vertical()
             .id_salt("library_scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -2160,8 +2211,12 @@ impl ScreensState {
                                             fresp.request_focus();
                                             nav.focus_filter_req = false;
                                         }
-                                        if nav.clear_filter_req && !self.lib_filter.is_empty() {
-                                            self.lib_filter.clear();
+                                        if nav.clear_filter_req {
+                                            if !self.lib_filter.is_empty() {
+                                                self.lib_filter.clear();
+                                            } else {
+                                                ui.memory_mut(|m| m.surrender_focus(fid));
+                                            }
                                             nav.clear_filter_req = false;
                                         }
                                     });
@@ -2181,6 +2236,22 @@ impl ScreensState {
                                     .font(FontId::new(FS_BODY, FontFamily::Proportional))
                                     .color(p.muted),
                             );
+                            if !offline && sources.is_empty() {
+                                ui.add_space(10.0);
+                                if secondary_btn(
+                                    ui,
+                                    p,
+                                    atlas,
+                                    "Войти в сервис",
+                                    Some(Ic::User),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    nav.login_for = None;
+                                    nav.go(Screen::Settings);
+                                }
+                            }
                         } else {
                             let lib_scope = "library";
                             if self.fav_drag_scope != lib_scope {
@@ -2240,7 +2311,8 @@ impl ScreensState {
                                                 Vec2::new(18.0, 50.0),
                                                 Sense::drag(),
                                             );
-                                            if ui.is_rect_visible(hr.expand(80.0)) {
+                                            let vis = ui.is_rect_visible(hr.expand(80.0));
+                                            if vis || is_dragged {
                                                 let hresp = hresp
                                                     .on_hover_cursor(CursorIcon::Grab)
                                                     .on_hover_text("Перетащить");
@@ -2264,25 +2336,27 @@ impl ScreensState {
                                                     self.fav_dragging_idx = None;
                                                     self.fav_drag_dy = 0.0;
                                                 }
-                                                if is_dragged {
-                                                    ui.painter().rect_filled(
-                                                        hr,
-                                                        CornerRadius::same(R_SM as u8),
-                                                        with_alpha(p.acc, 0.20),
+                                                if vis {
+                                                    if is_dragged {
+                                                        ui.painter().rect_filled(
+                                                            hr,
+                                                            CornerRadius::same(R_SM as u8),
+                                                            with_alpha(p.acc, 0.20),
+                                                        );
+                                                    }
+                                                    atlas.paint_icon(
+                                                        ui.ctx(),
+                                                        ui.painter(),
+                                                        hr.center(),
+                                                        13.0,
+                                                        Ic::Grip,
+                                                        if is_dragged {
+                                                            p.acc
+                                                        } else {
+                                                            with_alpha(p.muted, 0.55)
+                                                        },
                                                     );
                                                 }
-                                                atlas.paint_icon(
-                                                    ui.ctx(),
-                                                    ui.painter(),
-                                                    hr.center(),
-                                                    13.0,
-                                                    Ic::Grip,
-                                                    if is_dragged {
-                                                        p.acc
-                                                    } else {
-                                                        with_alpha(p.muted, 0.55)
-                                                    },
-                                                );
                                             }
                                         }
                                         track_row_collection(
@@ -2511,6 +2585,7 @@ impl ScreensState {
 
         ScrollArea::vertical()
             .id_salt("history_scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -2524,7 +2599,24 @@ impl ScreensState {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !snaps.is_empty() {
-                                    if icon_btn(
+                                    let now_t = now_ms();
+                                    let confirm_clear = now_t < self.history_clear_confirm_until;
+                                    if confirm_clear {
+                                        if secondary_btn(
+                                            ui,
+                                            p,
+                                            atlas,
+                                            "Точно очистить?",
+                                            Some(Ic::X),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.history_clear_confirm_until = 0;
+                                            LIBRARY.history.clear();
+                                            toast_short("История очищена");
+                                        }
+                                    } else if icon_btn(
                                         ui,
                                         p,
                                         atlas,
@@ -2538,7 +2630,7 @@ impl ScreensState {
                                     )
                                     .clicked()
                                     {
-                                        LIBRARY.history.clear();
+                                        self.history_clear_confirm_until = now_t + 3500;
                                     }
                                     if !shown.is_empty()
                                         && pill(
@@ -2616,8 +2708,12 @@ impl ScreensState {
                                 fresp.request_focus();
                                 nav.focus_filter_req = false;
                             }
-                            if nav.clear_filter_req && !self.hist_filter.is_empty() {
-                                self.hist_filter.clear();
+                            if nav.clear_filter_req {
+                                if !self.hist_filter.is_empty() {
+                                    self.hist_filter.clear();
+                                } else {
+                                    ui.memory_mut(|m| m.surrender_focus(fid));
+                                }
                                 nav.clear_filter_req = false;
                             }
                         }
@@ -2724,6 +2820,7 @@ impl ScreensState {
 
         ScrollArea::vertical()
             .id_salt("downloads_scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -2757,7 +2854,7 @@ impl ScreensState {
                             cap(ui, p, "Текущая сессия");
                             ui.add_space(6.0);
                             for (id, st) in states.iter().rev() {
-                                let (r, _) = ui.allocate_exact_size(
+                                let (r, row_resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 38.0),
                                     Sense::hover(),
                                 );
@@ -2769,20 +2866,36 @@ impl ScreensState {
                                     Ic::Download,
                                     p.muted,
                                 );
-                                let (name, status_txt, status_col) = match st {
+                                let (name, status_txt, status_col, full_tip) = match st {
                                     DownloadState::Running { progress, title } => (
                                         title.as_str(),
                                         format!("{}%", (progress * 100.0) as i32),
                                         p.acc,
+                                        None,
                                     ),
                                     DownloadState::Done { name, .. } => {
-                                        (name.as_str(), "готово".to_string(), p.ok)
+                                        (name.as_str(), "готово".to_string(), p.ok, None)
                                     }
-                                    DownloadState::Failed { reason, title } => {
-                                        (title.as_str(), reason.clone(), p.critical)
-                                    }
+                                    DownloadState::Failed { reason, title } => (
+                                        title.as_str(),
+                                        reason.clone(),
+                                        p.critical,
+                                        Some(reason.as_str()),
+                                    ),
                                 };
+                                if let Some(tip) = full_tip {
+                                    let _ = row_resp.on_hover_text(tip);
+                                }
                                 let label = if name.is_empty() { id.as_str() } else { name };
+                                let st_font = FontId::new(FS_SM, font_medium());
+                                let st_max_w = (r.width() * 0.42).clamp(80.0, 260.0);
+                                let st_raw_w = ui
+                                    .painter()
+                                    .layout_no_wrap(status_txt.clone(), st_font.clone(), status_col)
+                                    .size()
+                                    .x;
+                                let st_used_w = st_raw_w.min(st_max_w);
+                                let title_max_w = (r.width() - 38.0 - st_used_w - 14.0).max(40.0);
                                 text_trunc(
                                     ui.painter(),
                                     Pos2::new(r.left() + 30.0, r.center().y),
@@ -2790,14 +2903,16 @@ impl ScreensState {
                                     label,
                                     FontId::new(FS_BODY, font_medium()),
                                     p.txt,
-                                    (r.width() - 140.0).max(40.0),
+                                    title_max_w,
                                 );
-                                ui.painter().text(
+                                text_trunc(
+                                    ui.painter(),
                                     Pos2::new(r.right() - 8.0, r.center().y),
                                     Align2::RIGHT_CENTER,
-                                    status_txt,
-                                    FontId::new(FS_SM, font_medium()),
+                                    &status_txt,
+                                    st_font,
                                     status_col,
+                                    st_max_w,
                                 );
                             }
                             ui.add_space(14.0);

@@ -24,9 +24,8 @@ bytemuck = { version = "1.21", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "fs", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip", "deflate", "brotli", "stream"] }
 futures-util = "0.3"
-tokio-tungstenite = "0.28"
-tempfile = "3"
 libloading = "0.8"
+qrcode = { version = "0.14", default-features = false }
 
 # Native audio analysis and fallback playback
 symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "alac", "ogg", "vorbis", "pcm", "wav", "isomp4", "mkv", "adpcm"] }
@@ -75,6 +74,9 @@ raw-window-handle = "0.6"
 # Динамическая загрузка Wayland (работает и на чистом X11) + Adwaita CSD на GNOME Wayland
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

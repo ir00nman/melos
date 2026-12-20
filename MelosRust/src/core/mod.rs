@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(feature = "github-release"))]
+use std::fs::OpenOptions;
+#[cfg(not(feature = "github-release"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,24 +64,14 @@ pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
 
 pub struct Paths {
     pub home: PathBuf,
-    pub data: PathBuf,
     pub cache: PathBuf,
+    #[cfg(not(feature = "github-release"))]
     pub logs: PathBuf,
     pub prefs: PathBuf,
     pub default_downloads: PathBuf,
 }
 
 impl Paths {
-    pub fn is_mac() -> bool {
-        cfg!(target_os = "macos")
-    }
-    pub fn is_windows() -> bool {
-        cfg!(target_os = "windows")
-    }
-    pub fn is_linux() -> bool {
-        cfg!(target_os = "linux")
-    }
-
     pub fn file(&self, name: &str) -> PathBuf {
         self.home.join(name)
     }
@@ -144,7 +137,10 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
     let prefs = home.join("prefs");
     let _ = fs::create_dir_all(&data);
     let _ = fs::create_dir_all(&cache);
+    #[cfg(not(feature = "github-release"))]
     let _ = fs::create_dir_all(&logs);
+    #[cfg(feature = "github-release")]
+    let _ = &logs;
     let _ = fs::create_dir_all(&prefs);
     let user_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let music_dir = dirs::audio_dir().unwrap_or_else(|| user_home.join("Music"));
@@ -156,8 +152,8 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
     };
     Paths {
         home,
-        data,
         cache,
+        #[cfg(not(feature = "github-release"))]
         logs,
         prefs,
         default_downloads,
@@ -170,6 +166,7 @@ pub struct JsonStore {
     file: PathBuf,
     map: Arc<RwLock<Map<String, Value>>>,
     io_lock: Arc<Mutex<()>>,
+    write_scheduled: Arc<AtomicBool>,
 }
 
 impl JsonStore {
@@ -192,6 +189,7 @@ impl JsonStore {
             file,
             map: Arc::new(RwLock::new(map)),
             io_lock: Arc::new(Mutex::new(())),
+            write_scheduled: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -245,17 +243,31 @@ impl JsonStore {
                 m.remove(key);
             }
         }
-        let file = self.file.clone();
-        let map = self.map.clone();
-        let lock = self.io_lock.clone();
-        std::thread::spawn(move || {
-            let _g = lock.lock();
-            let text = {
-                let m = map.read();
-                serde_json::to_string(&Value::Object(m.clone())).unwrap_or_else(|_| "{}".into())
-            };
-            let _ = atomic_write_text(&file, &text);
-        });
+        // Схлопываем частые записи (напр. Look::save или перетаскивание EQ) в одну фоновую задачу Tokio
+        if self
+            .write_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let file = self.file.clone();
+            let map = self.map.clone();
+            let lock = self.io_lock.clone();
+            let sched = self.write_scheduled.clone();
+            RUNTIME.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                sched.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _g = lock.lock();
+                    let text = {
+                        let m = map.read();
+                        serde_json::to_string(&Value::Object(m.clone()))
+                            .unwrap_or_else(|_| "{}".into())
+                    };
+                    let _ = atomic_write_text(&file, &text);
+                })
+                .await;
+            });
+        }
     }
 
     pub fn put_str(&self, key: &str, val: impl Into<String>) {
@@ -309,13 +321,15 @@ impl PageCache {
 
     pub fn get_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
         let p = PATHS.pages_dir().join(format!("{}.json", sha_hex(key)));
-        // TTL 24 часа (как в Kotlin PageCache.kt)
-        if let Ok(meta) = fs::metadata(&p) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(age) = SystemTime::now().duration_since(modified) {
-                    if age.as_secs() > 24 * 3600 {
-                        let _ = fs::remove_file(&p);
-                        return None;
+        // TTL 24 часа, но в офлайне не удаляем кэш, чтобы библиотека и тексты оставались доступны
+        if !NetStatus::is_offline() {
+            if let Ok(meta) = fs::metadata(&p) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = SystemTime::now().duration_since(modified) {
+                        if age.as_secs() > 24 * 3600 {
+                            let _ = fs::remove_file(&p);
+                            return None;
+                        }
                     }
                 }
             }
@@ -334,9 +348,18 @@ impl PageCache {
         }
     }
 
+    fn cache_dirs() -> [PathBuf; 4] {
+        [
+            PATHS.pages_dir(),
+            PATHS.covers_dir(),
+            PATHS.local_covers_dir(),
+            PATHS.analysis_dir(),
+        ]
+    }
+
     pub fn used_bytes() -> u64 {
         let mut total = 0u64;
-        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+        for dir in Self::cache_dirs() {
             if let Ok(rd) = fs::read_dir(dir) {
                 for e in rd.flatten() {
                     if let Ok(m) = e.metadata() {
@@ -347,15 +370,31 @@ impl PageCache {
                 }
             }
         }
+        let upd_dir = PATHS.cache.join("updates");
+        if let Ok(rd) = fs::read_dir(upd_dir) {
+            for e in rd.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() {
+                        total += m.len();
+                    }
+                }
+            }
+        }
         total
     }
 
     pub fn clear() {
-        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+        for dir in Self::cache_dirs() {
             if let Ok(rd) = fs::read_dir(dir) {
                 for e in rd.flatten() {
                     let _ = fs::remove_file(e.path());
                 }
+            }
+        }
+        let upd_dir = PATHS.cache.join("updates");
+        if let Ok(rd) = fs::read_dir(upd_dir) {
+            for e in rd.flatten() {
+                let _ = fs::remove_file(e.path());
             }
         }
     }
@@ -364,7 +403,7 @@ impl PageCache {
         let limit = (Self::limit_mb().max(64) as u64) * 1_000_000;
         let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total = 0u64;
-        for dir in [PATHS.pages_dir(), PATHS.covers_dir()] {
+        for dir in Self::cache_dirs() {
             if let Ok(rd) = fs::read_dir(dir) {
                 for e in rd.flatten() {
                     if let Ok(m) = e.metadata() {
@@ -374,6 +413,20 @@ impl PageCache {
                             total += len;
                             files.push((e.path(), len, t));
                         }
+                    }
+                }
+            }
+        }
+        // Удаляем старые скачанные установщики (> 3 дней)
+        let upd_dir = PATHS.cache.join("updates");
+        if let Ok(rd) = fs::read_dir(upd_dir) {
+            let cutoff = SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(3 * 86_400))
+                .unwrap_or(UNIX_EPOCH);
+            for e in rd.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() && m.modified().unwrap_or(UNIX_EPOCH) < cutoff {
+                        let _ = fs::remove_file(e.path());
                     }
                 }
             }
@@ -398,14 +451,12 @@ impl PageCache {
 
 #[derive(Clone, Debug)]
 pub struct ToastItem {
-    pub id: u64,
     pub text: String,
     pub error: bool,
     pub born_ms: i64,
     pub dur_ms: i64,
 }
 
-static TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
 static TOASTS: Lazy<Mutex<VecDeque<ToastItem>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
 
 pub fn toast_short(text: impl Into<String>) {
@@ -416,7 +467,9 @@ pub fn toast_long(text: impl Into<String>) {
     push_toast(text.into(), false, 5200);
 }
 
+#[cfg(not(feature = "github-release"))]
 static LOG_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+#[cfg(not(feature = "github-release"))]
 static LOG_PRUNED: AtomicBool = AtomicBool::new(false);
 
 pub fn log_error(text: &str) {
@@ -473,12 +526,12 @@ fn prune_old_logs(dir: &Path, keep_days: u64) {
 pub fn toast_error(text: impl Into<String>) {
     let msg = text.into();
     log_error(&msg);
+    push_toast(msg, true, 4600);
 }
 
 fn push_toast(text: String, error: bool, dur_ms: i64) {
     let mut q = TOASTS.lock();
     q.push_back(ToastItem {
-        id: TOAST_SEQ.fetch_add(1, Ordering::Relaxed),
         text,
         error,
         born_ms: now_ms(),
@@ -533,12 +586,6 @@ impl NetStatus {
         });
     }
 
-    pub fn recheck() {
-        RUNTIME.spawn(async {
-            Self::probe_once().await;
-        });
-    }
-
     async fn probe_once() {
         static CONSEC_FAILS: AtomicU64 = AtomicU64::new(0);
         let hosts = ["api.music.yandex.net:443", "1.1.1.1:443", "www.google.com:443"];
@@ -571,85 +618,6 @@ impl NetStatus {
         } else if CONSEC_FAILS.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
             Self::set_net_down(true);
         }
-    }
-}
-
-// ── Pins (pinned nodes for ⌘K / Home) ──
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PinnedNode {
-    pub service_id: String,
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-    pub cover: Option<String>,
-}
-
-pub static PINS: Lazy<RwLock<Vec<PinnedNode>>> = Lazy::new(|| {
-    let p = PATHS.file("pins.json");
-    let v = fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<PinnedNode>>(&s).ok())
-        .unwrap_or_default();
-    RwLock::new(v)
-});
-
-pub fn is_pinned(path: &str) -> bool {
-    PINS.read().iter().any(|p| p.path == path)
-}
-
-pub fn toggle_pin(pin: PinnedNode) -> bool {
-    let mut g = PINS.write();
-    let added = if let Some(pos) = g.iter().position(|p| p.path == pin.path) {
-        g.remove(pos);
-        false
-    } else {
-        g.insert(0, pin);
-        if g.len() > 24 {
-            g.truncate(24);
-        }
-        true
-    };
-    if let Ok(s) = serde_json::to_string(&*g) {
-        let _ = atomic_write_text(&PATHS.file("pins.json"), &s);
-    }
-    added
-}
-
-// ── Formatting helpers ──
-
-pub fn fmt_ms(ms: i64) -> String {
-    if ms <= 0 {
-        return "0:00".into();
-    }
-    let s = ms / 1000;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
-pub fn tracks_count(n: usize) -> String {
-    let mod100 = n % 100;
-    let mod10 = n % 10;
-    let word = if (11..=19).contains(&mod100) {
-        "треков"
-    } else if mod10 == 1 {
-        "трек"
-    } else if (2..=4).contains(&mod10) {
-        "трека"
-    } else {
-        "треков"
-    };
-    format!("{n} {word}")
-}
-
-pub fn service_name_in(name: &str) -> &str {
-    match name {
-        "Яндекс Музыка" => "Яндекс Музыке",
-        "VK Музыка" => "VK Музыке",
-        other => other,
     }
 }
 
@@ -698,10 +666,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toast_error_never_pushes_screen_toast() {
+    fn toast_error_logs_and_shows_error_toast() {
         TOASTS.lock().clear();
-        toast_error("test silent error");
-        assert!(active_toasts().is_empty());
+        toast_error("test visible error");
+        let list = active_toasts();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].error);
+        assert_eq!(list[0].text, "test visible error");
     }
 
     #[cfg(not(feature = "github-release"))]

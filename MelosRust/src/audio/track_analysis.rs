@@ -289,28 +289,51 @@ impl TrackAnalysis {
             if is_stale() {
                 return;
             }
+            let ext_hint = url
+                .split('?')
+                .next()
+                .and_then(|s| s.rsplit('.').next())
+                .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("")
+                .to_lowercase();
+            // Symphonia не декодирует opus/wma — не скачиваем зря
+            if matches!(ext_hint.as_str(), "opus" | "wma") {
+                if !is_stale() {
+                    let mut pend = TRACK_ANALYSIS.pending_id.lock();
+                    if pend.as_deref() == Some(id.as_str()) {
+                        *pend = None;
+                    }
+                }
+                return;
+            }
             // Fetch bytes (file, HLS, or HTTP streaming with cancellation)
             let bytes = if is_hls || url.contains(".m3u8") {
-                let cancel = Arc::new(AtomicBool::new(false));
-                let cancel_w = cancel.clone();
-                let watcher = RUNTIME.spawn(async move {
-                    while !cancel_w.load(Ordering::Relaxed) {
-                        if ANALYSIS_GEN.load(Ordering::Acquire) != gen {
-                            cancel_w.store(true, Ordering::Release);
-                            break;
+                if crate::core::NetStatus::is_offline() {
+                    None
+                } else {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_w = cancel.clone();
+                    let watcher = RUNTIME.spawn(async move {
+                        while !cancel_w.load(Ordering::Relaxed) {
+                            if ANALYSIS_GEN.load(Ordering::Acquire) != gen {
+                                cancel_w.store(true, Ordering::Release);
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    }
-                });
-                let out = crate::audio::engine::fetch_hls_audio(&url, ua.as_deref(), &cancel)
-                    .await
-                    .ok();
-                cancel.store(true, Ordering::Release);
-                watcher.abort();
-                if is_stale() { None } else { out }
+                    });
+                    let out = crate::audio::engine::fetch_hls_audio(&url, ua.as_deref(), &cancel)
+                        .await
+                        .ok();
+                    cancel.store(true, Ordering::Release);
+                    watcher.abort();
+                    if is_stale() { None } else { out }
+                }
             } else if let Ok(u) = url::Url::parse(&url) {
                 if u.scheme() == "file" {
                     u.to_file_path().ok().and_then(|p| fs::read(p).ok())
+                } else if crate::core::NetStatus::is_offline() {
+                    None
                 } else {
                     use futures_util::StreamExt;
                     let mut req = HTTP.get(&url).timeout(std::time::Duration::from_secs(45));
@@ -319,24 +342,28 @@ impl TrackAnalysis {
                     }
                     match req.send().await {
                         Ok(r) if r.status().is_success() => {
-                            let cap = r.content_length().unwrap_or(0).min(24 * 1024 * 1024) as usize;
-                            let mut buf = Vec::with_capacity(cap);
-                            let mut stream = r.bytes_stream();
-                            let mut ok = true;
-                            while let Some(chunk) = stream.next().await {
-                                if is_stale() || buf.len() > 36 * 1024 * 1024 {
-                                    ok = false;
-                                    break;
-                                }
-                                match chunk {
-                                    Ok(b) => buf.extend_from_slice(&b),
-                                    Err(_) => {
+                            if r.content_length().is_some_and(|n| n > 36 * 1024 * 1024) {
+                                None
+                            } else {
+                                let cap = r.content_length().unwrap_or(0).min(24 * 1024 * 1024) as usize;
+                                let mut buf = Vec::with_capacity(cap);
+                                let mut stream = r.bytes_stream();
+                                let mut ok = true;
+                                while let Some(chunk) = stream.next().await {
+                                    if is_stale() || buf.len() > 36 * 1024 * 1024 {
                                         ok = false;
                                         break;
                                     }
+                                    match chunk {
+                                        Ok(b) => buf.extend_from_slice(&b),
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
                                 }
+                                if ok && !buf.is_empty() { Some(buf) } else { None }
                             }
-                            if ok && !buf.is_empty() { Some(buf) } else { None }
                         }
                         _ => None,
                     }
@@ -344,13 +371,6 @@ impl TrackAnalysis {
             } else {
                 None
             };
-            let ext_hint = url
-                .split('?')
-                .next()
-                .and_then(|s| s.rsplit('.').next())
-                .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                .unwrap_or("")
-                .to_lowercase();
             let Some(bytes) = bytes else {
                 if !is_stale() {
                     let mut pend = TRACK_ANALYSIS.pending_id.lock();

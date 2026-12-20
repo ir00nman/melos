@@ -41,9 +41,28 @@ pub struct CredentialVariant {
 #[derive(Clone, Debug)]
 pub struct LoginDescriptor {
     pub web_label: Option<&'static str>,
-    pub web_url_hint: Option<String>,
+    pub uses_device_auth: bool,
     pub help_text: &'static str,
     pub variants: Vec<CredentialVariant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceAuthPrompt {
+    pub url: String,
+    pub user_code: Option<String>,
+    pub show_qr: bool,
+    pub hint: String,
+    pub open_label: String,
+    pub poll_interval_sec: u64,
+    pub expires_at: i64,
+    pub state: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DeviceAuthPoll {
+    Pending { status: Option<String> },
+    Success,
+    Expired,
 }
 
 #[derive(Clone, Debug)]
@@ -63,8 +82,17 @@ pub trait MusicService: Send + Sync {
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         None
     }
-    fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
-        Box::pin(async { Ok(None) })
+    fn start_device_login(&self) -> BoxFut<'_, anyhow::Result<DeviceAuthPrompt>> {
+        Box::pin(async { anyhow::bail!("Вход по QR/коду не поддерживается") })
+    }
+    fn poll_device_login(
+        &self,
+        _state: &HashMap<String, String>,
+    ) -> BoxFut<'_, anyhow::Result<DeviceAuthPoll>> {
+        Box::pin(async { anyhow::bail!("Вход по QR/коду не поддерживается") })
+    }
+    fn external_login_url(&self) -> BoxFut<'_, anyhow::Result<String>> {
+        Box::pin(async { anyhow::bail!("Внешний вход не поддерживается") })
     }
     fn credentials_login(
         &self,
@@ -110,7 +138,7 @@ pub trait MusicService: Send + Sync {
     fn set_like(&self, _track: &Track, _like: bool) -> BoxFut<'_, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("Лайки не поддерживаются") })
     }
-    fn set_dislike(&self, _track: &Track, _on: bool) -> BoxFut<'_, anyhow::Result<()>> {
+    fn set_dislike(&self, _track: &Track, _on: bool, _played_ms: Option<i64>) -> BoxFut<'_, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
     }
     fn on_track_event(&self, _track: &Track, _started: bool, _played_ms: i64) -> BoxFut<'_, ()> {

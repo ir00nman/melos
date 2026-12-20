@@ -125,6 +125,15 @@ impl DownloadIndex {
             Self::save_async();
         }
     }
+
+    pub fn flush(&self) {
+        let _guard = DOWNLOAD_INDEX_IO.lock();
+        let text = {
+            let m = self.map.read();
+            serde_json::to_string(&*m).unwrap_or_else(|_| "{}".into())
+        };
+        let _ = atomic_write_text(&self.file, &text);
+    }
 }
 
 static DOWNLOAD_INDEX_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -136,9 +145,19 @@ pub static DOWNLOAD_INDEX: Lazy<DownloadIndex> = Lazy::new(DownloadIndex::open);
 
 #[derive(Clone, Debug)]
 pub enum DownloadState {
-    Running { progress: f32, title: String },
-    Done { path: PathBuf, name: String },
-    Failed { reason: String, title: String },
+    Running {
+        progress: f32,
+        title: String,
+    },
+    Done {
+        #[allow(dead_code)]
+        path: PathBuf,
+        name: String,
+    },
+    Failed {
+        reason: String,
+        title: String,
+    },
 }
 
 fn select_download_folder(
@@ -202,6 +221,18 @@ impl Downloads {
         } else {
             s.push((id.to_string(), state));
         }
+        // Не даём списку завершённых загрузок расти бесконечно за долгую сессию
+        if s.len() > 200 {
+            let mut to_drop = s.len() - 200;
+            s.retain(|(_, st)| {
+                if to_drop > 0 && !matches!(st, DownloadState::Running { .. }) {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     pub fn download_many(&self, tracks: Vec<Track>, to: Option<PathBuf>) {
@@ -216,25 +247,78 @@ impl Downloads {
         }
     }
 
+    /// Скачивает выбранные треки в произвольную папку (локальный плейлист), НЕ меняя глобальную папку загрузок
+    /// и не перетирая глобальный DOWNLOAD_INDEX. Всю файловую работу выносим в фоновый поток.
+    pub fn download_many_to_custom_folder(&self, tracks: Vec<Track>, dir: PathBuf) {
+        if tracks.is_empty() {
+            return;
+        }
+        RUNTIME.spawn(async move {
+            let dir_mk = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || fs::create_dir_all(&dir_mk)).await;
+            for t in tracks {
+                if let Some(e) = DOWNLOAD_INDEX.get(&t.media_id) {
+                    let src = PathBuf::from(&e.path);
+                    let dir_c = dir.clone();
+                    let copied = tokio::task::spawn_blocking(move || -> bool {
+                        if !src.is_file() || !verify_audio_playable(&src) {
+                            return false;
+                        }
+                        if src.parent() == Some(dir_c.as_path()) {
+                            return true;
+                        }
+                        let Some(fname) = src.file_name() else {
+                            return false;
+                        };
+                        let dst = dir_c.join(fname);
+                        if dst.is_file() && verify_audio_playable(&dst) {
+                            return true;
+                        }
+                        if fs::copy(&src, &dst).is_ok() {
+                            // Копируем sidecar-текст из lyrics/<stem>.lrc (и legacy <stem>.lrc)
+                            if let (Some(src_parent), Some(stem)) = (src.parent(), src.file_stem()) {
+                                let mut lrc_name = stem.to_os_string();
+                                lrc_name.push(".lrc");
+                                let lrc_sub = src_parent.join("lyrics").join(&lrc_name);
+                                if lrc_sub.is_file() {
+                                    let dst_lrc_dir = dir_c.join("lyrics");
+                                    if fs::create_dir_all(&dst_lrc_dir).is_ok() {
+                                        let _ = fs::copy(&lrc_sub, dst_lrc_dir.join(&lrc_name));
+                                    }
+                                } else {
+                                    let lrc_legacy = src.with_extension("lrc");
+                                    if lrc_legacy.is_file() {
+                                        let _ = fs::copy(&lrc_legacy, dst.with_extension("lrc"));
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if copied {
+                        continue;
+                    }
+                }
+                DOWNLOADS.download_to_inner(t, dir.clone(), false);
+            }
+        });
+    }
+
+    #[allow(dead_code)]
     pub fn download(&self, track: Track) {
         self.download_to(track, Self::folder());
     }
 
     pub fn download_to(&self, track: Track, dir: PathBuf) {
+        self.download_to_inner(track, dir, true);
+    }
+
+    fn download_to_inner(&self, track: Track, dir: PathBuf, register_in_index: bool) {
         if matches!(self.state_of(&track.media_id), Some(DownloadState::Running { .. })) {
             return;
-        }
-        if let Some(e) = DOWNLOAD_INDEX.get(&track.media_id) {
-            let p = PathBuf::from(&e.path);
-            if p.parent() == Some(dir.as_path()) && verify_audio_playable(&p) {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| track.title.clone());
-                self.set_state(&track.media_id, DownloadState::Done { path: p, name });
-                toast_short(format!("«{}» уже скачан", track.title));
-                return;
-            }
         }
         self.set_state(
             &track.media_id,
@@ -245,10 +329,34 @@ impl Downloads {
         );
         let gate = self.gate.clone();
         RUNTIME.spawn(async move {
+            // Быстрая проверка уже скачанного валидного файла в фоновом потоке (не блокируем UI!)
+            if register_in_index {
+                if let Some(e) = DOWNLOAD_INDEX.get(&track.media_id) {
+                    let p = PathBuf::from(&e.path);
+                    if p.parent() == Some(dir.as_path()) {
+                        let p_chk = p.clone();
+                        let ok = tokio::task::spawn_blocking(move || verify_audio_playable(&p_chk))
+                            .await
+                            .unwrap_or(false);
+                        if ok {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| track.title.clone());
+                            DOWNLOADS.set_state(
+                                &track.media_id,
+                                DownloadState::Done { path: p, name },
+                            );
+                            toast_short(format!("«{}» уже скачан", track.title));
+                            return;
+                        }
+                    }
+                }
+            }
             let Ok(_permit) = gate.acquire_owned().await else {
                 return;
             };
-            match fetch_track(&track, &dir).await {
+            match fetch_track(&track, &dir, register_in_index).await {
                 Ok(out) => {
                     let name = out
                         .file_name()
@@ -581,7 +689,11 @@ fn unwrap_mp4_to_native(src_path: &Path, dst_path: &Path) -> Option<String> {
     None
 }
 
-async fn fetch_track(track: &Track, folder: &Path) -> anyhow::Result<PathBuf> {
+async fn fetch_track(
+    track: &Track,
+    folder: &Path,
+    register_in_index: bool,
+) -> anyhow::Result<PathBuf> {
     let svc = crate::services::SERVICES
         .by_id(&track.service_id)
         .ok_or_else(|| anyhow::anyhow!("Сервис недоступен"))?;
@@ -713,9 +825,13 @@ async fn fetch_track(track: &Track, folder: &Path) -> anyhow::Result<PathBuf> {
             let _ = fs::remove_file(&work_file);
         }
 
-        // Безопасная запись тегов (во временную копию с проверкой воспроизводимости)
-        let _ = write_tags(track, &out).await;
-        DOWNLOAD_INDEX.add(track.media_id.clone(), &out, track.to_snap());
+        // Безопасная запись тегов (во временную копию с сохранением реального расширения и проверкой воспроизводимости)
+        if let Err(e) = write_tags(track, &out).await {
+            crate::core::log_error(&format!("write_tags ({}): {e}", out.display()));
+        }
+        if register_in_index {
+            DOWNLOAD_INDEX.add(track.media_id.clone(), &out, track.to_snap());
+        }
         crate::services::local::invalidate_local_index();
         Ok(())
     }
@@ -775,66 +891,85 @@ async fn write_tags(track: &Track, file: &Path) -> anyhow::Result<()> {
     });
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let tag_tmp = file_owned.with_extension(format!("{ext}.tagtmp"));
-        fs::copy(&file_owned, &tag_tmp)?;
-        let res = (|| -> anyhow::Result<()> {
-            let mut tagged = Probe::open(&tag_tmp)?.read()?;
-            let tag_type = tagged.primary_tag_type();
-            if tagged.primary_tag().is_none() {
-                tagged.insert_tag(Tag::new(tag_type));
-            }
-            if let Some(tag) = tagged.primary_tag_mut() {
-                tag.set_title(track_owned.full_title());
-                if !track_owned.artists_str().is_empty() {
-                    tag.set_artist(track_owned.artists_str());
-                }
-                if let Some(alb) = &track_owned.album_name {
-                    tag.set_album(alb.clone());
-                }
-                if let Some(no) = track_owned.index_in_album {
-                    if no > 0 {
-                        tag.set_track(no as u32);
-                    }
-                }
-                if let Some(y) = track_owned.year {
-                    if y > 0 {
-                        tag.set_year(y as u32);
-                    }
-                }
-                if let Some(g) = &track_owned.genre {
-                    tag.set_genre(g.clone());
-                }
-                if let Some(text) = lyrics_text {
-                    tag.insert_text(ItemKey::Lyrics, text);
-                }
-                if let Some(bytes) = cover_data {
-                    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-                        MimeType::Png
-                    } else {
-                        MimeType::Jpeg
-                    };
-                    let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes);
-                    tag.remove_picture_type(PictureType::CoverFront);
-                    tag.push_picture(pic);
-                }
-                tagged.save_to_path(&tag_tmp, WriteOptions::default())?;
-            }
-            if !verify_audio_playable(&tag_tmp) {
-                anyhow::bail!("tag verification failed");
-            }
-            if fs::rename(&tag_tmp, &file_owned).is_err() {
-                fs::copy(&tag_tmp, &file_owned)?;
-                let _ = fs::remove_file(&tag_tmp);
-            }
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tag_tmp);
-        }
-        res
+        write_tags_blocking(&file_owned, &ext, &track_owned, lyrics_text, cover_data)
     })
     .await
     .map_err(|e| anyhow::anyhow!("tag join error: {e}"))?
+}
+
+fn write_tags_blocking(
+    file_owned: &Path,
+    ext: &str,
+    track_owned: &Track,
+    lyrics_text: Option<String>,
+    cover_data: Option<Vec<u8>>,
+) -> anyhow::Result<()> {
+    // Сохраняем реальное расширение (`.{stem}.tagtmp.{ext}`), чтобы lofty и Probe корректно распознавали формат
+    let stem = file_owned
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let seq = DL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag_tmp = file_owned
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{stem}.tagtmp-{seq}.{ext}"));
+    fs::copy(file_owned, &tag_tmp)?;
+    let res = (|| -> anyhow::Result<()> {
+        let mut tagged = Probe::open(&tag_tmp)?.guess_file_type()?.read()?;
+        let tag_type = tagged.primary_tag_type();
+        if tagged.primary_tag().is_none() {
+            tagged.insert_tag(Tag::new(tag_type));
+        }
+        if let Some(tag) = tagged.primary_tag_mut() {
+            tag.set_title(track_owned.full_title());
+            if !track_owned.artists_str().is_empty() {
+                tag.set_artist(track_owned.artists_str());
+            }
+            if let Some(alb) = &track_owned.album_name {
+                tag.set_album(alb.clone());
+            }
+            if let Some(no) = track_owned.index_in_album {
+                if no > 0 {
+                    tag.set_track(no as u32);
+                }
+            }
+            if let Some(y) = track_owned.year {
+                if y > 0 {
+                    tag.set_year(y as u32);
+                }
+            }
+            if let Some(g) = &track_owned.genre {
+                tag.set_genre(g.clone());
+            }
+            if let Some(text) = lyrics_text {
+                tag.insert_text(ItemKey::Lyrics, text);
+            }
+            if let Some(bytes) = cover_data {
+                let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                    MimeType::Png
+                } else {
+                    MimeType::Jpeg
+                };
+                let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes);
+                tag.remove_picture_type(PictureType::CoverFront);
+                tag.push_picture(pic);
+            }
+            tagged.save_to_path(&tag_tmp, WriteOptions::default())?;
+        }
+        if !verify_audio_playable(&tag_tmp) {
+            anyhow::bail!("tag verification failed");
+        }
+        if fs::rename(&tag_tmp, file_owned).is_err() {
+            fs::copy(&tag_tmp, file_owned)?;
+            let _ = fs::remove_file(&tag_tmp);
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tag_tmp);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -862,6 +997,75 @@ mod tests {
         assert!(store.string("downloads.folder").is_none());
         let dest = temp.path().join("music");
         assert_eq!(super::select_download_folder(&store, temp.path(), |_| Some(dest.clone())), Some(dest));
+    }
+
+    #[test]
+    fn write_tags_blocking_persists_tags_on_real_wav() {
+        let temp = tempfile::tempdir().unwrap();
+        let wav = temp.path().join("sample.wav");
+        // Собираем минимальный валидный 16-bit stereo 44.1 kHz PCM WAV (~25 мс тишины/синуса)
+        let samples = 1102u32;
+        let data_bytes = samples * 4;
+        let riff_size = 36 + data_bytes;
+        let mut buf = Vec::with_capacity((44 + data_bytes) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&44100u32.to_le_bytes());
+        buf.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let v = ((i as f32 * 0.1).sin() * 8000.0) as i16;
+            buf.extend_from_slice(&v.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav, &buf).unwrap();
+
+        let track = crate::core::model::Track {
+            id: "42".into(),
+            service_id: "ynd".into(),
+            media_id: "ynd_42".into(),
+            node_path: "ynd/track-42".into(),
+            title: "Tagged Song".into(),
+            subtitle: None,
+            artist_ids: vec![],
+            artist_names: vec!["Daft Punk".into()],
+            duration_ms: 25,
+            sources: vec![],
+            album_id: None,
+            album_name: Some("Discovery".into()),
+            small_cover_url: None,
+            big_cover_url: None,
+            service_url: None,
+            genre: Some("Electronic".into()),
+            explicit: false,
+            index_in_album: Some(3),
+            year: Some(2001),
+            gain_db: None,
+            peak: None,
+            extra: Default::default(),
+        };
+
+        super::write_tags_blocking(&wav, "wav", &track, Some("Hello world".into()), None)
+            .expect("write_tags_blocking must succeed");
+        assert!(super::verify_audio_playable(&wav));
+        let tagged = lofty::probe::Probe::open(&wav)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        let tag = tagged.primary_tag().expect("primary tag must exist after tagging");
+        assert_eq!(tag.title().as_deref(), Some("Tagged Song"));
+        assert_eq!(tag.artist().as_deref(), Some("Daft Punk"));
+        assert_eq!(tag.album().as_deref(), Some("Discovery"));
     }
 
     use super::*;

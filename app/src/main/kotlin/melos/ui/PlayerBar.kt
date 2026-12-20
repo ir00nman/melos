@@ -138,7 +138,7 @@ fun PlayerBar(modifier: Modifier = Modifier, showSideToggle: Boolean = false) {
             Box(contentAlignment = Alignment.Center) { Transport(big = false, compact = tight) }
             // справа: эквалайзер и правая панель (на узком окне)
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 4.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(Ic.eq, { Nav.sheet = if (Nav.sheet == Sheet.EQ) null else Sheet.EQ }, active = Player.eqOn.collectAsState().value || Nav.sheet == Sheet.EQ)
+                IconBtn(Ic.eq, { Nav.sheet = if (Nav.sheet == Sheet.EQ) null else Sheet.EQ }, active = Nav.sheet == Sheet.EQ)
                 if (showSideToggle) {
                     IconBtn(if (Nav.side == Side.LYRICS) Ic.lyrics else Ic.queue, { Nav.sideDrawer = !Nav.sideDrawer }, active = Nav.sideDrawer)
                 }

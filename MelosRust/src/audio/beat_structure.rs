@@ -8,17 +8,6 @@ pub enum Phase {
     Drop = 3,
 }
 
-impl Phase {
-    pub fn from_usize(i: usize) -> Self {
-        match i {
-            1 => Phase::Breakdown,
-            2 => Phase::Build,
-            3 => Phase::Drop,
-            _ => Phase::Normal,
-        }
-    }
-}
-
 struct OnePole {
     att: f32,
     rel: f32,
@@ -101,6 +90,9 @@ impl BeatStructure {
 
     pub fn update(&mut self, dt: f32, rms: f32, bass: f32, high: f32) {
         let d = if dt.is_finite() { dt.clamp(1e-3, 0.1) } else { 0.016 };
+        let rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
+        let bass = if bass.is_finite() { bass.max(0.0) } else { 0.0 };
+        let high = if high.is_finite() { high.max(0.0) } else { 0.0 };
         self.drop_event = false;
         let e = 0.6 * rms + 0.4 * bass;
         if e > 0.005 {
@@ -264,5 +256,20 @@ impl SpinGovernor {
         let want = self.target + self.kick_v;
         self.omega += (want - self.omega) * (1.0 - (-d / 0.35).exp());
         self.omega
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beat_structure_sanitizes_nan_inputs() {
+        let mut bs = BeatStructure::new();
+        bs.update(f32::NAN, f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        bs.update(0.016, 0.5, 0.4, 0.3);
+        assert!(bs.calm.is_finite());
+        assert!(bs.tension.is_finite());
+        assert!(bs.drop.is_finite());
     }
 }

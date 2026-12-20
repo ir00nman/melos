@@ -2,10 +2,11 @@ use crate::core::model::{
     build_media_id, parse_media_id, AudioSource, Lyrics, NamedPath, NodeItem, NodeKind,
     StreamContainer, Track,
 };
-use crate::core::{now_sec, JsonStore, HTTP};
+use crate::core::{now_sec, JsonStore, HTTP, HTTP_STATELESS};
 use crate::services::{
     j_bool, j_i64, j_objs, j_str, j_str_any, prefs_for, BoxFut, CredentialField,
-    CredentialVariant, LoginDescriptor, LoginStep, MusicService, RadioUpdate,
+    CredentialVariant, DeviceAuthPoll, DeviceAuthPrompt, LoginDescriptor, LoginStep, MusicService,
+    RadioUpdate,
 };
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -33,8 +34,8 @@ const FILE_INFO_CODECS: &[&str] = &[
     "aac",
     "mp3",
 ];
-const OAUTH_URL: &str =
-    "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 
 static PLAYLIST_UUID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"music\.yandex\.[a-z.]+/playlists/([A-Za-z0-9._-]+)").unwrap());
@@ -46,12 +47,19 @@ static ARTIST_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"music\.yandex\.[a-z.]+/artist/(\d+)").unwrap());
 static USER_PL_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"music\.yandex\.[a-z.]+/users/([^/]+)/playlists/(\d+)").unwrap());
+static ACCESS_TOKEN_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"access_token=([^&\s#]+)").unwrap());
+static XML_PATH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<path>([^<]*)</path>").unwrap());
+static XML_S_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<s>([^<]*)</s>").unwrap());
+static XML_HOST_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<host>([^<]*)</host>").unwrap());
+static XML_TS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<ts>([^<]*)</ts>").unwrap());
 
 #[derive(Clone)]
 struct WaveSession {
     id: String,
     station: String,
     batch: Option<String>,
+    legacy: bool,
 }
 
 pub struct YandexService {
@@ -59,16 +67,20 @@ pub struct YandexService {
     has_plus: AtomicBool,
     wave_queues: RwLock<HashMap<String, Vec<String>>>,
     wave_of_track: RwLock<HashMap<String, WaveSession>>,
+    active_wave: RwLock<Option<WaveSession>>,
     liked_url: RwLock<Option<(String, String)>>,
 }
 
 impl YandexService {
     pub fn new() -> Self {
+        let prefs = prefs_for("ynd");
+        let saved_plus = prefs.bool("auth.plus").unwrap_or(false);
         Self {
-            prefs: prefs_for("ynd"),
-            has_plus: AtomicBool::new(false),
+            prefs,
+            has_plus: AtomicBool::new(saved_plus),
             wave_queues: RwLock::new(HashMap::new()),
             wave_of_track: RwLock::new(HashMap::new()),
+            active_wave: RwLock::new(None),
             liked_url: RwLock::new(None),
         }
     }
@@ -145,36 +157,136 @@ impl YandexService {
 
     async fn api_post_form(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
         let tok = self.token();
-        let resp = HTTP
-            .post(format!("{API}{path}"))
-            .headers(self.req_headers(tok.as_deref()))
-            .form(params)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Яндекс HTTP {}", resp.status().as_u16());
+        let url = format!("{API}{path}");
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match HTTP
+                .post(&url)
+                .headers(self.req_headers(tok.as_deref()))
+                .form(params)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        let val: Value = resp.json().await?;
+                        return val
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"));
+                    }
+                    if attempt == 0 && (code == 429 || code >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    if code == 401 {
+                        anyhow::bail!("Яндекс: токен устарел — войдите заново");
+                    }
+                    anyhow::bail!("Яндекс HTTP {code}");
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+            }
         }
-        let val: Value = resp.json().await?;
-        val.get("result")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"))
+        Err(last_err
+            .map(Into::into)
+            .unwrap_or_else(|| anyhow::anyhow!("Ошибка запроса Яндекса")))
     }
 
     async fn api_post_json(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
         let tok = self.token();
-        let resp = HTTP
-            .post(format!("{API}{path}"))
-            .headers(self.req_headers(tok.as_deref()))
-            .json(body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Яндекс HTTP {}", resp.status().as_u16());
+        let url = format!("{API}{path}");
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match HTTP
+                .post(&url)
+                .headers(self.req_headers(tok.as_deref()))
+                .json(body)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        let val: Value = resp.json().await?;
+                        return val
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"));
+                    }
+                    if attempt == 0 && (code == 429 || code >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    if code == 401 {
+                        anyhow::bail!("Яндекс: токен устарел — войдите заново");
+                    }
+                    anyhow::bail!("Яндекс HTTP {code}");
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+            }
         }
-        let val: Value = resp.json().await?;
-        val.get("result")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Пустой ответ Яндекса"))
+        Err(last_err
+            .map(Into::into)
+            .unwrap_or_else(|| anyhow::anyhow!("Ошибка запроса Яндекса")))
+    }
+
+    async fn api_post_json_ok(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: &Value,
+    ) -> anyhow::Result<()> {
+        let tok = self.token();
+        let url = format!("{API}{path}");
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let mut req = HTTP
+                .post(&url)
+                .headers(self.req_headers(tok.as_deref()))
+                .json(body);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        return Ok(());
+                    }
+                    if attempt == 0 && (code == 429 || code >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    if code == 401 {
+                        anyhow::bail!("Яндекс: токен устарел — войдите заново");
+                    }
+                    anyhow::bail!("Яндекс HTTP {code}");
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+            }
+        }
+        Err(last_err
+            .map(Into::into)
+            .unwrap_or_else(|| anyhow::anyhow!("Ошибка запроса Яндекса")))
     }
 
     fn cover(uri: Option<&str>, size: usize) -> Option<String> {
@@ -258,10 +370,16 @@ impl YandexService {
     fn parse_album(&self, o: &Value) -> Option<NodeItem> {
         let id = j_str_any(o, "id")?;
         let title = j_str(o, "title").unwrap_or("?").to_string();
-        let artists: Vec<String> = j_objs(o.get("artists"))
+        let raw_artists = j_objs(o.get("artists"));
+        let artists: Vec<String> = raw_artists
             .iter()
             .filter_map(|a| j_str(a, "name").map(str::to_string))
             .collect();
+        let artist_cursor = raw_artists.first().and_then(|a| {
+            let aid = j_str_any(a, "id")?;
+            let aname = j_str(a, "name").unwrap_or("Исполнитель");
+            Some(format!("{aid}|{aname}"))
+        });
         let year = j_i64(o, "year");
         let summary = match (artists.is_empty(), year) {
             (false, Some(y)) => Some(format!("{} · {y}", artists.join(", "))),
@@ -283,7 +401,7 @@ impl YandexService {
             small_cover_url: Self::cover(cu, 200),
             big_cover_url: Self::cover(cu, 1000),
             service_url: Some(format!("https://music.yandex.ru/album/{id}")),
-            cursor: None,
+            cursor: artist_cursor,
             track: None,
         })
     }
@@ -450,7 +568,12 @@ impl YandexService {
         } else {
             j_i64(info, "bitrate").unwrap_or(320) as u32
         };
-        Some(AudioSource::new("lossless", Some(url), ext, kbps, StreamContainer::Progressive))
+        let src_id = if codec.starts_with("flac") {
+            "lossless".to_string()
+        } else {
+            format!("{ext}-{kbps}")
+        };
+        Some(AudioSource::new(src_id, Some(url), ext, kbps, StreamContainer::Progressive))
     }
 
     async fn mp3_download_url(&self, track: &Track, max_kbps: u32) -> anyhow::Result<AudioSource> {
@@ -463,6 +586,11 @@ impl YandexService {
             .copied()
             .filter(|o| !j_bool(o, "preview"))
             .collect();
+        if non_preview.is_empty() && self.is_logged() {
+            anyhow::bail!(
+                "Яндекс отдал только отрывок — проверьте подписку Плюс или войдите заново"
+            );
+        }
         let pool = if non_preview.is_empty() { all } else { non_preview };
         let mp3s: Vec<&Value> = pool
             .iter()
@@ -480,13 +608,13 @@ impl YandexService {
         let info_url = j_str(pick, "downloadInfoUrl")
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("Нет downloadInfoUrl"))?;
-        let tok = self.token();
         let mut xml_opt = None;
         let mut xml_err = None;
         for attempt in 0..2 {
-            match HTTP
+            // Не отправляем OAuth-токен на внешний MDS-хост downloadInfoUrl
+            match HTTP_STATELESS
                 .get(info_url)
-                .headers(self.req_headers(tok.as_deref()))
+                .header("Accept-Language", "ru")
                 .send()
                 .await
             {
@@ -516,23 +644,28 @@ impl YandexService {
             Some(x) => x,
             None => return Err(xml_err.unwrap_or_else(|| anyhow::anyhow!("Ошибка download-info"))),
         };
-        let tag = |name: &str| -> anyhow::Result<String> {
-            let re = Regex::new(&format!("<{name}>([^<]*)</{name}>"))?;
+        let extract = |re: &Regex, name: &str| -> anyhow::Result<String> {
             re.captures(&xml)
                 .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
                 .ok_or_else(|| anyhow::anyhow!("Нет {name} в download-info"))
         };
-        let path = tag("path")?;
-        let s = tag("s")?;
-        let host = tag("host")?;
-        let ts = tag("ts")?;
+        let path = extract(&XML_PATH_RE, "path")?;
+        let s = extract(&XML_S_RE, "s")?;
+        let host = extract(&XML_HOST_RE, "host")?;
+        let ts = extract(&XML_TS_RE, "ts")?;
         let mut md5 = Md5::new();
         let trimmed_path = path.strip_prefix('/').unwrap_or(&path);
         md5.update(format!("{DOWNLOAD_SALT}{trimmed_path}{s}").as_bytes());
         let sign = hex::encode(md5.finalize());
         let kbps = j_i64(pick, "bitrateInKbps").unwrap_or(192) as u32;
         let codec = j_str(pick, "codec").unwrap_or("mp3");
-        let ext = if codec.contains("aac") { "aac" } else { "mp3" };
+        let ext = if codec.ends_with("-mp4") {
+            "m4a"
+        } else if codec.contains("aac") {
+            "aac"
+        } else {
+            "mp3"
+        };
         Ok(AudioSource::new(
             format!("{ext}-{kbps}"),
             Some(format!("https://{host}/get-mp3/{sign}/{ts}{path}")),
@@ -567,23 +700,58 @@ impl YandexService {
         if let Some(sec) = played_sec {
             ev["totalPlayedSeconds"] = json!(sec);
         }
-        let mut body = json!({ "event": ev });
-        if let Some(b) = &session.batch {
-            body["batchId"] = json!(b);
+        let res = if session.legacy || session.id.is_empty() {
+            let mut query: Vec<(&str, &str)> = Vec::new();
+            if let Some(b) = session.batch.as_deref() {
+                query.push(("batch-id", b));
+            }
+            self.api_post_json_ok(
+                &format!("/rotor/station/{}/feedback", session.station),
+                &query,
+                &ev,
+            )
+            .await
+        } else {
+            let mut body = json!({ "event": ev });
+            if let Some(b) = &session.batch {
+                body["batchId"] = json!(b);
+            }
+            self.api_post_json_ok(
+                &format!("/rotor/session/{}/feedback", session.id),
+                &[],
+                &body,
+            )
+            .await
+        };
+        if let Err(e) = res {
+            crate::core::log_error(&format!(
+                "Яндекс ротор feedback ({ev_type}, {}): {e}",
+                session.station
+            ));
         }
-        let _ = self
-            .api_post_json(&format!("/rotor/session/{}/feedback", session.id), &body)
-            .await;
+    }
+
+    fn remember_wave_tracks(&self, session: &WaveSession, tracks: &[Track]) {
+        let mut w = self.wave_of_track.write();
+        if w.len() > 512 {
+            let drop_keys: Vec<String> = w.keys().take(128).cloned().collect();
+            for k in drop_keys {
+                w.remove(&k);
+            }
+        }
+        for t in tracks {
+            w.insert(t.id.clone(), session.clone());
+        }
     }
 
     async fn wave_next(&self, station: &str, cursor: Option<&str>) -> anyhow::Result<RadioUpdate> {
         let has_q = cursor
             .map(|c| self.wave_queues.read().contains_key(c))
             .unwrap_or(false);
-        let fresh = cursor.is_none() || !has_q;
+        let fresh = cursor.is_none();
         let heard = self.recent_wave();
 
-        let res = if fresh {
+        let session_res = if fresh {
             let mut body = json!({
                 "seeds": [station],
                 "includeTracksInResponse": true,
@@ -591,69 +759,100 @@ impl YandexService {
             if !heard.is_empty() {
                 body["queue"] = json!(heard.iter().take(30).cloned().collect::<Vec<_>>());
             }
-            self.api_post_json("/rotor/session/new", &body).await
-        } else {
+            Some(self.api_post_json("/rotor/session/new", &body).await)
+        } else if has_q {
             let sid = cursor.unwrap();
             let q = self.wave_queues.read().get(sid).cloned().unwrap_or_default();
-            self.api_post_json(
-                &format!("/rotor/session/{sid}/tracks"),
-                &json!({ "queue": q }),
+            Some(
+                self.api_post_json(
+                    &format!("/rotor/session/{sid}/tracks"),
+                    &json!({ "queue": q }),
+                )
+                .await,
             )
-            .await
+        } else {
+            None
         };
 
-        if let Ok(r) = res {
-            let sid = j_str(&r, "radioSessionId")
-                .map(str::to_string)
-                .or_else(|| cursor.map(str::to_string))
-                .unwrap_or_default();
-            let seq: Vec<&Value> = j_objs(r.get("sequence"))
-                .into_iter()
-                .filter_map(|o| o.get("track"))
-                .collect();
-            let mut tracks: Vec<Track> = seq.iter().filter_map(|t| self.parse_track(t)).collect();
-            if !tracks.is_empty() && !sid.is_empty() {
-                if fresh {
-                    tracks.sort_by_key(|t| {
-                        if heard.iter().any(|h| h.split(':').next() == Some(t.id.as_str())) {
-                            1
-                        } else {
-                            0
+        if let Some(res) = session_res {
+            match res {
+                Ok(r) => {
+                    let sid = j_str(&r, "radioSessionId")
+                        .map(str::to_string)
+                        .or_else(|| cursor.map(str::to_string))
+                        .unwrap_or_default();
+                    let seq: Vec<&Value> = j_objs(r.get("sequence"))
+                        .into_iter()
+                        .filter_map(|o| o.get("track"))
+                        .collect();
+                    let mut tracks: Vec<Track> =
+                        seq.iter().filter_map(|t| self.parse_track(t)).collect();
+                    if !tracks.is_empty() && !sid.is_empty() {
+                        if fresh {
+                            tracks.sort_by_key(|t| {
+                                if heard
+                                    .iter()
+                                    .any(|h| h.split(':').next() == Some(t.id.as_str()))
+                                {
+                                    1
+                                } else {
+                                    0
+                                }
+                            });
                         }
-                    });
-                }
-                let q_ids: Vec<String> = seq
-                    .iter()
-                    .filter_map(|t| {
-                        let id = j_str_any(t, "id")?;
-                        let aid = j_objs(t.get("albums"))
-                            .first()
-                            .and_then(|a| j_str_any(a, "id"));
-                        Some(match aid {
-                            Some(a) => format!("{id}:{a}"),
-                            None => id,
-                        })
-                    })
-                    .collect();
-                self.wave_queues.write().insert(sid.clone(), q_ids);
-                let session = WaveSession {
-                    id: sid.clone(),
-                    station: station.to_string(),
-                    batch: j_str(&r, "batchId").map(str::to_string),
-                };
-                {
-                    let mut w = self.wave_of_track.write();
-                    for t in &tracks {
-                        w.insert(t.id.clone(), session.clone());
+                        let q_ids: Vec<String> = seq
+                            .iter()
+                            .filter_map(|t| {
+                                let id = j_str_any(t, "id")?;
+                                let aid = j_objs(t.get("albums"))
+                                    .first()
+                                    .and_then(|a| j_str_any(a, "id"));
+                                Some(match aid {
+                                    Some(a) => format!("{id}:{a}"),
+                                    None => id,
+                                })
+                            })
+                            .collect();
+                        {
+                            let mut wq = self.wave_queues.write();
+                            if wq.len() >= 32 && !wq.contains_key(&sid) {
+                                if let Some(first_k) = wq.keys().next().cloned() {
+                                    wq.remove(&first_k);
+                                }
+                            }
+                            wq.insert(sid.clone(), q_ids);
+                        }
+                        let prev_batch = self
+                            .active_wave
+                            .read()
+                            .as_ref()
+                            .filter(|s| s.id == sid)
+                            .and_then(|s| s.batch.clone());
+                        let session = WaveSession {
+                            id: sid.clone(),
+                            station: station.to_string(),
+                            batch: j_str(&r, "batchId")
+                                .map(str::to_string)
+                                .or(prev_batch),
+                            legacy: false,
+                        };
+                        *self.active_wave.write() = Some(session.clone());
+                        self.remember_wave_tracks(&session, &tracks);
+                        if fresh {
+                            self.wave_feedback(&session, "radioStarted", None, None)
+                                .await;
+                        }
+                        return Ok(RadioUpdate {
+                            cursor: Some(sid),
+                            tracks,
+                        });
                     }
                 }
-                if fresh {
-                    self.wave_feedback(&session, "radioStarted", None, None).await;
+                Err(e) => {
+                    if e.to_string().contains("токен устарел") {
+                        return Err(e);
+                    }
                 }
-                return Ok(RadioUpdate {
-                    cursor: Some(sid),
-                    tracks,
-                });
             }
         }
 
@@ -672,6 +871,27 @@ impl YandexService {
             .filter_map(|o| o.get("track"))
             .filter_map(|t| self.parse_track(t))
             .collect();
+        if !tracks.is_empty() {
+            let prev_batch = self
+                .active_wave
+                .read()
+                .as_ref()
+                .filter(|s| s.legacy && s.station == station)
+                .and_then(|s| s.batch.clone());
+            let session = WaveSession {
+                id: String::new(),
+                station: station.to_string(),
+                batch: j_str(&r, "batchId")
+                    .map(str::to_string)
+                    .or(prev_batch),
+                legacy: true,
+            };
+            *self.active_wave.write() = Some(session.clone());
+            self.remember_wave_tracks(&session, &tracks);
+            if fresh {
+                self.wave_feedback(&session, "radioStarted", None, None).await;
+            }
+        }
         let next_cur = tracks.last().map(|t| t.id.clone());
         Ok(RadioUpdate {
             cursor: next_cur,
@@ -681,7 +901,7 @@ impl YandexService {
 
     async fn validate_and_save_token(&self, raw: &str) -> anyhow::Result<LoginStep> {
         let mut tok = raw.trim().to_string();
-        if let Some(cap) = Regex::new(r"access_token=([^&\s#]+)").ok().and_then(|re| re.captures(&tok)) {
+        if let Some(cap) = ACCESS_TOKEN_RE.captures(&tok) {
             tok = cap[1].to_string();
         }
         tok = tok.trim_start_matches("OAuth ").trim().to_string();
@@ -698,10 +918,8 @@ impl YandexService {
         }
         let val: Value = resp.json().await?;
         let res = val.get("result").ok_or_else(|| anyhow::anyhow!("Токен не подошёл"))?;
-        self.has_plus.store(
-            res.get("plus").map(|p| j_bool(p, "hasPlus")).unwrap_or(false),
-            Ordering::Relaxed,
-        );
+        let plus = res.get("plus").map(|p| j_bool(p, "hasPlus")).unwrap_or(false);
+        self.has_plus.store(plus, Ordering::Relaxed);
         let acc = res.get("account").ok_or_else(|| anyhow::anyhow!("Нет аккаунта"))?;
         let uid = j_i64(acc, "uid")
             .map(|u| u.to_string())
@@ -713,6 +931,7 @@ impl YandexService {
         self.prefs.put_str("auth.token", tok);
         self.prefs.put_str("auth.uid", uid);
         self.prefs.put_str("auth.name", name);
+        self.prefs.put_bool("auth.plus", plus);
         Ok(LoginStep::Success)
     }
 }
@@ -743,26 +962,98 @@ impl MusicService for YandexService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти через браузер"),
-            web_url_hint: Some(OAUTH_URL.to_string()),
-            help_text: "Откроется окно входа. После авторизации аккаунт подключится автоматически.",
+            web_label: Some("Войти через Яндекс"),
+            uses_device_auth: true,
+            help_text: "Откройте ya.ru/device в вашем браузере (или отсканируйте QR) и введите код — вход выполнится автоматически без Chromium.",
             variants: vec![CredentialVariant {
                 id: "token",
                 label: "OAuth-токен",
                 fields: vec![CredentialField {
                     id: "token",
-                    label: "OAuth-токен или ссылка из браузера",
+                    label: "OAuth-токен или ссылка #access_token=...",
                     secure: true,
                 }],
             }],
         })
     }
 
-    fn start_web_login(&self) -> BoxFut<'_, anyhow::Result<Option<String>>> {
+    fn start_device_login(&self) -> BoxFut<'_, anyhow::Result<DeviceAuthPrompt>> {
         Box::pin(async move {
-            let token = crate::platform::chromium::login(OAUTH_URL, crate::platform::chromium::Capture::Yandex).await?;
-            self.validate_and_save_token(&token).await?;
-            Ok(None)
+            let resp = HTTP_STATELESS
+                .post("https://oauth.yandex.ru/device/code")
+                .form(&[("client_id", OAUTH_CLIENT_ID)])
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("Яндекс OAuth HTTP {}", resp.status().as_u16());
+            }
+            let val: Value = resp.json().await?;
+            let device_code = j_str(&val, "device_code")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Яндекс не выдал device_code"))?
+                .to_string();
+            let user_code = j_str(&val, "user_code")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Яндекс не выдал код входа"))?
+                .to_string();
+            let url = j_str(&val, "verification_url")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://ya.ru/device")
+                .to_string();
+            let interval = j_i64(&val, "interval").unwrap_or(5).clamp(3, 15) as u64;
+            let expires_in = j_i64(&val, "expires_in").unwrap_or(300).max(60);
+            let mut state = HashMap::new();
+            state.insert("device_code".into(), device_code);
+            Ok(DeviceAuthPrompt {
+                url,
+                user_code: Some(user_code),
+                show_qr: true,
+                hint: "Откройте ya.ru/device в браузере (или на телефоне по QR) и введите этот код — он скопирован в буфер.".into(),
+                open_label: "Открыть ya.ru/device".into(),
+                poll_interval_sec: interval,
+                expires_at: now_sec() + expires_in,
+                state,
+            })
+        })
+    }
+
+    fn poll_device_login(
+        &self,
+        state: &HashMap<String, String>,
+    ) -> BoxFut<'_, anyhow::Result<DeviceAuthPoll>> {
+        let code = state.get("device_code").cloned().unwrap_or_default();
+        Box::pin(async move {
+            if code.is_empty() {
+                return Ok(DeviceAuthPoll::Expired);
+            }
+            let resp = HTTP_STATELESS
+                .post("https://oauth.yandex.ru/token")
+                .form(&[
+                    ("grant_type", "device_code"),
+                    ("code", code.as_str()),
+                    ("client_id", OAUTH_CLIENT_ID),
+                    ("client_secret", OAUTH_CLIENT_SECRET),
+                ])
+                .send()
+                .await?;
+            let val: Value = resp.json().await?;
+            if let Some(tok) = j_str(&val, "access_token").filter(|s| !s.is_empty()) {
+                self.validate_and_save_token(tok).await?;
+                return Ok(DeviceAuthPoll::Success);
+            }
+            match j_str(&val, "error") {
+                Some("authorization_pending" | "slow_down") => Ok(DeviceAuthPoll::Pending {
+                    status: Some("Ожидаю подтверждения на ya.ru/device…".into()),
+                }),
+                Some("expired_token") => Ok(DeviceAuthPoll::Expired),
+                Some("access_denied") => anyhow::bail!("Вход отклонён в Яндексе"),
+                _ => anyhow::bail!(
+                    "Яндекс: {}",
+                    j_str(&val, "error_description")
+                        .or_else(|| j_str(&val, "error"))
+                        .unwrap_or("ошибка входа")
+                ),
+            }
         })
     }
 
@@ -781,7 +1072,12 @@ impl MusicService for YandexService {
         self.prefs.remove("auth.token");
         self.prefs.remove("auth.uid");
         self.prefs.remove("auth.name");
+        self.prefs.remove("auth.plus");
+        self.prefs.remove("wave.recent");
         self.has_plus.store(false, Ordering::Relaxed);
+        self.wave_queues.write().clear();
+        self.wave_of_track.write().clear();
+        *self.active_wave.write() = None;
         *self.liked_url.write() = None;
     }
 
@@ -791,17 +1087,21 @@ impl MusicService for YandexService {
                 if let Ok(r) = self.api_get("/account/status", &[]).await {
                     let plus = r.get("plus").map(|p| j_bool(p, "hasPlus")).unwrap_or(false);
                     self.has_plus.store(plus, Ordering::Relaxed);
+                    self.prefs.put_bool("auth.plus", plus);
                 }
             }
         })
     }
 
     fn root_nodes(&self) -> Vec<NodeItem> {
-        let mut out = vec![
-            NodeItem::root("ynd", "myWave", "Моя волна", NodeKind::Radio, NodeKind::Track, true, false),
+        let mut out = Vec::new();
+        if self.is_logged() {
+            out.push(NodeItem::root("ynd", "myWave", "Моя волна", NodeKind::Radio, NodeKind::Track, true, false));
+        }
+        out.extend([
             NodeItem::root("ynd", "chart", "Чарт", NodeKind::Directory, NodeKind::Track, false, false),
             NodeItem::root("ynd", "newReleases", "Новые релизы", NodeKind::Directory, NodeKind::Album, false, false),
-        ];
+        ]);
         if self.is_logged() {
             out.extend([
                 NodeItem::root("ynd", "myTracks", "Мне нравится", NodeKind::Directory, NodeKind::Track, false, false),
@@ -915,8 +1215,20 @@ impl MusicService for YandexService {
                 if ids.is_empty() {
                     return Ok(Vec::new());
                 }
-                let al = self.api_get("/albums", &[("album-ids", ids.join(","))]).await?;
-                return Ok(j_objs(Some(&al)).into_iter().filter_map(|o| self.parse_album(o)).collect());
+                let mut albums = Vec::new();
+                for chunk in ids.chunks(100) {
+                    if let Ok(al) = self
+                        .api_get("/albums", &[("album-ids", chunk.join(","))])
+                        .await
+                    {
+                        albums.extend(
+                            j_objs(Some(&al))
+                                .into_iter()
+                                .filter_map(|o| self.parse_album(o)),
+                        );
+                    }
+                }
+                return Ok(albums);
             }
             if rest == "myTracks" {
                 return Ok(self.get_liked_tracks().await?.into_iter().map(NodeItem::from_track).collect());
@@ -1106,6 +1418,15 @@ impl MusicService for YandexService {
                 service_id: "ynd".into(),
                 path: format!("ynd/station-artist_{}", node.id),
             });
+        } else if node.kind == NodeKind::Album {
+            if let Some((aid, aname)) = node.cursor.as_deref().and_then(|c| c.split_once('|')) {
+                out.push(NamedPath {
+                    name: aname.to_string(),
+                    kind: NodeKind::Artist,
+                    service_id: "ynd".into(),
+                    path: format!("ynd/artist-{aid}"),
+                });
+            }
         }
         out
     }
@@ -1179,6 +1500,7 @@ impl MusicService for YandexService {
     }
 
     fn set_like(&self, track: &Track, like: bool) -> BoxFut<'_, anyhow::Result<()>> {
+        let track_id = track.id.clone();
         let tid = match &track.album_id {
             Some(a) => format!("{}:{a}", track.id),
             None => track.id.clone(),
@@ -1187,18 +1509,29 @@ impl MusicService for YandexService {
             let uid = self.uid().ok_or_else(|| anyhow::anyhow!("Нужен вход в Яндекс Музыку"))?;
             let action = if like { "add-multiple" } else { "remove" };
             let _ = self
-                .api_post_form(&format!("/users/{uid}/likes/tracks/{action}"), &[("track-ids", tid)])
+                .api_post_form(&format!("/users/{uid}/likes/tracks/{action}"), &[("track-ids", tid.clone())])
                 .await?;
+            let session = self.wave_of_track.read().get(&track_id).cloned();
+            if let Some(session) = session {
+                self.wave_feedback(
+                    &session,
+                    if like { "like" } else { "unlike" },
+                    Some(&tid),
+                    None,
+                )
+                .await;
+            }
             Ok(())
         })
     }
 
-    fn set_dislike(&self, track: &Track, on: bool) -> BoxFut<'_, anyhow::Result<()>> {
+    fn set_dislike(&self, track: &Track, on: bool, played_ms: Option<i64>) -> BoxFut<'_, anyhow::Result<()>> {
         let track_id = track.id.clone();
         let tid = match &track.album_id {
             Some(a) => format!("{}:{a}", track.id),
             None => track.id.clone(),
         };
+        let played_sec = played_ms.map(|ms| (ms.max(0) as f64) / 1000.0);
         Box::pin(async move {
             let uid = self.uid().ok_or_else(|| anyhow::anyhow!("Нужен вход в Яндекс Музыку"))?;
             let action = if on { "add-multiple" } else { "remove" };
@@ -1208,24 +1541,34 @@ impl MusicService for YandexService {
                     &[("track-ids", tid.clone())],
                 )
                 .await?;
-            // Отправляем сигнал dislike/undislike прямо в активную сессию «Моей волны», чтобы ротор сразу увёл рекомендации
-            let session = self.wave_of_track.read().get(&track_id).cloned();
-            if let Some(session) = session {
-                self.wave_feedback(
-                    &session,
-                    if on { "dislike" } else { "undislike" },
-                    Some(&tid),
-                    None,
-                )
-                .await;
-            }
+            // Отправляем сигнал dislike/undislike прямо в активную сессию «Моей волны» (или базовую станцию рекомендаций),
+            // чтобы ротор Яндекса сразу перестроил выдачу рекомендаций.
+            let session = self
+                .wave_of_track
+                .read()
+                .get(&track_id)
+                .cloned()
+                .or_else(|| self.active_wave.read().clone())
+                .unwrap_or_else(|| WaveSession {
+                    id: String::new(),
+                    station: "user:onyourwave".to_string(),
+                    batch: None,
+                    legacy: true,
+                });
+            self.wave_feedback(
+                &session,
+                if on { "dislike" } else { "undislike" },
+                Some(&tid),
+                played_sec,
+            )
+            .await;
+            let mut rec = self.recent_wave();
+            rec.retain(|x| x != &tid);
             if on {
-                let mut rec = self.recent_wave();
-                rec.retain(|x| x != &tid);
                 rec.insert(0, tid);
                 rec.truncate(60);
-                self.prefs.put_str("wave.recent", rec.join(","));
             }
+            self.prefs.put_str("wave.recent", rec.join(","));
             Ok(())
         })
     }
@@ -1269,7 +1612,7 @@ impl MusicService for YandexService {
             } else {
                 crate::audio::player::PLAYER.quality().max_kbps()
             };
-            if max_kbps >= 1000 {
+            if max_kbps >= 1000 && self.has_plus() {
                 if let Some(src) = self.file_info(&track).await {
                     return Ok(src);
                 }
@@ -1289,40 +1632,54 @@ impl MusicService for YandexService {
     fn get_lyrics(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<Lyrics>>> {
         let track = track.clone();
         Box::pin(async move {
-            let Some(kind) = track.extra.get("lyrics") else {
-                return Ok(None);
+            let formats: &[bool] = match track.extra.get("lyrics").map(|s| s.as_str()) {
+                Some("sync") => &[true],
+                Some("text") => &[false],
+                _ => &[true, false],
             };
-            let sync = kind == "sync";
-            let ts = now_sec().to_string();
-            let mut mac = Hmac::<Sha256>::new_from_slice(LYRICS_KEY.as_bytes())?;
-            mac.update(format!("{}{ts}", track.id).as_bytes());
-            let sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-            let r = self
-                .api_get(
-                    &format!("/tracks/{}/lyrics", track.id),
-                    &[
-                        ("format", if sync { "LRC" } else { "TEXT" }.into()),
-                        ("timeStamp", ts),
-                        ("sign", sign),
-                    ],
-                )
-                .await?;
-            let Some(url) = j_str(&r, "downloadUrl") else {
-                return Ok(None);
-            };
-            let resp = HTTP.get(url).send().await?;
-            if !resp.status().is_success() {
-                return Ok(None);
+            for &sync in formats {
+                let ts = now_sec().to_string();
+                let mut mac = Hmac::<Sha256>::new_from_slice(LYRICS_KEY.as_bytes())?;
+                mac.update(format!("{}{ts}", track.id).as_bytes());
+                let sign =
+                    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+                let Ok(r) = self
+                    .api_get(
+                        &format!("/tracks/{}/lyrics", track.id),
+                        &[
+                            ("format", if sync { "LRC" } else { "TEXT" }.into()),
+                            ("timeStamp", ts),
+                            ("sign", sign),
+                        ],
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Some(url) = j_str(&r, "downloadUrl") else {
+                    continue;
+                };
+                let Ok(resp) = HTTP_STATELESS.get(url).send().await else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let text = resp.text().await?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if sync {
+                    return Ok(Some(crate::lyrics::parse_lrc(
+                        &text,
+                        &track.artists_str(),
+                        &track.title,
+                    )));
+                } else {
+                    return Ok(Some(Lyrics::plain_only(text)));
+                }
             }
-            let text = resp.text().await?;
-            if text.trim().is_empty() {
-                return Ok(None);
-            }
-            if sync {
-                Ok(Some(crate::lyrics::parse_lrc(&text, &track.artists_str(), &track.title)))
-            } else {
-                Ok(Some(Lyrics::plain_only(text)))
-            }
+            Ok(None)
         })
     }
 

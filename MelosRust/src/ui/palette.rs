@@ -33,6 +33,7 @@ struct PaletteCmd {
 pub struct PaletteState {
     pub query: String,
     pub focus_next: bool,
+    selected: usize,
     cached_cmds: Vec<PaletteCmd>,
 }
 
@@ -41,6 +42,7 @@ impl PaletteState {
         Self {
             query: String::new(),
             focus_next: true,
+            selected: 0,
             cached_cmds: Vec::new(),
         }
     }
@@ -49,6 +51,7 @@ impl PaletteState {
     pub fn open(&mut self) {
         self.query.clear();
         self.focus_next = true;
+        self.selected = 0;
         self.cached_cmds = build_palette_cmds();
     }
 
@@ -88,6 +91,24 @@ impl PaletteState {
                 .take(12)
                 .collect()
         };
+
+        if shown.is_empty() {
+            self.selected = 0;
+        } else {
+            if self.selected >= shown.len() {
+                self.selected = shown.len() - 1;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                self.selected = (self.selected + 1) % shown.len();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                self.selected = if self.selected == 0 {
+                    shown.len() - 1
+                } else {
+                    self.selected - 1
+                };
+            }
+        }
 
         let box_w = (win_rect.width() - 32.0).min(560.0).max(280.0);
         let list_h = if shown.is_empty() {
@@ -132,6 +153,7 @@ impl PaletteState {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
 
                 let input_id = Id::new("cmd_palette_input");
+                let prev_q = self.query.clone();
                 let (resp, enter) = search_input(
                     &mut child,
                     p,
@@ -141,12 +163,15 @@ impl PaletteState {
                     "Команда, раздел или сервис",
                     38.0,
                 );
+                if self.query != prev_q {
+                    self.selected = 0;
+                }
                 if self.focus_next {
                     resp.request_focus();
                     self.focus_next = false;
                 }
                 if enter && !shown.is_empty() {
-                    run_idx = Some(0);
+                    run_idx = Some(self.selected.min(shown.len() - 1));
                 }
 
                 child.add_space(6.0);
@@ -168,7 +193,7 @@ impl PaletteState {
                                 Sense::click(),
                             );
                             let r_resp = r_resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let hi = r_resp.hovered() || (idx == 0 && !words.is_empty());
+                            let hi = r_resp.hovered() || idx == self.selected;
                             if hi {
                                 ui.painter().rect_filled(
                                     r,

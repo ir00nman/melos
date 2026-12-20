@@ -178,6 +178,7 @@ impl StreamingBuffer {
                 anyhow::bail!("cancelled");
             }
             if now_ms() - start > 15_000 {
+                cancel.store(true, Ordering::Release);
                 anyhow::bail!("Таймаут загрузки потока");
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
@@ -238,6 +239,7 @@ impl StreamingBuffer {
                 anyhow::bail!("cancelled");
             }
             if now_ms() - start > 15_000 {
+                cancel.store(true, Ordering::Release);
                 anyhow::bail!("Таймаут HLS-потока");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -420,6 +422,111 @@ fn mpeg_ts_offset(seg: &[u8]) -> Option<usize> {
     }
 }
 
+fn strip_leading_id3(seg: &[u8]) -> &[u8] {
+    if seg.len() > 10 && &seg[..3] == b"ID3" {
+        let sz = ((seg[6] as usize & 0x7f) << 21)
+            | ((seg[7] as usize & 0x7f) << 14)
+            | ((seg[8] as usize & 0x7f) << 7)
+            | (seg[9] as usize & 0x7f);
+        let end = 10usize.saturating_add(sz);
+        if end < seg.len() {
+            return &seg[end..];
+        }
+    }
+    seg
+}
+
+fn parse_hls_iv(line: &str) -> Option<[u8; 16]> {
+    let lower = line.to_ascii_lowercase();
+    let pos = lower.find("iv=0x")?;
+    let h = &line[pos + 5..];
+    let end = h.find(',').unwrap_or(h.len());
+    let hex_str = h[..end].trim();
+    // RFC 8216: IV=0x... может быть короче 32 hex-символов — дополняем нулями слева до 16 байт
+    if hex_str.is_empty() || hex_str.len() > 32 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let padded = format!("{hex_str:0>32}");
+    let decoded = hex::decode(padded).ok()?;
+    if decoded.len() == 16 {
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&decoded);
+        Some(iv)
+    } else {
+        None
+    }
+}
+
+fn pick_hls_master_uri(playlist_text: &str) -> Option<String> {
+    let lines: Vec<&str> = playlist_text.lines().map(str::trim).collect();
+    // Собираем все аудио-дорожки #EXT-X-MEDIA:TYPE=AUDIO с (group_id, default, uri)
+    let mut audio_tracks: Vec<(Option<String>, bool, String)> = Vec::new();
+    for &line in &lines {
+        if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            if let Some(uri) = hls_quoted_attr(line, "URI") {
+                let gid = hls_quoted_attr(line, "GROUP-ID").map(str::to_string);
+                let is_def = line.contains("DEFAULT=YES");
+                audio_tracks.push((gid, is_def, uri.to_string()));
+            }
+        }
+    }
+    // 1. Выбираем #EXT-X-STREAM-INF с максимальным BANDWIDTH; если он ссылается на AUDIO="<group>",
+    // берём соответствующую аудиодорожку из этой группы (а не слепо первую DEFAULT=YES с низким битрейтом)
+    if playlist_text.contains("#EXT-X-STREAM-INF") {
+        let mut best_bw: u64 = 0;
+        let mut best_uri: Option<String> = None;
+        let mut best_audio_group: Option<String> = None;
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].starts_with("#EXT-X-STREAM-INF:") {
+                let bw = lines[i]
+                    .find("BANDWIDTH=")
+                    .and_then(|pos| {
+                        let s = &lines[i][pos + 10..];
+                        let end = s.find(',').unwrap_or(s.len());
+                        s[..end].trim().parse::<u64>().ok()
+                    })
+                    .unwrap_or(0);
+                let audio_grp = hls_quoted_attr(lines[i], "AUDIO").map(str::to_string);
+                let mut j = i + 1;
+                while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
+                    j += 1;
+                }
+                if j < lines.len() && (best_uri.is_none() || bw >= best_bw) {
+                    best_bw = bw;
+                    best_uri = Some(lines[j].to_string());
+                    best_audio_group = audio_grp;
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(ref grp) = best_audio_group {
+            if let Some((_, _, u)) = audio_tracks
+                .iter()
+                .find(|(g, def, _)| g.as_deref() == Some(grp.as_str()) && *def)
+                .or_else(|| {
+                    audio_tracks
+                        .iter()
+                        .find(|(g, _, _)| g.as_deref() == Some(grp.as_str()))
+                })
+            {
+                return Some(u.clone());
+            }
+        }
+        if best_uri.is_some() {
+            return best_uri;
+        }
+    }
+    // 2. Фолбэк: одиночный #EXT-X-MEDIA:TYPE=AUDIO без STREAM-INF
+    audio_tracks
+        .iter()
+        .find(|(_, def, _)| *def)
+        .or_else(|| audio_tracks.first())
+        .map(|(_, _, u)| u.clone())
+}
+
 /// Pure-Rust HLS (.m3u8) fetcher: master audio/bandwidth selection, AES-128 CBC, fMP4 `#EXT-X-MAP`,
 /// `#EXT-X-BYTERANGE`, и точный MPEG-TS audio PID demuxer.
 async fn download_hls_segments(
@@ -434,50 +541,7 @@ async fn download_hls_segments(
     let mut base_url = base.clone();
 
     if playlist_text.contains("#EXT-X-STREAM-INF") || playlist_text.contains("#EXT-X-MEDIA:") {
-        let lines: Vec<&str> = playlist_text.lines().map(str::trim).collect();
-        // 1. Сначала ищем выделенную аудиодорожку (#EXT-X-MEDIA:TYPE=AUDIO,...,URI="...")
-        let mut chosen_uri: Option<String> = None;
-        for &line in &lines {
-            if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
-                if let Some(uri) = hls_quoted_attr(line, "URI") {
-                    if line.contains("DEFAULT=YES") || chosen_uri.is_none() {
-                        chosen_uri = Some(uri.to_string());
-                        if line.contains("DEFAULT=YES") {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // 2. Иначе выбираем вариант #EXT-X-STREAM-INF с максимальным BANDWIDTH
-        if chosen_uri.is_none() && playlist_text.contains("#EXT-X-STREAM-INF") {
-            let mut best_bw: u64 = 0;
-            let mut i = 0;
-            while i < lines.len() {
-                if lines[i].starts_with("#EXT-X-STREAM-INF:") {
-                    let bw = lines[i]
-                        .find("BANDWIDTH=")
-                        .and_then(|pos| {
-                            let s = &lines[i][pos + 10..];
-                            let end = s.find(',').unwrap_or(s.len());
-                            s[..end].trim().parse::<u64>().ok()
-                        })
-                        .unwrap_or(0);
-                    let mut j = i + 1;
-                    while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
-                        j += 1;
-                    }
-                    if j < lines.len() && (chosen_uri.is_none() || bw >= best_bw) {
-                        best_bw = bw;
-                        chosen_uri = Some(lines[j].to_string());
-                    }
-                    i = j + 1;
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        if let Some(sub) = chosen_uri {
+        if let Some(sub) = pick_hls_master_uri(&playlist_text) {
             let sub_url = base_url.join(&sub)?;
             let sr = hls_get_retry(sub_url.as_str(), user_agent, None, "HLS variant").await?;
             playlist_text = sr.text().await?;
@@ -488,8 +552,10 @@ async fn download_hls_segments(
     let mut key_bytes: Option<[u8; 16]> = None;
     let mut explicit_iv: Option<[u8; 16]> = None;
     let mut media_seq: u64 = 0;
+    let mut seg_idx: usize = 0;
     let mut pending_byterange: Option<(u64, u64)> = None;
     let mut last_br_end: u64 = 0;
+    let mut last_map_key: Option<(String, Option<(u64, u64)>)> = None;
 
     for line in playlist_text.lines().map(str::trim) {
         if cancel.load(Ordering::Relaxed) {
@@ -503,17 +569,21 @@ async fn download_hls_segments(
                 last_br_end = off.saturating_add(len);
             }
         } else if line.starts_with("#EXT-X-MAP:") {
-            // fMP4 init-сегмент (SoundCloud AAC HLS / YTM HLS)
+            // fMP4 init-сегмент (SoundCloud AAC HLS / YTM HLS): не дублируем одинаковый init в середине потока
             if let Some(uri) = hls_quoted_attr(line, "URI") {
                 let init_url = base_url.join(uri)?;
                 let br = hls_quoted_attr(line, "BYTERANGE")
                     .and_then(|s| parse_hls_byterange(s, 0));
-                let ir = hls_get_retry(init_url.as_str(), user_agent, br, "HLS init").await?;
-                let init_bytes = ir.bytes().await?;
-                if init_bytes.is_empty() {
-                    anyhow::bail!("HLS empty init segment");
+                let map_key = (init_url.to_string(), br);
+                if last_map_key.as_ref() != Some(&map_key) {
+                    let ir = hls_get_retry(init_url.as_str(), user_agent, br, "HLS init").await?;
+                    let init_bytes = ir.bytes().await?;
+                    if init_bytes.is_empty() {
+                        anyhow::bail!("HLS empty init segment");
+                    }
+                    out.lock().extend_from_slice(&init_bytes);
+                    last_map_key = Some(map_key);
                 }
-                out.lock().extend_from_slice(&init_bytes);
             }
         } else if line.starts_with("#EXT-X-KEY:") {
             if line.contains("METHOD=NONE") {
@@ -531,19 +601,7 @@ async fn download_hls_segments(
                     k.copy_from_slice(&kb);
                     key_bytes = Some(k);
                 }
-                let lower = line.to_ascii_lowercase();
-                explicit_iv = lower.find("iv=0x").and_then(|pos| {
-                    let h = &line[pos + 5..];
-                    let end = h.find(',').unwrap_or(h.len());
-                    let decoded = hex::decode(h[..end].trim()).ok()?;
-                    if decoded.len() == 16 {
-                        let mut iv = [0u8; 16];
-                        iv.copy_from_slice(&decoded);
-                        Some(iv)
-                    } else {
-                        None
-                    }
-                });
+                explicit_iv = parse_hls_iv(line);
             }
         } else if !line.is_empty() && !line.starts_with('#') {
             let seg_url = base_url.join(line)?;
@@ -563,11 +621,14 @@ async fn download_hls_segments(
                 seg.truncate(n);
             }
             media_seq += 1;
-            let audio = if let Some(ts_off) = mpeg_ts_offset(&seg) {
+            let audio: Vec<u8> = if let Some(ts_off) = mpeg_ts_offset(&seg) {
                 extract_ts_audio(&seg[ts_off..])
+            } else if seg_idx > 0 {
+                strip_leading_id3(&seg).to_vec()
             } else {
                 seg
             };
+            seg_idx += 1;
             if !audio.is_empty() {
                 out.lock().extend_from_slice(&audio);
             }
@@ -631,6 +692,7 @@ fn extract_ts_audio(ts: &[u8]) -> Vec<u8> {
 // ── Single Deck (Decoder + Resampler + EQ + Limiter + Analyzer -> RingBuf) ──
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct AudioBackendInfo {
     pub is_vlc: bool,
     pub name: String,
@@ -662,8 +724,9 @@ struct DeckShared {
     cancel: Arc<AtomicBool>,
     seek_req_ms: AtomicI64, // -1 = none
     flush_rb: AtomicBool,
-    gain_bits: AtomicU32,   // linear gain 0.0..2.0 (replaygain * crossfade)
-    smooth_gain_bits: AtomicU32, // callback-only smoothed gain
+    replay_gain_bits: AtomicU32, // linear replaygain 0.25..2.0 (до Limiter в Symphonia)
+    fade_gain_bits: AtomicU32,   // linear crossfade 0.0..1.0 (в cpal callback)
+    smooth_gain_bits: AtomicU32, // callback-only smoothed fade gain
     last_l_bits: AtomicU32,      // callback-only de-click hold sample L
     last_r_bits: AtomicU32,      // callback-only de-click hold sample R
     eq_params: Mutex<(u64, EqParams)>,
@@ -692,7 +755,8 @@ impl DeckShared {
             cancel: Arc::new(AtomicBool::new(false)),
             seek_req_ms: AtomicI64::new(-1),
             flush_rb: AtomicBool::new(false),
-            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            replay_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            fade_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             smooth_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             last_l_bits: AtomicU32::new(0.0f32.to_bits()),
             last_r_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -777,16 +841,28 @@ impl DeckShared {
         (track_us / 1000).max(0)
     }
 
-    fn set_gain(&self, g: f32) {
-        self.gain_bits.store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    fn set_replay_gain(&self, g: f32) {
+        self.replay_gain_bits
+            .store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
     }
-    fn set_initial_gain(&self, g: f32) {
-        let bits = g.clamp(0.0, 2.0).to_bits();
-        self.gain_bits.store(bits, Ordering::Relaxed);
+    fn replay_gain(&self) -> f32 {
+        f32::from_bits(self.replay_gain_bits.load(Ordering::Relaxed))
+    }
+    fn set_fade_gain(&self, g: f32) {
+        self.fade_gain_bits
+            .store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    fn fade_gain(&self) -> f32 {
+        f32::from_bits(self.fade_gain_bits.load(Ordering::Relaxed))
+    }
+    fn set_initial_gains(&self, rg: f32, fade: f32) {
+        self.set_replay_gain(rg);
+        let bits = fade.clamp(0.0, 1.0).to_bits();
+        self.fade_gain_bits.store(bits, Ordering::Relaxed);
         self.smooth_gain_bits.store(bits, Ordering::Relaxed);
     }
-    fn gain(&self) -> f32 {
-        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    fn vlc_gain(&self) -> f32 {
+        (self.replay_gain() * self.fade_gain()).clamp(0.0, 2.0)
     }
 }
 
@@ -825,25 +901,36 @@ impl DeckHandle {
         self.shared.length_ms.load(Ordering::Relaxed)
     }
     pub fn set_paused(&self, p: bool) {
-        self.shared.paused.store(p, Ordering::Relaxed);
-        if p && self.shared.feed_analyzer.load(Ordering::Relaxed) {
-            ANALYZER.flush();
-        }
-        let mut st = self.shared.status.lock();
-        if p && *st == DeckStatus::Playing {
-            *st = DeckStatus::Paused;
-        } else if !p && *st == DeckStatus::Paused {
-            *st = DeckStatus::Playing;
-            let now_u = mono_us();
-            self.shared.clock_resume(now_u);
-            self.shared.vlc_time_at_us.store(now_u, Ordering::Relaxed);
+        if p {
+            self.shared.paused.store(true, Ordering::Release);
+            if self.shared.feed_analyzer.load(Ordering::Relaxed) {
+                ANALYZER.flush();
+            }
+            let mut st = self.shared.status.lock();
+            if *st == DeckStatus::Playing {
+                *st = DeckStatus::Paused;
+            }
+        } else {
+            // Сначала обновляем seqlock часов, и только потом снимаем paused — исключаем гонку двух писателей с cpal callback
+            let mut st = self.shared.status.lock();
+            if *st == DeckStatus::Paused {
+                *st = DeckStatus::Playing;
+                let now_u = mono_us();
+                self.shared.clock_resume(now_u);
+                self.shared.vlc_time_at_us.store(now_u, Ordering::Relaxed);
+            }
+            drop(st);
+            self.shared.paused.store(false, Ordering::Release);
         }
     }
     pub fn seek(&self, ms: i64) {
         self.shared.seek_req_ms.store(ms.max(0), Ordering::Release);
     }
-    pub fn set_gain(&self, linear_gain: f32) {
-        self.shared.set_gain(linear_gain);
+    pub fn set_replay_gain(&self, replay_gain: f32) {
+        self.shared.set_replay_gain(replay_gain);
+    }
+    pub fn set_fade_gain(&self, fade: f32) {
+        self.shared.set_fade_gain(fade);
     }
     pub fn set_eq(&self, eq: EqParams) {
         let mut g = self.shared.eq_params.lock();
@@ -871,22 +958,12 @@ impl DeckHandle {
     }
 }
 
-/// Dual-deck pure-Rust audio mixer & CoreAudio/WASAPI output stream.
-pub struct AudioMixer {
-    out_rate: u32,
-    out_channels: usize,
-    _stream: Option<cpal::Stream>,
-    active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
-}
-
-// cpal::Stream is !Send on some targets, so we own it in a dedicated audio host thread or wrap safely.
-// Actually let's run the cpal stream inside a lightweight background thread so `AudioMixer` is cleanly Send+Sync!
 pub struct AudioEngine {
     use_vlc: bool,
     silent: bool,
     out_rate: Arc<AtomicU32>,
     active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
-    ready: Arc<AtomicBool>,
+    deck_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     selected_device: Arc<Mutex<Option<String>>>,
     device_epoch: Arc<AtomicU64>,
 }
@@ -933,7 +1010,7 @@ fn build_cpal_stream(
                     if d.shared.flush_rb.swap(false, Ordering::AcqRel) {
                         while cons.try_pop().is_some() {}
                     }
-                    if d.shared.paused.load(Ordering::Relaxed) {
+                    if d.shared.paused.load(Ordering::Acquire) {
                         if !silent {
                             let mut cur_gain = f32::from_bits(d.shared.smooth_gain_bits.load(Ordering::Relaxed));
                             let mut ll = f32::from_bits(d.shared.last_l_bits.load(Ordering::Relaxed));
@@ -942,7 +1019,7 @@ fn build_cpal_stream(
                                 for f in 0..frames {
                                     ll *= 0.96;
                                     lr *= 0.96;
-                                    cur_gain += (d.shared.gain() - cur_gain) * 0.008;
+                                    cur_gain += (d.shared.fade_gain() - cur_gain) * 0.008;
                                     if channels >= 2 {
                                         out[f * channels] += ll * cur_gain;
                                         out[f * channels + 1] += lr * cur_gain;
@@ -952,14 +1029,19 @@ fn build_cpal_stream(
                                 }
                                 if ll.abs() <= 1e-5 { ll = 0.0; }
                                 if lr.abs() <= 1e-5 { lr = 0.0; }
-                                d.shared.smooth_gain_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
                                 d.shared.last_l_bits.store(ll.to_bits(), Ordering::Relaxed);
                                 d.shared.last_r_bits.store(lr.to_bits(), Ordering::Relaxed);
+                            }
+                            // После затухания на паузе обнуляем smooth_gain для плавного входа без щелчка при снятии с паузы
+                            if ll == 0.0 && lr == 0.0 {
+                                d.shared.smooth_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                            } else {
+                                d.shared.smooth_gain_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
                             }
                         }
                         continue;
                     }
-                    let target_gain = d.shared.gain();
+                    let target_gain = d.shared.fade_gain();
                     let mut cur_gain = f32::from_bits(d.shared.smooth_gain_bits.load(Ordering::Relaxed));
                     let mut last_l = f32::from_bits(d.shared.last_l_bits.load(Ordering::Relaxed));
                     let mut last_r = f32::from_bits(d.shared.last_r_bits.load(Ordering::Relaxed));
@@ -1041,7 +1123,7 @@ fn build_cpal_stream(
         }
         cpal::SampleFormat::I16 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::new();
+            let mut scratch = Vec::<f32>::with_capacity(4096);
             device.build_output_stream(
                 &config,
                 move |data: &mut [i16], info| {
@@ -1057,7 +1139,7 @@ fn build_cpal_stream(
         }
         cpal::SampleFormat::I32 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::new();
+            let mut scratch = Vec::<f32>::with_capacity(4096);
             device.build_output_stream(
                 &config,
                 move |data: &mut [i32], info| {
@@ -1073,7 +1155,7 @@ fn build_cpal_stream(
         }
         cpal::SampleFormat::U16 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::new();
+            let mut scratch = Vec::<f32>::with_capacity(4096);
             device.build_output_stream(
                 &config,
                 move |data: &mut [u16], info| {
@@ -1200,7 +1282,6 @@ impl AudioEngine {
     pub fn new() -> Arc<Self> {
         let active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>> = Arc::new(Mutex::new(Vec::new()));
         let out_rate = Arc::new(AtomicU32::new(44100));
-        let ready = Arc::new(AtomicBool::new(false));
         let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
         let saved_dev = crate::core::SETTINGS
             .string("audio.device")
@@ -1209,13 +1290,12 @@ impl AudioEngine {
         let selected_device = Arc::new(Mutex::new(saved_dev));
         let device_epoch = Arc::new(AtomicU64::new(0));
         if vlc::available() {
-            ready.store(true, Ordering::Release);
             return Arc::new(Self {
                 use_vlc: true,
                 silent,
                 out_rate,
                 active_decks,
-                ready,
+                deck_threads: Mutex::new(Vec::new()),
                 selected_device,
                 device_epoch,
             });
@@ -1225,7 +1305,6 @@ impl AudioEngine {
         let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
         let decks_cb = active_decks.clone();
         let rate_cb = out_rate.clone();
-        let ready_cb = ready.clone();
         let sel_dev_cb = selected_device.clone();
         let dev_epoch_cb = device_epoch.clone();
 
@@ -1323,11 +1402,12 @@ impl AudioEngine {
                             rate_cb.store(rate, Ordering::Release);
                             ANALYZER.set_sample_rate(rate);
                             let playing = stream.play().is_ok();
-                            ready_cb.store(playing, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
                                 let _ = ch.send(playing.then_some(rate));
                             }
                             if playing {
+                                let opened_dev_name = _device.name().ok();
+                                let mut poll_ticks: u32 = 0;
                                 while !stream_lost.load(Ordering::Acquire) {
                                     if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
                                         break;
@@ -1336,6 +1416,7 @@ impl AudioEngine {
                                     if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
                                         break;
                                     }
+                                    poll_ticks = poll_ticks.wrapping_add(1);
                                     // WASAPI can keep playing through the old endpoint (or stale format)
                                     // after Windows switches to/from Bluetooth headphones or changes profile.
                                     #[cfg(target_os = "windows")]
@@ -1363,9 +1444,18 @@ impl AudioEngine {
                                             break;
                                         }
                                     }
+                                    // На macOS / Linux переоткрываем поток при переключении системного устройства (например AirPods/USB-ЦАП)
+                                    #[cfg(not(target_os = "windows"))]
+                                    if pinned_name.is_none() && poll_ticks % 10 == 0 {
+                                        let cur_def = host
+                                            .default_output_device()
+                                            .and_then(|d| d.name().ok());
+                                        if cur_def.is_some() && cur_def != opened_dev_name {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
-                            ready_cb.store(false, Ordering::Release);
                             drop(stream);
                             let switched = dev_epoch_cb.load(Ordering::Acquire) != cur_epoch;
                             std::thread::sleep(std::time::Duration::from_millis(if switched {
@@ -1375,7 +1465,6 @@ impl AudioEngine {
                             }));
                         }
                         None => {
-                            ready_cb.store(false, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
                                 let _ = ch.send(None);
                             }
@@ -1392,7 +1481,7 @@ impl AudioEngine {
             silent,
             out_rate,
             active_decks,
-            ready,
+            deck_threads: Mutex::new(Vec::new()),
             selected_device,
             device_epoch,
         })
@@ -1479,12 +1568,11 @@ impl AudioEngine {
             .as_deref()
             .and_then(vlc::parse_device_id)
             .map(|(m, _)| m);
-        let next_mod = norm
-            .as_deref()
-            .and_then(vlc::parse_device_id)
-            .map(|(m, _)| m);
-        // Смена модуля VLC (например pulse ↔ alsa или возврат на автовыбор) требует переоткрытия aout
-        prev_mod != next_mod || norm.is_none()
+        let next_parsed = norm.as_deref().and_then(vlc::parse_device_id);
+        let next_mod = next_parsed.map(|(m, _)| m);
+        let next_empty_dev = next_parsed.is_some_and(|(_, d)| d.is_empty());
+        // Смена модуля VLC (pulse ↔ alsa), выбор модуля без dev_id (`vlc:jack:`) или возврат на автовыбор требует переоткрытия aout
+        prev_mod != next_mod || next_empty_dev || norm.is_none()
     }
 
     pub fn backend_info(&self) -> AudioBackendInfo {
@@ -1526,10 +1614,6 @@ impl AudioEngine {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
-    }
-
     pub fn is_vlc(&self) -> bool {
         self.use_vlc
     }
@@ -1542,7 +1626,8 @@ impl AudioEngine {
         is_hls: bool,
         user_agent: Option<String>,
         start_ms: i64,
-        gain: f32,
+        replay_gain: f32,
+        fade_gain: f32,
         eq: EqParams,
         feed_analyzer: bool,
     ) -> Arc<DeckHandle> {
@@ -1551,7 +1636,7 @@ impl AudioEngine {
         let rb = HeapRb::<f32>::new((init_rate as usize) * 2); // >=1.0 s capacity даже при смене устройства на 96 кГц
         let (mut prod, cons) = rb.split();
         let shared = DeckShared::new(feed_analyzer, start_ms);
-        shared.set_initial_gain(gain);
+        shared.set_initial_gains(replay_gain, fade_gain);
         *shared.eq_params.lock() = (1, eq);
         *shared.status.lock() = DeckStatus::Opening;
 
@@ -1567,7 +1652,7 @@ impl AudioEngine {
         let sel_dev = self.selected_device.clone();
         let dev_epoch = self.device_epoch.clone();
         let handle_weak = Arc::downgrade(&handle);
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("melos-decode".into())
             .spawn(move || {
                 let res = if use_vlc {
@@ -1612,10 +1697,36 @@ impl AudioEngine {
                 if let Some(h) = handle_weak.upgrade() {
                     decks_ref.lock().retain(|x| !Arc::ptr_eq(x, &h));
                 }
-            })
-            .ok();
+            });
+        match spawn_res {
+            Ok(jh) => {
+                let mut threads = self.deck_threads.lock();
+                threads.retain(|t| !t.is_finished());
+                threads.push(jh);
+            }
+            Err(e) => {
+                *handle.shared.last_error.lock() = Some(format!("Не удалось запустить поток декодирования: {e}"));
+                handle.shared.errored.store(true, Ordering::Release);
+                *handle.shared.status.lock() = DeckStatus::Error;
+                self.active_decks.lock().retain(|x| !Arc::ptr_eq(x, &handle));
+            }
+        }
 
         handle
+    }
+
+    pub fn shutdown(&self) {
+        self.stop_all_decks();
+        let threads: Vec<_> = std::mem::take(&mut *self.deck_threads.lock());
+        let deadline = Instant::now() + std::time::Duration::from_millis(400);
+        for jh in threads {
+            while !jh.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if jh.is_finished() {
+                let _ = jh.join();
+            }
+        }
     }
 
     pub fn remove_deck(&self, deck: &Arc<DeckHandle>) {
@@ -1876,7 +1987,10 @@ fn run_decoder(
                     return Ok(());
                 }
                 let raw = std::mem::take(&mut *buf_data.lock());
-                if !buf_failed.load(Ordering::Acquire) && !raw.is_empty() {
+                if buf_done.load(Ordering::Acquire)
+                    && !buf_failed.load(Ordering::Acquire)
+                    && !raw.is_empty()
+                {
                     let mss2 = MediaSourceStream::new(
                         Box::new(std::io::Cursor::new(raw)),
                         Default::default(),
@@ -1903,7 +2017,7 @@ fn run_decoder(
         .clone();
     let track_id = track.id;
     let time_base = track.codec_params.time_base;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(44100);
+    let src_rate = track.codec_params.sample_rate.unwrap_or(44100).max(1);
     if let Some(n_frames) = track.codec_params.n_frames {
         let len_ms = (n_frames as f64 / src_rate as f64 * 1000.0) as i64;
         shared.length_ms.store(len_ms, Ordering::Relaxed);
@@ -1933,6 +2047,7 @@ fn run_decoder(
     let mut sample_buf_spec: Option<symphonia::core::audio::SignalSpec> = None;
     let mut resampled: Vec<f32> = Vec::with_capacity(8192);
     let mut resampler = StereoResampler::new();
+    let mut cur_rg = shared.replay_gain();
 
     shared.ever_played.store(true, Ordering::Release);
     if !shared.paused.load(Ordering::Relaxed) {
@@ -2072,6 +2187,19 @@ fn run_decoder(
             }
         }
         eq.process(&mut resampled);
+        // ReplayGain применяем до brickwall-лимитера, чтобы усиление > 0 дБ не клиппировало выход
+        let target_rg = shared.replay_gain();
+        if (cur_rg - 1.0).abs() > 1e-4 || (target_rg - 1.0).abs() > 1e-4 {
+            let frames_n = resampled.len() / 2;
+            for i in 0..frames_n {
+                cur_rg += (target_rg - cur_rg) * 0.008;
+                resampled[i * 2] *= cur_rg;
+                resampled[i * 2 + 1] *= cur_rg;
+            }
+            if (cur_rg - target_rg).abs() < 1e-4 {
+                cur_rg = target_rg;
+            }
+        }
         limiter.process(&mut resampled);
 
         // Push to lock-free ring buffer strictly in stereo pairs (even counts) so L/R never swap
@@ -2211,5 +2339,43 @@ mod tests {
             max_err = max_err.max(err_l).max(err_r);
         }
         assert!(max_err < 0.002, "max_err={max_err}");
+    }
+
+    #[test]
+    fn hls_iv_left_pads_short_hex_and_master_picks_highest_bandwidth_audio() {
+        // Короткий RFC 8216 IV (IV=0x1a) должен дополняться нулями слева до 16 байт
+        let iv = parse_hls_iv("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1a").unwrap();
+        let mut expected = [0u8; 16];
+        expected[15] = 0x1a;
+        assert_eq!(iv, expected);
+
+        let full_iv = parse_hls_iv(
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x00112233445566778899aabbccddeeff",
+        )
+        .unwrap();
+        assert_eq!(full_iv[0], 0x00);
+        assert_eq!(full_iv[15], 0xff);
+        assert!(parse_hls_iv("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0xzz").is_none());
+
+        // Master playlist с двумя аудиогруппами: DEFAULT=YES на низком битрейте не должен забивать высокий битрейт
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a-low\",NAME=\"Low\",DEFAULT=YES,URI=\"audio_64k.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a-high\",NAME=\"High\",DEFAULT=NO,URI=\"audio_256k.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=64000,AUDIO=\"a-low\"
+stream_low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256000,AUDIO=\"a-high\"
+stream_high.m3u8
+";
+        assert_eq!(
+            pick_hls_master_uri(master).as_deref(),
+            Some("audio_256k.m3u8")
+        );
+
+        // Снятие ID3-заголовка в начале промежуточных сегментов
+        let mut raw = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1];
+        assert_eq!(strip_leading_id3(&raw), &[0xff, 0xf1]);
+        raw[0] = b'X';
+        assert_eq!(strip_leading_id3(&raw).len(), raw.len());
     }
 }

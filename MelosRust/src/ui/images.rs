@@ -60,7 +60,7 @@ impl ImageCache {
                 let existed = self.palettes.insert(url.clone(), pal).is_some();
                 if !existed {
                     self.palette_lru.push_back(url);
-                    while self.palette_lru.len() > 128 {
+                    while self.palette_lru.len() > 256 {
                         if let Some(old) = self.palette_lru.pop_front() {
                             self.palettes.remove(&old);
                         }
@@ -209,6 +209,9 @@ async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
                 return Some(b);
             }
         }
+    }
+    if crate::core::NetStatus::is_offline() {
+        return None;
     }
     let resp = HTTP
         .get(url)

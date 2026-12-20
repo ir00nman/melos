@@ -651,6 +651,15 @@ class YtmMurglar(
         postApi(if (like) "like/like" else "like/removelike", body)
     }
 
+    suspend fun dislikeTrack(videoId: String, on: Boolean) {
+        if (!loginResolver.isLogged) return
+        val body = buildJsonObject {
+            put("context", webContext())
+            putJsonObject("target") { put("videoId", videoId) }
+        }
+        postApi(if (on) "like/dislike" else "like/removelike", body)
+    }
+
     override fun hasLyrics(track: FTrack): Boolean = true
 
     override suspend fun getLyrics(track: FTrack): Lyrics {

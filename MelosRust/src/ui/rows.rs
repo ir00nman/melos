@@ -9,24 +9,25 @@ use crate::search::norm;
 use crate::services::SERVICES;
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::images::ImageCache;
-use crate::ui::kit::{icon_btn, is_likes_node, paint_bars, paint_cover, text_trunc_highlighted};
+use crate::ui::kit::{icon_btn, is_likes_node, paint_bars, paint_cover, secondary_btn, text_trunc_highlighted};
 use crate::ui::state::{
     post_ui, smart_open_artist, smart_open_track_in_album, split_artists, PulseState, Screen,
     UiCmd, PINS,
 };
 use crate::ui::theme::{
-    fmt_ms, font_medium, font_semibold, service_name_in, tracks_count, with_alpha, Look, Palette,
-    FS_BODY, FS_SM, R_BTN, R_MD, R_SM,
+    fmt_ms, font_medium, font_semibold, lerp_c, service_name_in, tracks_count, with_alpha, Look,
+    Palette, FS_BODY, FS_SM, R_BTN, R_LG, R_MD, R_SM,
 };
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, Sense, Ui,
-    Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Pos2, Rect, Sense,
+    Shadow, Stroke, Ui, Vec2,
 };
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 
-// Антидребезг случайного двойного клика по строке трека.
-static LAST_ROW_PLAY_MS: AtomicI64 = AtomicI64::new(0);
+// Антидребезг случайного двойного клика по одной и той же строке трека.
+static LAST_ROW_PLAY: Lazy<Mutex<(i64, String)>> = Lazy::new(|| Mutex::new((0, String::new())));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
@@ -224,7 +225,15 @@ pub fn sort_pill(
             return changed;
         }
         let pop_w = 186.0f32.max(rect.width());
-        let pos = Pos2::new((rect.right() - pop_w).max(8.0), rect.bottom() + 4.0);
+        let pop_h = SortKey::ALL.len() as f32 * 30.0 + 16.0;
+        let screen_r = ui.ctx().screen_rect();
+        let below_y = rect.bottom() + 4.0;
+        let pos_y = if below_y + pop_h <= screen_r.bottom() - 8.0 {
+            below_y
+        } else {
+            (rect.top() - pop_h - 4.0).max(screen_r.top() + 8.0)
+        };
+        let pos = Pos2::new((rect.right() - pop_w).max(8.0), pos_y);
         let area = egui::Area::new(id.with("sort_pop"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -332,6 +341,372 @@ pub fn save_to_device(tracks: Vec<Track>) {
         let n = tracks.len();
         DOWNLOADS.download_many(tracks, Some(dir));
         toast_short(format!("Сохраняю {} в {name}", tracks_count(n)));
+    }
+}
+
+/// Всегда открывает диалог выбора папки (можно создать новую папку под плейлист) и скачивает выбранные треки туда,
+/// не перезаписывая основную папку загрузок в настройках.
+pub fn save_playlist_to_folder(tracks: Vec<Track>) -> bool {
+    if tracks.is_empty() {
+        return false;
+    }
+    let start_dir = crate::download::Downloads::folder();
+    if let Some(dir) = crate::platform::pick_folder(&start_dir) {
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("папку")
+            .to_string();
+        let n = tracks.len();
+        DOWNLOADS.download_many_to_custom_folder(tracks, dir);
+        toast_short(format!("Сохраняю {} в «{name}»", tracks_count(n)));
+        true
+    } else {
+        false
+    }
+}
+
+// ── Файловое выделение треков (рамка перетаскиванием + Shift/Cmd-довыделение отдельными пачками) ──
+
+struct MarqueeDrag {
+    start: Pos2,
+    current: Pos2,
+    additive: bool,
+    base_selected: Vec<Track>,
+}
+
+#[derive(Default)]
+struct TrackSelection {
+    selected: Vec<Track>,
+    selected_ids: HashSet<String>,
+    frame_rows: Vec<(Rect, Track)>,
+    drag_candidate: Option<(Pos2, bool)>,
+    marquee: Option<MarqueeDrag>,
+    just_finished_marquee: bool,
+    bar_rect: Option<Rect>,
+}
+
+impl TrackSelection {
+    fn rebuild_ids(&mut self) {
+        self.selected_ids.clear();
+        for t in &self.selected {
+            self.selected_ids.insert(t.media_id.clone());
+        }
+    }
+
+    fn toggle(&mut self, track: &Track) {
+        if self.selected_ids.contains(&track.media_id) {
+            self.selected.retain(|t| t.media_id != track.media_id);
+            self.selected_ids.remove(&track.media_id);
+        } else {
+            self.selected_ids.insert(track.media_id.clone());
+            self.selected.push(track.clone());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.selected.clear();
+        self.selected_ids.clear();
+        self.drag_candidate = None;
+        self.marquee = None;
+        self.bar_rect = None;
+    }
+
+    fn apply_marquee(&mut self, rect: Rect) {
+        let Some(ref m) = self.marquee else { return };
+        let mut next: Vec<Track> = if m.additive {
+            m.base_selected.clone()
+        } else {
+            Vec::new()
+        };
+        let mut seen: HashSet<String> = next.iter().map(|t| t.media_id.clone()).collect();
+        for (row_r, tr) in &self.frame_rows {
+            if row_r.intersects(rect) && seen.insert(tr.media_id.clone()) {
+                next.push(tr.clone());
+            }
+        }
+        self.selected = next;
+        self.rebuild_ids();
+    }
+
+    fn select_all_visible(&mut self) {
+        let mut seen: HashSet<String> = self.selected_ids.clone();
+        for (_, tr) in &self.frame_rows {
+            if seen.insert(tr.media_id.clone()) {
+                self.selected.push(tr.clone());
+            }
+        }
+        self.rebuild_ids();
+    }
+}
+
+static TRACK_SELECTION: Lazy<Mutex<TrackSelection>> =
+    Lazy::new(|| Mutex::new(TrackSelection::default()));
+
+pub fn begin_selection_frame() {
+    let mut s = TRACK_SELECTION.lock();
+    s.frame_rows.clear();
+    // Сохраняем s.bar_rect прошлого кадра для корректного hit-test кликов по плавающей панели!
+    if s.marquee.is_none() {
+        s.just_finished_marquee = false;
+    }
+}
+
+pub fn selection_count() -> usize {
+    TRACK_SELECTION.lock().selected.len()
+}
+
+pub fn selected_tracks() -> Vec<Track> {
+    TRACK_SELECTION.lock().selected.clone()
+}
+
+pub fn clear_selection() {
+    TRACK_SELECTION.lock().clear();
+}
+
+pub fn has_visible_rows() -> bool {
+    !TRACK_SELECTION.lock().frame_rows.is_empty()
+}
+
+pub fn select_all_visible() {
+    TRACK_SELECTION.lock().select_all_visible();
+}
+
+/// Обрабатывает рамку выделения (drag-marquee) и рисует компактную панель действий при наличии выделенных треков.
+pub fn finish_selection_frame(
+    ctx: &egui::Context,
+    stage_rect: Rect,
+    p: &Palette,
+    atlas: &mut IconAtlas,
+    allow_marquee: bool,
+    show_bar: bool,
+) {
+    let (primary_pressed, primary_down, primary_released, ptr_pos, mods, dragged_id, ctx_menu_open) =
+        ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.modifiers,
+                ctx.dragged_id(),
+                ctx.is_context_menu_open(),
+            )
+        });
+    let additive_mod = mods.shift || mods.command || mods.ctrl;
+
+    let mut active_marquee_rect: Option<Rect> = None;
+    {
+        let mut s = TRACK_SELECTION.lock();
+        if !allow_marquee {
+            s.drag_candidate = None;
+            s.marquee = None;
+        } else {
+            // Запускаем потенциальную рамку при нажатии в области Stage (если не тащим Grip-ручку, слайдер или меню)
+            if primary_pressed && dragged_id.is_none() && !ctx_menu_open {
+                if let Some(pos) = ptr_pos {
+                    let on_bar = s.bar_rect.map_or(false, |b| b.contains(pos));
+                    if stage_rect.contains(pos) && !on_bar && !s.frame_rows.is_empty() {
+                        s.drag_candidate = Some((pos, additive_mod));
+                    }
+                }
+            }
+
+            if primary_down {
+                if let Some(pos) = ptr_pos {
+                    let clamped = pos.clamp(stage_rect.min, stage_rect.max);
+                    if s.marquee.is_none() {
+                        if let Some((start, additive)) = s.drag_candidate {
+                            if dragged_id.is_some() {
+                                s.drag_candidate = None;
+                            } else if start.distance(clamped) > 8.0 {
+                                let base = if additive {
+                                    s.selected.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                s.marquee = Some(MarqueeDrag {
+                                    start,
+                                    current: clamped,
+                                    additive,
+                                    base_selected: base,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ref mut m) = s.marquee {
+                        m.current = clamped;
+                        let mr = Rect::from_two_pos(m.start, m.current);
+                        active_marquee_rect = Some(mr);
+                    }
+                    if let Some(mr) = active_marquee_rect {
+                        s.apply_marquee(mr);
+                    }
+                }
+            }
+
+            if primary_released || !primary_down {
+                if s.marquee.is_some() {
+                    s.marquee = None;
+                    s.just_finished_marquee = true;
+                } else if primary_released && !additive_mod && !s.selected.is_empty() {
+                    if let (Some((start, _)), Some(pos)) = (s.drag_candidate, ptr_pos) {
+                        let on_bar = s.bar_rect.map_or(false, |b| b.contains(pos));
+                        let on_row = s.frame_rows.iter().any(|(r, _)| r.contains(pos));
+                        if start.distance(pos) <= 8.0 && stage_rect.contains(pos) && !on_bar && !on_row {
+                            s.clear();
+                        }
+                    }
+                }
+                s.drag_candidate = None;
+            }
+        }
+    }
+
+    // Полупрозрачная рамка выделения поверх Stage (как в Finder на macOS)
+    if let Some(mr) = active_marquee_rect {
+        egui::Area::new(Id::new("track_marquee_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(mr.min)
+            .show(ctx, |ui| {
+                let r = Rect::from_min_size(mr.min, mr.size());
+                ui.painter().rect(
+                    r,
+                    CornerRadius::same(4),
+                    with_alpha(p.acc, if p.dark { 0.14 } else { 0.12 }),
+                    Stroke::new(1.0_f32, with_alpha(p.acc, 0.75)),
+                    egui::StrokeKind::Inside,
+                );
+            });
+    }
+
+    // Плавающая компактная панель действий внизу Stage, пока есть выделенные треки
+    let sel_count = selection_count();
+    if show_bar && sel_count > 0 {
+        let bar_h = 44.0_f32;
+        let max_w = (stage_rect.width() - 28.0).clamp(280.0, 560.0);
+        let save_lbl = "Сохранить в папку…";
+        let queue_lbl = "В очередь";
+        let count_lbl = format!("Выбрано: {}", tracks_count(sel_count));
+        let bar_pos = Pos2::new(
+            stage_rect.center().x - max_w * 0.5,
+            (stage_rect.bottom() - bar_h - 14.0).max(stage_rect.top() + 8.0),
+        );
+        let mut do_save = false;
+        let mut do_queue = false;
+        let mut do_clear = false;
+
+        let area_resp = egui::Area::new(Id::new("track_selection_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar_pos)
+            .show(ctx, |ui| {
+                let shadow = Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if p.dark { 130 } else { 38 }),
+                };
+                egui::Frame::NONE
+                    .fill(with_alpha(p.card2, 1.0))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(p.txt, 0.10)))
+                    .shadow(shadow)
+                    .corner_radius(CornerRadius::same(R_LG as u8))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(max_w - 24.0);
+                        ui.set_max_width(max_w - 24.0);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(&count_lbl)
+                                    .font(FontId::new(FS_BODY, font_semibold()))
+                                    .color(p.txt),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if icon_btn(
+                                    ui,
+                                    p,
+                                    atlas,
+                                    Ic::X,
+                                    32.0,
+                                    14.5,
+                                    false,
+                                    None,
+                                    false,
+                                    Some("Снять выделение (Esc)"),
+                                )
+                                .clicked()
+                                {
+                                    do_clear = true;
+                                }
+                                if secondary_btn(ui, p, atlas, queue_lbl, Some(Ic::Queue), false)
+                                    .clicked()
+                                {
+                                    do_queue = true;
+                                }
+                                // Компактная акцентная кнопка 32px «Сохранить в папку…»
+                                let font = FontId::new(FS_BODY, font_semibold());
+                                let g = ui
+                                    .painter()
+                                    .layout_no_wrap(save_lbl.to_string(), font.clone(), p.acc_ink);
+                                let sz = Vec2::new(g.size().x + 22.0 + 24.0, 32.0);
+                                let (br, bresp) = ui.allocate_exact_size(sz, Sense::click());
+                                let bresp = bresp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Ctrl+S / ⌘S — выбрать папку и скачать локальный плейлист");
+                                let bg = if bresp.hovered() {
+                                    let [r, g_c, b, _] = crate::ui::theme::to_straight_srgba(p.acc);
+                                    let lum = (0.299 * r as f32 + 0.587 * g_c as f32 + 0.114 * b as f32) / 255.0;
+                                    if lum > 0.72 {
+                                        lerp_c(p.acc, Color32::BLACK, 0.12)
+                                    } else {
+                                        lerp_c(p.acc, Color32::WHITE, 0.08)
+                                    }
+                                } else {
+                                    p.acc
+                                };
+                                ui.painter().rect_filled(br, CornerRadius::same(R_BTN as u8), bg);
+                                atlas.paint_icon(
+                                    ctx,
+                                    ui.painter(),
+                                    Pos2::new(br.left() + 19.5, br.center().y),
+                                    15.0,
+                                    Ic::Download,
+                                    p.acc_ink,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(br.left() + 34.0, br.center().y),
+                                    Align2::LEFT_CENTER,
+                                    save_lbl,
+                                    font,
+                                    p.acc_ink,
+                                );
+                                if bresp.clicked() {
+                                    do_save = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        TRACK_SELECTION.lock().bar_rect = Some(area_resp.response.rect);
+
+        if do_save {
+            let tracks = selected_tracks();
+            if save_playlist_to_folder(tracks) {
+                clear_selection();
+            }
+        } else if do_queue {
+            let tracks = selected_tracks();
+            PLAYER.enqueue(tracks);
+            clear_selection();
+        } else if do_clear {
+            clear_selection();
+        }
+    } else {
+        TRACK_SELECTION.lock().bar_rect = None;
     }
 }
 
@@ -452,6 +827,18 @@ fn track_row_inner(
     }
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
+    let (is_selected, marquee_busy, sel_count) = {
+        let mut s = TRACK_SELECTION.lock();
+        if !dense {
+            s.frame_rows.push((rect, track.clone()));
+        }
+        (
+            s.selected_ids.contains(&track.media_id),
+            s.marquee.is_some() || s.just_finished_marquee,
+            s.selected.len(),
+        )
+    };
+
     let current = PLAYER.current();
     let is_cur = current.as_ref().map(|c| c.media_id.as_str()) == Some(track.media_id.as_str());
     let playing = PLAYER.status() == DeckStatus::Playing;
@@ -465,7 +852,9 @@ fn track_row_inner(
         .unwrap_or(false);
     let hovered = resp.hovered() || ptr_in;
 
-    let bg = if is_cur {
+    let bg = if is_selected {
+        with_alpha(p.acc, if p.dark { 0.18 } else { 0.15 })
+    } else if is_cur {
         with_alpha(p.acc, 0.11)
     } else if hovered {
         with_alpha(p.txt, 0.05)
@@ -475,6 +864,20 @@ fn track_row_inner(
     if bg.a() > 0 {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(R_MD as u8), bg);
+    }
+    if is_selected {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(R_MD as u8),
+            Stroke::new(1.0_f32, with_alpha(p.acc, 0.52)),
+            egui::StrokeKind::Inside,
+        );
+        let strip = Rect::from_center_size(
+            Pos2::new(rect.left() + 2.5, rect.center().y),
+            Vec2::new(3.0, (rect.height() - 18.0).max(16.0)),
+        );
+        ui.painter()
+            .rect_filled(strip, CornerRadius::same(2), p.acc);
     }
 
     let cy = rect.center().y;
@@ -791,18 +1194,41 @@ fn track_row_inner(
         text_w,
     );
 
-    if resp.clicked() && !consumed_click {
-        let now = now_ms();
-        let prev = LAST_ROW_PLAY_MS.load(Ordering::Relaxed);
-        if now - prev >= 400 {
-            LAST_ROW_PLAY_MS.store(now, Ordering::Relaxed);
-            action.play = true;
-            post_ui(UiCmd::BrainAbsorb);
+    if resp.clicked() && !consumed_click && !marquee_busy {
+        let mods = ui.input(|i| i.modifiers);
+        if mods.shift || mods.command || mods.ctrl {
+            TRACK_SELECTION.lock().toggle(track);
+        } else {
+            let now = now_ms();
+            let mut last = LAST_ROW_PLAY.lock();
+            if last.1 != track.media_id || now - last.0 >= 400 {
+                *last = (now, track.media_id.clone());
+                drop(last);
+                action.play = true;
+                post_ui(UiCmd::BrainAbsorb);
+            }
         }
     }
 
     // Контекстное меню трека (related_paths вычисляем лениво — только когда меню реально открыто)
     resp.context_menu(|ui| {
+        if sel_count > 0 {
+            if ui
+                .button(format!("Сохранить выбранные ({sel_count}) в папку…"))
+                .clicked()
+            {
+                let tracks = selected_tracks();
+                if save_playlist_to_folder(tracks) {
+                    clear_selection();
+                }
+                ui.close_menu();
+            }
+            if ui.button("Снять выделение").clicked() {
+                clear_selection();
+                ui.close_menu();
+            }
+            ui.separator();
+        }
         let rels = SERVICES
             .by_id(&track.service_id)
             .map(|s| s.related_paths(&NodeItem::from_track(track.clone())))
@@ -1078,11 +1504,105 @@ pub fn node_card(
         if ui.button(if pinned { "Открепить" } else { "Закрепить" }).clicked() {
             let now = PINS.toggle(node);
             if now {
-                toast_short("Закреплено на Главной");
+                toast_short("Закреплено в быстром поиске (⌘K)");
             }
             ui.close_menu();
         }
     });
 
     clicked
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn mk(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            service_id: "ynd".into(),
+            media_id: format!("ynd_{id}"),
+            node_path: format!("ynd/track-{id}"),
+            title: format!("Song {id}"),
+            subtitle: None,
+            artist_ids: vec![],
+            artist_names: vec!["Artist".into()],
+            duration_ms: 180_000,
+            sources: vec![],
+            album_id: None,
+            album_name: None,
+            small_cover_url: None,
+            big_cover_url: None,
+            service_url: None,
+            genre: None,
+            explicit: false,
+            index_in_album: None,
+            year: None,
+            gain_db: None,
+            peak: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn marquee_and_shift_select_disjoint_batches_without_middle_items() {
+        let mut sel = TrackSelection::default();
+        for i in 0..8 {
+            let r = Rect::from_min_size(Pos2::new(0.0, i as f32 * 54.0), Vec2::new(400.0, 54.0));
+            sel.frame_rows.push((r, mk(&i.to_string())));
+        }
+
+        // 1) Первая пачка рамкой: треки 0..=1
+        sel.marquee = Some(MarqueeDrag {
+            start: Pos2::new(10.0, 10.0),
+            current: Pos2::new(200.0, 80.0),
+            additive: false,
+            base_selected: Vec::new(),
+        });
+        sel.apply_marquee(Rect::from_two_pos(Pos2::new(10.0, 10.0), Pos2::new(200.0, 80.0)));
+        let ids1: Vec<&str> = sel.selected.iter().map(|t| t.media_id.as_str()).collect();
+        assert_eq!(ids1, vec!["ynd_0", "ynd_1"]);
+
+        // 2) Вторая отдельная пачка с Shift (additive = true): треки 5..=6 (треки 2,3,4 НЕ берутся!)
+        let base = sel.selected.clone();
+        sel.marquee = Some(MarqueeDrag {
+            start: Pos2::new(10.0, 5.0 * 54.0 + 10.0),
+            current: Pos2::new(200.0, 6.0 * 54.0 + 20.0),
+            additive: true,
+            base_selected: base,
+        });
+        sel.apply_marquee(Rect::from_two_pos(
+            Pos2::new(10.0, 5.0 * 54.0 + 10.0),
+            Pos2::new(200.0, 6.0 * 54.0 + 20.0),
+        ));
+        let ids2: Vec<&str> = sel.selected.iter().map(|t| t.media_id.as_str()).collect();
+        assert_eq!(ids2, vec!["ynd_0", "ynd_1", "ynd_5", "ynd_6"]);
+
+        // 3) Shift+клик по отдельному треку #3 добавляет только #3 (не #2 и не #4), повторный снимает #3
+        sel.toggle(&mk("3"));
+        let ids3: Vec<&str> = sel.selected.iter().map(|t| t.media_id.as_str()).collect();
+        assert_eq!(ids3, vec!["ynd_0", "ynd_1", "ynd_5", "ynd_6", "ynd_3"]);
+        sel.toggle(&mk("3"));
+        let ids4: Vec<&str> = sel.selected.iter().map(|t| t.media_id.as_str()).collect();
+        assert_eq!(ids4, vec!["ynd_0", "ynd_1", "ynd_5", "ynd_6"]);
+    }
+
+    #[test]
+    fn begin_selection_frame_preserves_bar_rect_for_bar_clicks() {
+        let bar = Rect::from_min_size(Pos2::new(100.0, 500.0), Vec2::new(360.0, 44.0));
+        {
+            let mut s = TRACK_SELECTION.lock();
+            s.clear();
+            s.selected.push(mk("1"));
+            s.rebuild_ids();
+            s.bar_rect = Some(bar);
+        }
+        // В начале следующего кадра bar_rect должен сохраняться, чтобы клик по панели не сбрасывал выделение
+        begin_selection_frame();
+        assert_eq!(TRACK_SELECTION.lock().bar_rect, Some(bar));
+
+        // А при очистке выделения bar_rect сбрасывается
+        clear_selection();
+        assert_eq!(TRACK_SELECTION.lock().bar_rect, None);
+    }
 }

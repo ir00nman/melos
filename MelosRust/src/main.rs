@@ -151,6 +151,7 @@ struct MelosApp {
     last_cover_url: String,
     last_window_dark: Option<bool>,
     last_win_chrome: Option<(bool, [u8; 3], [u8; 3], [u8; 3])>,
+    last_style_key: Option<(bool, Color32, Color32, Color32, Color32)>,
     last_bg: Color32,
     last_compact: bool,
     last_win_size: Vec2,
@@ -168,6 +169,7 @@ impl MelosApp {
         let sidebar_collapsed = look.sidebar_collapsed;
 
         // Инициализация фоновых служб, сетевого монитора и аудио-наблюдателя
+        crate::library::STATS.record_launch();
         NetStatus::start_probe();
         SERVICES.init_background();
         PLAYER.start_background_watcher();
@@ -246,6 +248,7 @@ impl MelosApp {
             last_cover_url: String::new(),
             last_window_dark: None,
             last_win_chrome: None,
+            last_style_key: None,
             last_bg: initial_bg,
             last_compact: false,
             last_win_size: Vec2::new(1280.0, 820.0),
@@ -258,6 +261,10 @@ impl MelosApp {
     }
 
     fn process_ui_cmds(&mut self, p: &Palette) {
+        let brain_on = self.look.brain && self.look.motion;
+        if !self.look.brain {
+            self.brain.clear_transient();
+        }
         for cmd in drain_ui_cmds() {
             match cmd {
                 UiCmd::Go(screen) => self.nav.go(screen),
@@ -270,41 +277,57 @@ impl MelosApp {
                 }
                 UiCmd::BrainWave(s) => {
                     self.pulse.wave_pulse = self.pulse.wave_pulse.max(s);
-                    self.brain.wave(s);
+                    if brain_on {
+                        self.brain.wave(s);
+                    }
                 }
                 UiCmd::BrainSay(text) => {
-                    self.brain.say(text);
+                    if brain_on {
+                        self.brain.say(text);
+                    }
                 }
                 UiCmd::BrainHeart => {
                     self.pulse.heart_pulse = 1.0;
-                    self.brain.heart(p.acc);
+                    if brain_on {
+                        self.brain.heart(p.acc);
+                    }
                     if let Some(pos) = self.pulse.anchor_cover.or(self.last_pointer_pos) {
                         self.pulse.fire_burst(pos, p.acc, 1.0);
                     }
                 }
                 UiCmd::BrainAbsorb => {
                     self.pulse.absorb_pulse = 1.0;
-                    self.brain.absorb(self.look.motion);
+                    if brain_on {
+                        self.brain.absorb(self.look.motion);
+                    }
                 }
                 UiCmd::BrainFlash(c) => {
                     self.pulse.flash_color = c;
                     self.pulse.flash_alpha = 1.0;
-                    self.brain.flash_color(c, 900.0);
+                    if brain_on {
+                        self.brain.flash_color(c, 900.0);
+                    }
                     if let Some(pos) = self.last_pointer_pos {
                         self.pulse.fire_burst(pos, c, 0.9);
                     }
                 }
                 UiCmd::BrainShake => {
                     self.pulse.shake = 1.0;
-                    self.brain.shake_error(p.critical);
+                    if brain_on {
+                        self.brain.shake_error(p.critical);
+                    }
                 }
                 UiCmd::BrainTyped => {
                     self.pulse.typed_pulse = 1.0;
-                    self.brain.typed();
+                    if brain_on {
+                        self.brain.typed();
+                    }
                 }
                 UiCmd::BrainTick => {
                     self.pulse.tick_pulse = 1.0;
-                    self.brain.poke();
+                    if brain_on {
+                        self.brain.poke();
+                    }
                 }
             }
         }
@@ -325,6 +348,45 @@ impl MelosApp {
         if !text_focused && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F11)) {
             let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+            return;
+        }
+
+        // Ctrl+S / ⌘S — сохранить выделенные треки в выбранную папку (локальный плейлист)
+        if !compact
+            && !text_focused
+            && !self.nav.palette_open
+            && self.nav.sheet.is_none()
+            && crate::ui::rows::selection_count() > 0
+            && ctx.input_mut(|i| {
+                let m = i.modifiers;
+                (m.ctrl || m.command)
+                    && !m.alt
+                    && !m.shift
+                    && i.consume_key(m, Key::S)
+            })
+        {
+            let tracks = crate::ui::rows::selected_tracks();
+            if crate::ui::rows::save_playlist_to_folder(tracks) {
+                crate::ui::rows::clear_selection();
+            }
+            return;
+        }
+
+        // Ctrl+A / ⌘A — выделить все видимые треки на экране
+        if !compact
+            && !text_focused
+            && !self.nav.palette_open
+            && self.nav.sheet.is_none()
+            && crate::ui::rows::has_visible_rows()
+            && ctx.input_mut(|i| {
+                let m = i.modifiers;
+                (m.ctrl || m.command)
+                    && !m.alt
+                    && !m.shift
+                    && i.consume_key(m, Key::A)
+            })
+        {
+            crate::ui::rows::select_all_visible();
             return;
         }
 
@@ -457,7 +519,17 @@ impl MelosApp {
             } else if self.nav.side_drawer {
                 self.nav.side_drawer = false;
             } else if text_focused || self.last_text_focused {
-                self.nav.clear_filter_req = true;
+                if matches!(self.nav.current(), Screen::Settings) {
+                    ctx.memory_mut(|m| {
+                        if let Some(fid) = m.focused() {
+                            m.surrender_focus(fid);
+                        }
+                    });
+                } else {
+                    self.nav.clear_filter_req = true;
+                }
+            } else if crate::ui::rows::selection_count() > 0 {
+                crate::ui::rows::clear_selection();
             } else if self.imm.depth > 0.01 || self.imm.locked || self.imm.manual {
                 self.imm.wake(true);
             } else if self.nav.can_back() {
@@ -509,7 +581,7 @@ impl MelosApp {
         }
     }
 
-    fn handle_immersion_pointer(&mut self, ctx: &egui::Context, win_rect: Rect, compact: bool) -> bool {
+    fn handle_immersion_pointer(&mut self, ctx: &egui::Context, _win_rect: Rect, compact: bool) -> bool {
         if compact {
             return false;
         }
@@ -571,7 +643,7 @@ impl MelosApp {
         if tid != self.last_track_id {
             self.last_track_id = tid.clone();
             if let Some(ref t) = track {
-                if status != DeckStatus::Idle {
+                if status != DeckStatus::Idle && self.look.brain && self.look.motion {
                     self.brain.wave(0.9);
                     // В компактном режиме Brain (say_side = true) тоже показывает название трека
                     self.brain.say(t.full_title());
@@ -939,6 +1011,7 @@ impl eframe::App for MelosApp {
             .unwrap_or(true);
         let p = self.pal_anim.update(&self.look, system_dark, dt);
         self.last_bg = p.bg;
+        self.sheets.poll_login(ctx, &p, &mut self.nav, &mut self.look);
 
         let target_theme = if p.dark {
             egui::Theme::Dark
@@ -950,7 +1023,11 @@ impl eframe::App for MelosApp {
             self.last_window_dark = Some(p.dark);
             ctx.set_theme(target_theme);
         }
-        apply_egui_style(ctx, &p);
+        let style_key = (p.dark, p.bg, p.card2, p.txt, p.acc);
+        if self.last_style_key != Some(style_key) {
+            self.last_style_key = Some(style_key);
+            apply_egui_style(ctx, &p);
+        }
 
         let [br, bg_c, bb, _] = to_straight_srgba(p.bg);
         let [dr, dg, db, _] = to_straight_srgba(p.bd);
@@ -1004,7 +1081,7 @@ impl eframe::App for MelosApp {
         self.handle_shortcuts(ctx, compact, show_side_inline);
         let exit_click = self.handle_immersion_pointer(ctx, win_rect, compact);
 
-        // При смене экрана закрываем открытые меню сортировки и сбрасываем состояние поиска
+        // При смене экрана закрываем открытые меню сортировки, сбрасываем выделение и состояние поиска
         let screen_key = format!("{:?}", self.nav.current());
         if screen_key != self.last_screen_key {
             let was_search = self.last_screen_key.starts_with("Search");
@@ -1012,6 +1089,7 @@ impl eframe::App for MelosApp {
             if was_search && !is_search {
                 self.search.on_leave();
             }
+            crate::ui::rows::clear_selection();
             self.screens.close_open_sorts();
             self.screens.last_had_filter_input = false;
             self.last_screen_key = screen_key;
@@ -1321,6 +1399,7 @@ impl eframe::App for MelosApp {
                     );
                 }
 
+                crate::ui::rows::begin_selection_frame();
                 {
                     let cur_screen = self.nav.current().clone();
                     match cur_screen {
@@ -1430,6 +1509,27 @@ impl eframe::App for MelosApp {
                     }
                 }
 
+                // 5.5) Файловое выделение треков (рамка перетаскиванием + панель действий «Сохранить в папку…»)
+                let allow_marquee = !compact
+                    && !overlay_open
+                    && !on_home
+                    && !matches!(self.nav.current(), Screen::Settings)
+                    && chrome_alpha > 0.5
+                    && !ctx.wants_keyboard_input();
+                let show_sel_bar = !compact
+                    && !overlay_open
+                    && !on_home
+                    && !matches!(self.nav.current(), Screen::Settings)
+                    && chrome_alpha > 0.5;
+                crate::ui::rows::finish_selection_frame(
+                    ctx,
+                    stage_rect,
+                    &p,
+                    &mut self.atlas,
+                    allow_marquee,
+                    show_sel_bar,
+                );
+
                 // 6) Правая панель (Текст | Очередь) — inline на >= 920 px
                 if show_side_inline && chrome_alpha > 0.01 {
                     let side_rect = Rect::from_min_max(
@@ -1482,6 +1582,8 @@ impl eframe::App for MelosApp {
                         &self.lyrics,
                         dt,
                     );
+                } else {
+                    self.imm_fx.clear_inactive();
                 }
 
                 // На кадре клика выхода из иммерсивного перехватываем нажатие прозрачным слоем без исчезновения панелей
@@ -1545,7 +1647,9 @@ impl eframe::App for MelosApp {
                 }
 
                 // 11) Баннер обновления, тосты, волна палитры, щупальце смены трека и всплески
-                self.draw_update_offer(ctx, full, &p);
+                if !overlay_open {
+                    self.draw_update_offer(ctx, full, &p);
+                }
                 paint_toasts(ctx, &p);
                 self.imm_fx
                     .draw_palette_wave(ctx, full, &self.look, &self.pulse, &self.imm);
@@ -1595,6 +1699,7 @@ impl eframe::App for MelosApp {
             .snapshot()
             .iter()
             .any(|(_, s)| matches!(s, DownloadState::Running { .. }));
+        let brain_decorative = !on_home && !compact;
         let active_anim = status == DeckStatus::Playing
             || matches!(status, DeckStatus::Opening | DeckStatus::Buffering)
             || (self.imm.depth > 0.001 && self.imm.depth < 0.999)
@@ -1603,15 +1708,14 @@ impl eframe::App for MelosApp {
             || !self.pulse.ripples.is_empty()
             || dl_running
             || UPDATER.is_busy()
-            || self.brain.is_animating()
+            || (self.look.brain && self.look.motion && self.brain.is_animating(brain_decorative))
             || self.sidebar_anim.is_animating()
             || self.pal_anim.is_animating()
             || self.imm_fx.is_animating(&self.look)
             || self.side_panel.is_animating()
             || self.dot_cover.is_transitioning()
             || !active_toasts().is_empty();
-        let idle_brain =
-            self.look.motion && self.look.brain && (compact || on_home || chrome_alpha > 0.05);
+        let idle_brain = self.look.motion && self.look.brain && (compact || on_home);
         if !focused {
             // В фоне (под другими окнами) хватает ~20 FPS для прогресса/мини-плеера вместо 120 FPS
             if active_anim {
@@ -1641,8 +1745,10 @@ impl eframe::App for MelosApp {
             crate::core::SETTINGS.put_i64("win.w", w);
             crate::core::SETTINGS.put_i64("win.h", h);
         }
-        crate::platform::chromium::shutdown();
         PLAYER.shutdown();
+        crate::library::LIBRARY.flush();
+        crate::library::STATS.flush();
+        crate::download::DOWNLOAD_INDEX.flush();
         crate::core::SETTINGS.flush();
     }
 }

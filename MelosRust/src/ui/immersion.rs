@@ -113,25 +113,36 @@ impl ImmersionFxState {
         }
     }
 
-    pub fn is_wave_active(&self) -> bool {
-        self.wave_color.is_some()
+    pub fn clear_inactive(&mut self) {
+        for r in &mut self.rings {
+            r.active = false;
+        }
+        self.lyrics_was_visible = false;
+        self.lyrics_appear = 0.0;
+        self.lyrics_scroll_vel = 0.0;
+        self.last_lyrics_rects.clear();
     }
 
     pub fn is_animating(&self, look: &Look) -> bool {
+        let now = now_ms();
         let glow_target = if look.accent == Accent::Auto && !look.cover_palette.is_empty() {
             1.0
         } else {
             0.0
         };
-        let beat_wave = now_ms() - self.bd_beat_at < 950;
+        let beat_wave = now - self.bd_beat_at < 950;
         let lyrics_moving = self.lyrics_was_visible
             && ((self.lyrics_scroll - self.lyrics_scroll_target).abs() > 0.002
                 || self.lyrics_scroll_vel.abs() > 0.005
                 || self.lyrics_appear < 1.0);
+        let active_rings = self
+            .rings
+            .iter()
+            .any(|r| r.active && ((now - r.born) as f32 / 1000.0) < r.dur);
         self.wave_color.is_some()
             || (self.cover_glow_alpha - glow_target).abs() > 0.008
             || (look.motion && beat_wave)
-            || self.rings.iter().any(|r| r.active)
+            || active_rings
             || lyrics_moving
     }
 

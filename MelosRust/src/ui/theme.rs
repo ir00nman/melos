@@ -327,7 +327,7 @@ impl PaletteAnimator {
         let acc = from_rgb_f(self.cur_acc);
         let c2 = from_rgb_f(self.cur_c2);
         let c3 = from_rgb_f(self.cur_c3);
-        let ink = if luminance(acc) > 0.30 {
+        let ink = if luminance(acc) > 0.26 {
             Color32::from_rgb(0x0A, 0x0A, 0x0A)
         } else {
             Color32::WHITE

@@ -65,6 +65,10 @@ enum SearchUpdate {
         gen: u64,
         hits: Vec<LyricHit>,
     },
+    UrlDone {
+        gen: u64,
+        error: Option<String>,
+    },
 }
 
 pub struct SearchView {
@@ -83,9 +87,17 @@ pub struct SearchView {
     extra_tracks: Vec<Track>,
     lyric_hits: Vec<LyricHit>,
     lyric_loading: bool,
+    url_loading: bool,
+    url_error: Option<String>,
     missing_page1_fetched: bool,
     gen_counter: Arc<AtomicU64>,
     incoming: Arc<Mutex<Vec<SearchUpdate>>>,
+    vk_measure_rev: Arc<AtomicU64>,
+    cached_groups: Vec<MatchGroup>,
+    cached_groups_dirty: bool,
+    cached_groups_query: String,
+    cached_groups_ynd_plus: bool,
+    cached_groups_vk_rev: u64,
     copied_until: HashMap<String, i64>,
     focus_next: bool,
 }
@@ -108,9 +120,17 @@ impl SearchView {
             extra_tracks: Vec::new(),
             lyric_hits: Vec::new(),
             lyric_loading: false,
+            url_loading: false,
+            url_error: None,
             missing_page1_fetched: false,
             gen_counter: Arc::new(AtomicU64::new(1)),
             incoming: Arc::new(Mutex::new(Vec::new())),
+            vk_measure_rev: Arc::new(AtomicU64::new(0)),
+            cached_groups: Vec::new(),
+            cached_groups_dirty: true,
+            cached_groups_query: String::new(),
+            cached_groups_ynd_plus: false,
+            cached_groups_vk_rev: 0,
             copied_until: HashMap::new(),
             focus_next: true,
         }
@@ -229,22 +249,31 @@ impl SearchView {
                                 }
                             }
                         }
+                        self.cached_groups_dirty = true;
                     }
                 }
                 SearchUpdate::Refs { gen, refs } => {
                     if gen == cur_gen {
                         self.refs = refs;
+                        self.cached_groups_dirty = true;
                     }
                 }
                 SearchUpdate::ExtraTracks { gen, tracks } => {
                     if gen == cur_gen {
                         self.extra_tracks.extend(tracks);
+                        self.cached_groups_dirty = true;
                     }
                 }
                 SearchUpdate::Lyrics { gen, hits } => {
                     if gen == cur_gen {
                         self.lyric_hits = hits;
                         self.lyric_loading = false;
+                    }
+                }
+                SearchUpdate::UrlDone { gen, error } => {
+                    if gen == cur_gen {
+                        self.url_loading = false;
+                        self.url_error = error;
                     }
                 }
             }
@@ -271,6 +300,7 @@ impl SearchView {
         let path = sec.spec_node.path.clone();
         let is_vk_tracks = sec.service_id == "vk" && sec.content_kind == NodeKind::Track;
         let inc = self.incoming.clone();
+        let vk_rev = self.vk_measure_rev.clone();
         let ctx_c = ctx.clone();
 
         RUNTIME.spawn(async move {
@@ -285,6 +315,7 @@ impl SearchView {
                             .take(15)
                             .collect();
                         let ctx_m = ctx_c.clone();
+                        let vk_rev_m = vk_rev.clone();
                         RUNTIME.spawn(async move {
                             let sem = Arc::new(Semaphore::new(6));
                             for t in vk_tracks {
@@ -294,9 +325,11 @@ impl SearchView {
                                 };
                                 let vk_c = vk.clone();
                                 let ctx_t = ctx_m.clone();
+                                let vk_rev_t = vk_rev_m.clone();
                                 tokio::spawn(async move {
                                     let _p = permit;
                                     if vk_c.measure(&t).await.is_some() {
+                                        vk_rev_t.fetch_add(1, Ordering::Relaxed);
                                         ctx_t.request_repaint();
                                     }
                                 });
@@ -333,7 +366,11 @@ impl SearchView {
         self.refs.clear();
         self.extra_tracks.clear();
         self.lyric_hits.clear();
+        self.url_loading = false;
+        self.url_error = None;
         self.missing_page1_fetched = false;
+        self.cached_groups.clear();
+        self.cached_groups_dirty = true;
 
         // Вставленная ссылка (Яндекс, VK, YTM, SoundCloud) → открываем напрямую
         if q.starts_with("http") {
@@ -341,7 +378,10 @@ impl SearchView {
             if let Some(s) = services.into_iter().find(|s| s.can_handle_url(&q)) {
                 self.sections.clear();
                 self.lyric_loading = false;
+                self.url_loading = true;
                 let q_c = q.clone();
+                let inc = self.incoming.clone();
+                let ctx_c = ctx.clone();
                 RUNTIME.spawn(async move {
                     match s.get_node_from_url(&q_c).await {
                         Ok(node) => {
@@ -351,9 +391,18 @@ impl SearchView {
                             } else {
                                 open_node(node);
                             }
+                            inc.lock().push(SearchUpdate::UrlDone { gen, error: None });
                         }
-                        Err(e) => toast_error(format!("Ссылка: {e}")),
+                        Err(e) => {
+                            let msg = format!("Ссылка: {e}");
+                            toast_error(&msg);
+                            inc.lock().push(SearchUpdate::UrlDone {
+                                gen,
+                                error: Some(msg),
+                            });
+                        }
                     }
+                    ctx_c.request_repaint();
                 });
                 return;
             }
@@ -583,6 +632,7 @@ impl SearchView {
 
         ScrollArea::vertical()
             .id_salt("search_scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
@@ -610,8 +660,12 @@ impl SearchView {
                             self.focus_next = false;
                             nav.focus_filter_req = false;
                         }
-                        if nav.clear_filter_req && !self.query.is_empty() {
-                            self.query.clear();
+                        if nav.clear_filter_req {
+                            if !self.query.is_empty() {
+                                self.query.clear();
+                            } else {
+                                ui.memory_mut(|m| m.surrender_focus(input_id));
+                            }
                             nav.clear_filter_req = false;
                         }
                         if self.query != prev_q {
@@ -692,6 +746,25 @@ impl SearchView {
 
                         ui.add_space(12.0);
 
+                        if self.url_loading {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new("Открываю ссылку…")
+                                    .font(FontId::new(FS_BODY, font_medium()))
+                                    .color(p.muted),
+                            );
+                            return;
+                        }
+                        if let Some(ref err) = self.url_error {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::new(FS_BODY, font_medium()))
+                                    .color(p.critical),
+                            );
+                            return;
+                        }
+
                         if !ready {
                             if trimmed.chars().count() < 2 && searchable.is_empty() {
                                 ui.add_space(32.0);
@@ -724,16 +797,14 @@ impl SearchView {
                             if self.lyric_loading && self.lyric_hits.is_empty() {
                                 skeleton_rows(ui, p, 3);
                             }
-                            for hit in self.lyric_hits.iter().take(6) {
-                                draw_lyric_hit_row(ui, hit, &self.active_query, p, look, atlas);
+                            for (hi, hit) in self.lyric_hits.iter().take(6).enumerate() {
+                                draw_lyric_hit_row(ui, hi, hit, &self.active_query, p, look, atlas);
                             }
                             ui.add_space(12.0);
                         }
 
                         // 2) Объединённые треки в «Все» (TrackMatch: лучшее качество + бейджи площадок + оригинал)
                         if everywhere {
-                            let mut seen = HashSet::new();
-                            let mut raw_tracks: Vec<Track> = Vec::new();
                             let mut failed_track_secs: Vec<(usize, String, String)> = Vec::new();
                             for (si, sec) in self.sections.iter().enumerate() {
                                 if sec.content_kind == NodeKind::Track {
@@ -744,29 +815,47 @@ impl SearchView {
                                             e.clone(),
                                         ));
                                     }
-                                    for item in &sec.items {
-                                        if let Some(ref t) = item.track {
-                                            if seen.insert(t.media_id.clone()) {
-                                                raw_tracks.push(t.clone());
+                                }
+                            }
+                            let ynd_plus = SERVICES.yandex().has_plus();
+                            let vk_rev_now = self.vk_measure_rev.load(Ordering::Relaxed);
+                            if self.cached_groups_dirty
+                                || self.cached_groups_query != self.active_query
+                                || self.cached_groups_ynd_plus != ynd_plus
+                                || self.cached_groups_vk_rev != vk_rev_now
+                            {
+                                let mut seen = HashSet::new();
+                                let mut raw_tracks: Vec<Track> = Vec::new();
+                                for sec in &self.sections {
+                                    if sec.content_kind == NodeKind::Track {
+                                        for item in &sec.items {
+                                            if let Some(ref t) = item.track {
+                                                if seen.insert(t.media_id.clone()) {
+                                                    raw_tracks.push(t.clone());
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            for t in &self.extra_tracks {
-                                if seen.insert(t.media_id.clone()) {
-                                    raw_tracks.push(t.clone());
+                                for t in &self.extra_tracks {
+                                    if seen.insert(t.media_id.clone()) {
+                                        raw_tracks.push(t.clone());
+                                    }
                                 }
+                                let vk_svc = SERVICES.vk().clone();
+                                self.cached_groups = group_tracks(
+                                    &self.active_query,
+                                    &raw_tracks,
+                                    &self.refs,
+                                    ynd_plus,
+                                    &|id| vk_svc.measured_kbps(id),
+                                );
+                                self.cached_groups_dirty = false;
+                                self.cached_groups_query = self.active_query.clone();
+                                self.cached_groups_ynd_plus = ynd_plus;
+                                self.cached_groups_vk_rev = vk_rev_now;
                             }
-                            let ynd_plus = SERVICES.yandex().has_plus();
-                            let vk_svc = SERVICES.vk().clone();
-                            let groups: Vec<MatchGroup> = group_tracks(
-                                &self.active_query,
-                                &raw_tracks,
-                                &self.refs,
-                                ynd_plus,
-                                &|id| vk_svc.measured_kbps(id),
-                            );
+                            let groups = &self.cached_groups;
                             let loading_any = self
                                 .sections
                                 .iter()
@@ -1153,6 +1242,7 @@ fn draw_author_chip(
 
 fn draw_lyric_hit_row(
     ui: &mut Ui,
+    idx: usize,
     hit: &LyricHit,
     query: &str,
     p: &Palette,
@@ -1302,7 +1392,7 @@ fn draw_lyric_hit_row(
         let art_resp = ui
             .interact(
                 art_r,
-                ui.id().with(("lh_art", &hit.title, &hit.artist)),
+                ui.id().with(("lh_art", idx, &hit.title, &hit.artist)),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);

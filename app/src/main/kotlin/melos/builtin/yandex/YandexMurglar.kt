@@ -262,8 +262,9 @@ class YandexMurglar(
 
     // Учится волна только на отчётах плеера (начат, дослушан, пропущен) — без них она дни подряд крутит один и тот же набор.
     private val waveQueues = java.util.concurrent.ConcurrentHashMap<String, List<String>>()   // id сессии → последние треки «id:альбом»
-    private class WaveSession(val id: String, val station: String, @Volatile var batch: String?)
+    private class WaveSession(val id: String, val station: String, @Volatile var batch: String?, val legacy: Boolean = false)
     private val waveOfTrack = java.util.concurrent.ConcurrentHashMap<String, WaveSession>()   // трек волны → её сессия
+    @Volatile private var activeWave: WaveSession? = null
     private val K_RECENT = "wave.recent"                                                      // недавно сыгранное в волнах
 
     private fun recent(): List<String> = preferences.getString<String?>(K_RECENT, null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
@@ -288,13 +289,21 @@ class YandexMurglar(
             // на случай, если ротор всё же вернул только что сыгранное, — его в конец
             if (fresh) tracks = tracks.sortedBy { t -> if (heard.any { it.substringBefore(':') == t.id }) 1 else 0 }
             waveQueues[sid] = seq.mapNotNull { t -> t.str("id")?.let { id -> t["albums"].objects().firstOrNull()?.str("id")?.let { "$id:$it" } ?: id } }
-            val session = waveOfTrack.values.firstOrNull { it.id == sid } ?: WaveSession(sid, station, null)
+            val session = waveOfTrack.values.firstOrNull { it.id == sid && !it.legacy } ?: WaveSession(sid, station, null, false)
             session.batch = r.str("batchId") ?: session.batch
+            activeWave = session
             tracks.forEach { waveOfTrack[it.id] = session }
             if (fresh) feedback(session, "radioStarted")
             return tracks to sid
         }.onFailure { Log.w("Yandex", "волна $station: сессия не вышла (${it.message}), старый способ") }
-        val tracks = stationTracks(station, cursor?.takeIf { !waveQueues.containsKey(it) })
+        val r = api("/rotor/station/$station/tracks", mapOf("settings2" to "true", "queue" to cursor?.takeIf { !waveQueues.containsKey(it) }))
+        val tracks = r["sequence"].objects().mapNotNull { (it["track"] as? JsonObject)?.let(::track) }
+        if (tracks.isNotEmpty()) {
+            val session = WaveSession("", station, r.str("batchId"), legacy = true)
+            activeWave = session
+            tracks.forEach { waveOfTrack[it.id] = session }
+            if (cursor == null) feedback(session, "radioStarted")
+        }
         return tracks to tracks.lastOrNull()?.id
     }
 
@@ -313,17 +322,23 @@ class YandexMurglar(
 
     private suspend fun feedback(session: WaveSession, type: String, trackId: String? = null, playedSec: Double? = null) {
         runCatching {
-            val body = buildJsonObject {
-                put("event", buildJsonObject {
-                    put("type", type)
-                    put("timestamp", java.time.Instant.now().toString())
-                    put("from", "melos-radio-${session.station.replace(':', '-')}")
-                    trackId?.let { put("trackId", it) }
-                    playedSec?.let { put("totalPlayedSeconds", it) }
-                })
-                session.batch?.let { put("batchId", it) }
+            val ev = buildJsonObject {
+                put("type", type)
+                put("timestamp", java.time.Instant.now().toString())
+                put("from", "melos-radio-${session.station.replace(':', '-')}")
+                trackId?.let { put("trackId", it) }
+                playedSec?.let { put("totalPlayedSeconds", it) }
             }
-            network.postJson("$API/rotor/session/${session.id}/feedback", body.toString(), headers())
+            if (session.legacy || session.id.isEmpty()) {
+                val q = session.batch?.let { "?batch-id=$it" } ?: ""
+                network.postJson("$API/rotor/station/${session.station}/feedback$q", ev.toString(), headers())
+            } else {
+                val body = buildJsonObject {
+                    put("event", ev)
+                    session.batch?.let { put("batchId", it) }
+                }
+                network.postJson("$API/rotor/session/${session.id}/feedback", body.toString(), headers())
+            }
         }.onFailure { Log.w("Yandex", "волна: отчёт $type не ушёл (${it.message})") }
     }
 
@@ -336,10 +351,15 @@ class YandexMurglar(
         api("/users/${uid()}/likes/tracks/$action", mapOf("track-ids" to (albumId?.let { "$trackId:$it" } ?: trackId)), "POST")
     }
 
-    /** «Не нравится» в Яндексе: трек уходит из волн и рекомендаций (пропуск в идущей волне ротор получит как skip). */
-    suspend fun dislike(track: FTrack, on: Boolean) {
+    /** «Не нравится» в Яндексе: трек уходит из волн и рекомендаций + сразу отправляется сигнал в ротор. */
+    suspend fun dislike(track: FTrack, on: Boolean, playedMs: Long? = null) {
         val id = track.albumId?.let { "${track.id}:$it" } ?: track.id
         api("/users/${uid()}/dislikes/tracks/${if (on) "add-multiple" else "remove"}", mapOf("track-ids" to id), "POST")
+        val session = waveOfTrack[track.id] ?: activeWave ?: WaveSession("", "user:onyourwave", null, legacy = true)
+        feedback(session, if (on) "dislike" else "undislike", id, playedMs?.let { it.coerceAtLeast(0L) / 1000.0 })
+        if (on) {
+            preferences.setString(K_RECENT, (listOf(id) + recent().filter { it != id }).take(60).joinToString(","))
+        }
     }
 
     /** kind — albums или artists */

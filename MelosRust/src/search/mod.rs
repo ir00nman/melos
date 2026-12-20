@@ -29,6 +29,9 @@ pub async fn reference_lookup(query: &str) -> Vec<RefTrack> {
     if let Some(hit) = REF_CACHE.read().get(&q) {
         return hit.clone();
     }
+    if crate::core::NetStatus::is_offline() {
+        return Vec::new();
+    }
     let (dz, it) = tokio::join!(fetch_deezer(&q), fetch_itunes(&q));
     let mut out = dz;
     out.extend(it);
@@ -45,6 +48,7 @@ pub async fn reference_lookup(query: &str) -> Vec<RefTrack> {
 async fn fetch_deezer(q: &str) -> Vec<RefTrack> {
     let resp = match HTTP
         .get("https://api.deezer.com/search")
+        .timeout(std::time::Duration::from_secs(4))
         .query(&[("q", q), ("limit", "15")])
         .send()
         .await
@@ -90,6 +94,7 @@ async fn fetch_deezer(q: &str) -> Vec<RefTrack> {
 async fn fetch_itunes(q: &str) -> Vec<RefTrack> {
     let resp = match HTTP
         .get("https://itunes.apple.com/search")
+        .timeout(std::time::Duration::from_secs(4))
         .query(&[("term", q), ("entity", "song"), ("limit", "15")])
         .send()
         .await
@@ -136,6 +141,7 @@ async fn fetch_itunes(q: &str) -> Vec<RefTrack> {
 // ── LyricSearch (auto-search by lyric line via LRCLIB) ──
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct LyricHit {
     pub title: String,
     pub artist: String,
@@ -168,8 +174,12 @@ pub async fn lyric_search(query: &str, limit: usize) -> Vec<LyricHit> {
     if let Some(hit) = LYRIC_SEARCH_CACHE.read().get(&key) {
         return hit.iter().take(limit).cloned().collect();
     }
+    if crate::core::NetStatus::is_offline() {
+        return Vec::new();
+    }
     let resp = match HTTP
         .get("https://lrclib.net/api/search")
+        .timeout(std::time::Duration::from_secs(4))
         .header("User-Agent", "Melos/1.0 (https://github.com/melos)")
         .query(&[("q", q)])
         .send()
@@ -433,8 +443,11 @@ fn typo(x: &str, y: &str) -> bool {
 }
 
 fn same_artists(a: &HashSet<String>, b: &HashSet<String>) -> bool {
-    if a.is_empty() || b.is_empty() {
+    if a.is_empty() && b.is_empty() {
         return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
     }
     a.iter().any(|x| {
         b.iter().any(|y| {
@@ -719,7 +732,10 @@ pub fn group_tracks(
         })
         .collect();
 
-    let is_orig = |b: &[MatchItem]| reference.iter().any(|r| r.same_track(&b[0]));
+    let is_orig = |b: &[MatchItem]| {
+        b.iter()
+            .any(|it| reference.iter().any(|r| r.same_track(it)))
+    };
     let q_tok = tokens(query);
     let q_set: HashSet<String> = q_tok.iter().cloned().collect();
     let q_tags = tags(query);
@@ -761,12 +777,15 @@ pub fn group_tracks(
         .iter()
         .flat_map(|c| c.artists.iter().cloned())
         .collect();
-    let is_canonical = |b: &[MatchItem]| canonical.iter().any(|c| c.same_track(&b[0]));
+    let is_canonical = |b: &[MatchItem]| {
+        b.iter()
+            .any(|it| canonical.iter().any(|c| c.same_track(it)))
+    };
     let popularity = |b: &[MatchItem]| -> f64 {
         reference
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.same_track(&b[0]))
+            .filter(|(_, r)| b.iter().any(|it| r.same_track(it)))
             .map(|(i, _)| refs[i].rank)
             .min()
             .map(|rk| 0.4 * (1.0 - (rk.min(8) as f64) / 8.0))

@@ -1,7 +1,7 @@
 use crate::core::now_ms;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -14,6 +14,7 @@ const HIST: usize = 60;
 const EHIST: usize = 690;
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct AnalyzerFrame {
     pub at: i64,
     pub bands: [f32; BANDS],
@@ -458,10 +459,6 @@ impl Analyzer {
             now - chunk_ms
         };
         self.push_mono_at(&total_buf, start_play_ms);
-    }
-
-    pub fn output_latency_ms(&self) -> i64 {
-        self.inner.lock().output_latency_ms
     }
 
     pub fn set_sample_rate(&self, rate: u32) {

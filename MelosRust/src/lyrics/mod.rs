@@ -1,18 +1,23 @@
 use crate::core::model::{Lyrics, SyncedLine, Track};
 use crate::core::{PageCache, HTTP};
+use lofty::prelude::*;
+use lofty::probe::Probe;
+use lofty::tag::ItemKey;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
+use std::path::PathBuf;
 
+// Строго ASCII [0-9], иначе \d матчит юникодные цифры и срез байтов может запаниковать
 static STAMP_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap());
+    Lazy::new(|| Regex::new(r"\[([0-9]{1,3}):([0-9]{2})(?:[.:]([0-9]{1,3}))?\]").unwrap());
 static OFFSET_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\[offset:\s*([+-]?\d+)\s*\]").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)\[offset:\s*([+-]?[0-9]+)\s*\]").unwrap());
 static WORD_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>").unwrap());
+    Lazy::new(|| Regex::new(r"<[0-9]{1,3}:[0-9]{2}(?:[.:][0-9]{1,3})?>").unwrap());
 static CLEAN_BRACKETS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*[\[(].*?[\])]").unwrap());
 static CLEAN_FEAT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\s+(?:feat|ft)\..*$").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)\s+(?:feat\.?|ft\.?|featuring)\b.*$").unwrap());
 
 pub fn looks_like_lrc(text: &str) -> bool {
     text.lines().take(30).filter(|l| STAMP_RE.is_match(l)).count() >= 3
@@ -35,14 +40,18 @@ pub fn parse_lrc(text: &str, artist: &str, title: &str) -> Lyrics {
         for cap in stamps {
             let mm: i64 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
             let ss: i64 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            let frac = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+            let frac: String = cap
+                .get(3)
+                .map(|m| m.as_str().chars().take(3).collect())
+                .unwrap_or_default();
             let ms: i64 = match frac.len() {
                 0 => 0,
                 1 => frac.parse::<i64>().unwrap_or(0) * 100,
                 2 => frac.parse::<i64>().unwrap_or(0) * 10,
-                _ => frac[..3].parse::<i64>().unwrap_or(0),
+                _ => frac.parse::<i64>().unwrap_or(0),
             };
-            let at = (mm * 60_000 + ss * 1000 + ms + offset).max(0);
+            // По спецификации LRC положительный [offset:+N] сдвигает строки РАНЬШЕ (−N мс)
+            let at = (mm * 60_000 + ss * 1000 + ms - offset).max(0);
             lines.push(SyncedLine {
                 start_ms: at,
                 text: words.clone(),
@@ -86,17 +95,42 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
     let mut found = fetch_lrclib(&[("track_name", title.as_str()), ("artist_name", artist.as_str())])
         .await
         .unwrap_or_default();
+    let mut used_q_fallback = false;
     if found.is_empty() {
         let q = format!("{artist} {title}");
         found = fetch_lrclib(&[("q", q.as_str())]).await.unwrap_or_default();
+        used_q_fallback = true;
+    }
+    if used_q_fallback {
+        // Для свободного q-поиска требуем совпадение хотя бы части названия или артиста
+        let want_title = crate::search::norm(&title);
+        let want_artist = crate::search::norm(&artist);
+        found.retain(|o| {
+            let ct = crate::search::norm(o.get("trackName").and_then(|v| v.as_str()).unwrap_or(""));
+            let ca = crate::search::norm(o.get("artistName").and_then(|v| v.as_str()).unwrap_or(""));
+            let title_ok = !want_title.is_empty()
+                && (ct.contains(&want_title)
+                    || want_title.contains(&ct)
+                    || want_title
+                        .split(' ')
+                        .filter(|w| w.chars().count() >= 3)
+                        .any(|w| ct.contains(w)));
+            let artist_ok = want_artist.is_empty()
+                || ca.contains(&want_artist)
+                || want_artist.contains(&ca);
+            title_ok && artist_ok
+        });
     }
     let sec = track.duration_ms / 1000;
     found.sort_by_key(|o| {
-        let d = o
-            .get("duration")
-            .and_then(|v| v.as_f64())
-            .map(|d| (d.round() as i64 - sec).abs())
-            .unwrap_or(99);
+        let d = if sec > 0 {
+            o.get("duration")
+                .and_then(|v| v.as_f64())
+                .map(|d| (d.round() as i64 - sec).abs())
+                .unwrap_or(99)
+        } else {
+            0
+        };
         let pen = if o.get("syncedLyrics").and_then(|v| v.as_str()).is_none() {
             30
         } else {
@@ -143,26 +177,84 @@ async fn fetch_lrclib(params: &[(&str, &str)]) -> Option<Vec<serde_json::Map<Str
     )
 }
 
+fn read_local_file_lyrics(audio_path: &std::path::Path, artists: &str, title: &str) -> Option<Lyrics> {
+    let lrc_sub = audio_path
+        .parent()
+        .zip(audio_path.file_stem())
+        .map(|(dir, stem)| {
+            let mut name = stem.to_os_string();
+            name.push(".lrc");
+            dir.join("lyrics").join(name)
+        });
+    let lrc_legacy = audio_path.with_extension("lrc");
+    for lrc in lrc_sub.into_iter().chain(std::iter::once(lrc_legacy)) {
+        if lrc.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&lrc) {
+                if !text.trim().is_empty() {
+                    return Some(parse_lrc(&text, artists, title));
+                }
+            }
+        }
+    }
+    if let Ok(tagged) = Probe::open(audio_path).and_then(|pr| pr.read()) {
+        if let Some(text) = tagged
+            .primary_tag()
+            .or_else(|| tagged.first_tag())
+            .and_then(|t| t.get_string(&ItemKey::Lyrics))
+        {
+            if !text.trim().is_empty() {
+                if looks_like_lrc(text) {
+                    return Some(parse_lrc(text, artists, title));
+                }
+                return Some(Lyrics::plain_only(text.to_string()));
+            }
+        }
+    }
+    None
+}
+
 pub async fn find_lyrics(track: &Track) -> Option<Lyrics> {
     let cache_key = format!("lyrics:{}", track.media_id);
     if let Some(cached) = PageCache::get_json::<Lyrics>(&cache_key) {
         return Some(cached);
     }
-    // 1) Try native service lyrics first
+    // 0) Проверяем локальный .lrc и встроенный тег для скачанных треков (мгновенно и работает в офлайне)
     let mut best: Option<Lyrics> = None;
+    if let Some(dl) = crate::download::DOWNLOAD_INDEX.get(&track.media_id) {
+        let p = PathBuf::from(dl.path);
+        let artists = track.artists_str();
+        let title = track.title.clone();
+        if let Ok(Some(local_lrc)) =
+            tokio::task::spawn_blocking(move || read_local_file_lyrics(&p, &artists, &title)).await
+        {
+            if local_lrc.synced.is_some() {
+                PageCache::put_json(&cache_key, &local_lrc);
+                return Some(local_lrc);
+            }
+            best = Some(local_lrc);
+        }
+    }
+    if crate::core::NetStatus::is_offline() && track.service_id != "local" {
+        return best;
+    }
+    // 1) Try native service lyrics first
     if let Some(svc) = crate::services::SERVICES.by_id(&track.service_id) {
         if let Ok(Some(l)) = svc.get_lyrics(track).await {
             if l.synced.is_some() {
                 PageCache::put_json(&cache_key, &l);
                 return Some(l);
             }
-            best = Some(l);
+            if best.is_none() {
+                best = Some(l);
+            }
         }
     }
     // 2) Fallback to LRCLIB (prefers synced lyrics)
-    if let Some(lrc) = search_lrclib(track).await {
-        if lrc.synced.is_some() || best.is_none() {
-            best = Some(lrc);
+    if !crate::core::NetStatus::is_offline() {
+        if let Some(lrc) = search_lrclib(track).await {
+            if lrc.synced.is_some() || best.is_none() {
+                best = Some(lrc);
+            }
         }
     }
     if let Some(ref l) = best {
@@ -182,11 +274,23 @@ mod tests {
         let l = parse_lrc(raw, "Artist", "Song");
         let lines = l.synced.expect("synced");
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].start_ms, 5600);
+        assert_eq!(lines[0].start_ms, 5400);
         assert_eq!(lines[0].text, "First line");
-        assert_eq!(lines[1].start_ms, 10300);
+        assert_eq!(lines[1].start_ms, 10100);
         assert_eq!(lines[1].text, "Second line");
-        assert_eq!(lines[2].start_ms, 62150);
-        assert_eq!(lines[3].start_ms, 120100);
+        assert_eq!(lines[2].start_ms, 61950);
+        assert_eq!(lines[3].start_ms, 119900);
+    }
+
+    #[test]
+    fn parse_lrc_handles_unicode_digits_without_panic_and_negative_offset() {
+        // Арабско-индийские юникодные цифры (٠١:٢٣.٤٥٦) раньше вызывали панику на байтовом срезе frac[..3]
+        let tricky = "[٠١:٢٣.٤٥٦]Unicode stamp\n[offset:-250]\n[00:02.5]Ascii line";
+        let l = parse_lrc(tricky, "Artist", "Song");
+        let lines = l.synced.expect("ascii line parsed");
+        assert_eq!(lines.len(), 1);
+        // [offset:-250] задерживает текст: 2500 - (-250) = 2750 мс
+        assert_eq!(lines[0].start_ms, 2750);
+        assert_eq!(lines[0].text, "Ascii line");
     }
 }

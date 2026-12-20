@@ -563,6 +563,7 @@ fn create_vlc_instance(api: &Api, silent: bool) -> Result<(NonNull<c_void>, &'st
 
 fn probe_runtime() -> ProbeResult {
     let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
+    #[allow(unused_mut)]
     let mut candidates: Vec<PathBuf> = library_paths()
         .into_iter()
         .filter(|path| path.is_absolute() && path.is_file())
@@ -636,9 +637,20 @@ fn runtime() -> &'static ProbeResult {
 /// и заранее проверить доступность libVLC 3.
 pub(crate) fn configure_vlc_plugins() {
     // libVLC 3 сериализует полосы эквалайзера через snprintf("%f"), а парсит с точкой:
-    // при русской локали (LC_NUMERIC=ru_RU.UTF-8) запятые ломают полосы эквалайзера.
+    // при русской локали (LC_ALL/LC_NUMERIC=ru_RU.UTF-8) запятые ломают полосы эквалайзера.
     #[cfg(unix)]
     {
+        if let Some(lc_all) = std::env::var_os("LC_ALL") {
+            if lc_all != std::ffi::OsStr::new("C") && lc_all != std::ffi::OsStr::new("POSIX") {
+                if std::env::var_os("LANG").is_none() {
+                    std::env::set_var("LANG", &lc_all);
+                }
+                if std::env::var_os("LC_CTYPE").is_none() {
+                    std::env::set_var("LC_CTYPE", &lc_all);
+                }
+                std::env::remove_var("LC_ALL");
+            }
+        }
         if std::env::var_os("LC_NUMERIC").as_deref() != Some(std::ffi::OsStr::new("C")) {
             std::env::set_var("LC_NUMERIC", "C");
         }
@@ -1158,14 +1170,18 @@ pub(super) fn play(
     if !silent {
         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), true);
     }
-    let initial_vol = linear_gain_to_vlc_vol(shared.gain());
+    let initial_vol = linear_gain_to_vlc_vol(shared.vlc_gain());
     // Не считаем громкость применённой до подтверждения в Playing/Paused:
     // до открытия aout libvlc_audio_set_volume часто возвращает -1 или сбрасывается драйвером (CoreAudio/MMDevice).
     let mut vol: c_int = -1;
     let mut vol_confirmed = false;
+    let mut vol_retries: u8 = 0;
     let mut unmuted_once = false;
     let (mut eq_version, eq) = *shared.eq_params.lock();
     vlc.set_eq(eq);
+    if shared.cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     unsafe {
         if initial_vol > 0 {
             (api.audio_set_mute)(player, 0);
@@ -1182,6 +1198,8 @@ pub(super) fn play(
     let mut ever_buffered = false;
     let opened_at = Instant::now();
     let mut last_vol_retry = opened_at;
+    let mut last_seek_at: Option<Instant> = None;
+    let mut last_resume_at: Option<Instant> = None;
     let mut last_vlc_time: i64 = start_ms.max(0);
     shared.vlc_time_ms.store(last_vlc_time, Ordering::Relaxed);
     shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
@@ -1224,9 +1242,9 @@ pub(super) fn play(
                 bail!("Таймаут открытия потока VLC");
             }
         }
-        let pause_requested = shared.paused.load(Ordering::Relaxed);
+        let pause_requested = shared.paused.load(Ordering::Acquire);
         if matches!(status, DeckStatus::Playing | DeckStatus::Paused) {
-            let next_vol = linear_gain_to_vlc_vol(shared.gain());
+            let next_vol = linear_gain_to_vlc_vol(shared.vlc_gain());
             unsafe {
                 let actual_vol = (api.audio_get_volume)(player);
                 let mut vol_changed = vol != next_vol;
@@ -1238,17 +1256,20 @@ pub(super) fn play(
                         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), false);
                         dev_confirmed_on_aout = true;
                         vol_confirmed = false;
+                        vol_retries = 0;
                         vol_changed = true;
                     } else if !dev_confirmed_on_aout && actual_vol >= 0 {
                         // После открытия aout повторно подтверждаем выбранное устройство (нужно для MMDevice/PulseAudio/CoreAudio)
                         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), false);
                         dev_confirmed_on_aout = true;
                         vol_confirmed = false;
+                        vol_retries = 0;
                         vol_changed = true;
                     }
                 }
                 if vol_changed {
                     vol_confirmed = false;
+                    vol_retries = 0;
                 }
                 // На Windows MMDevice/WASAPI audio_get_volume возвращает уровень микшера Windows:
                 // подтверждаем целевую громкость один раз при старте / смене gain / смене устройства,
@@ -1265,6 +1286,10 @@ pub(super) fn play(
                     if !vol_changed && actual_vol >= 0 && (actual_vol - next_vol).abs() <= 1 {
                         vol = next_vol;
                         vol_confirmed = true;
+                    } else if vol_retries >= 5 {
+                        // Не долбим драйвер вечно (например при ReplayGain > 100 на ограниченном aout)
+                        vol = next_vol;
+                        vol_confirmed = true;
                     } else if !started
                         || vol_changed
                         || last_vol_retry.elapsed() >= Duration::from_millis(150)
@@ -1274,18 +1299,23 @@ pub(super) fn play(
                         }
                         let _ = (api.audio_set_volume)(player, next_vol);
                         vol = next_vol;
+                        vol_retries = vol_retries.saturating_add(1);
                         last_vol_retry = Instant::now();
                     }
                 }
                 if pause_requested != paused {
                     (api.media_player_set_pause)(player, c_int::from(pause_requested));
                     paused = pause_requested;
+                    if !paused {
+                        last_resume_at = Some(Instant::now());
+                    }
                     shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
                 }
                 let seek = shared.seek_req_ms.swap(-1, Ordering::AcqRel);
                 if seek >= 0 {
                     (api.media_player_set_time)(player, seek);
                     last_vlc_time = seek;
+                    last_seek_at = Some(Instant::now());
                     shared.vlc_time_ms.store(seek, Ordering::Relaxed);
                     shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
                 }
@@ -1304,17 +1334,33 @@ pub(super) fn play(
         let time_ms = unsafe { (api.media_player_get_time)(player) };
         let length_ms = unsafe { (api.media_player_get_length)(player) };
         if time_ms >= 0 && time_ms != last_vlc_time {
-            last_vlc_time = time_ms;
-            shared.vlc_time_ms.store(time_ms, Ordering::Relaxed);
-            shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+            // Защита от «отскока» ползунка: сразу после set_time libVLC ~100-300 мс ещё отдаёт старую позицию
+            let ignore_stale_seek = last_seek_at.is_some_and(|t| {
+                t.elapsed() < Duration::from_millis(350) && (time_ms - last_vlc_time).abs() > 1500
+            });
+            if !ignore_stale_seek {
+                last_seek_at = None;
+                last_vlc_time = time_ms;
+                shared.vlc_time_ms.store(time_ms, Ordering::Relaxed);
+                shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+            }
         }
         if length_ms > 0 {
             shared.length_ms.store(length_ms, Ordering::Relaxed);
         }
         let mut current = shared.status.lock();
         if !shared.cancel.load(Ordering::Acquire) {
-            *current = if started && shared.paused.load(Ordering::Relaxed) {
+            let want_paused = shared.paused.load(Ordering::Acquire);
+            let unpause_grace = !want_paused
+                && status == DeckStatus::Paused
+                && last_resume_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+            if status == DeckStatus::Playing {
+                last_resume_at = None;
+            }
+            *current = if started && want_paused {
                 DeckStatus::Paused
+            } else if started && unpause_grace {
+                DeckStatus::Playing
             } else {
                 status
             };

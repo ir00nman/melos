@@ -147,6 +147,7 @@ impl PcmEqualizer {
     }
 
     pub fn peak_db(gains_db: &[f32; 10], rate: u32) -> f32 {
+        let rate = rate.max(8000);
         let mut eq = Self::new(rate, 1);
         eq.set(true, 0.0, gains_db);
         let active: Vec<Coef> = eq.coefs.iter().filter_map(|c| *c).collect();
@@ -154,8 +155,9 @@ impl PcmEqualizer {
             return 0.0;
         }
         let mut best = -100.0f64;
+        let max_f = (rate as f64 * 0.49).min(20000.0);
         let mut f = 20.0f64;
-        while f <= 20000.0 {
+        while f <= max_f {
             let w = 2.0 * PI * f / rate as f64;
             let cw = w.cos();
             let sw = w.sin();

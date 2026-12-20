@@ -383,7 +383,13 @@ pub fn primary_btn(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
-        lerp_c(p.acc, Color32::WHITE, 0.08)
+        let [r, g, b, _] = crate::ui::theme::to_straight_srgba(p.acc);
+        let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        if lum > 0.72 {
+            lerp_c(p.acc, Color32::BLACK, 0.12)
+        } else {
+            lerp_c(p.acc, Color32::WHITE, 0.08)
+        }
     } else {
         p.acc
     };
@@ -1094,17 +1100,29 @@ pub fn paint_toasts(ctx: &Context, p: &Palette) {
         }
         let font = font_id(FS_BODY, font_medium());
         let max_text_w = (screen.width() - 52.0).clamp(100.0, 440.0);
-        let text_col = with_alpha(if t.error { p.critical } else { p.txt }, a);
+        // Для ошибок используем контрастный p.txt на красной подложке + чёткую красную рамку (WCAG AA+)
+        let text_col = with_alpha(p.txt, a);
         let galley = painter.layout(t.text.clone(), font, text_col, max_text_w);
         let box_w = (galley.size().x + 28.0).min((screen.width() - 24.0).max(120.0));
         let box_h = (galley.size().y + 18.0).clamp(36.0, 112.0);
         let rect = Rect::from_center_size(Pos2::new(screen.center().x, y - box_h * 0.5), Vec2::new(box_w, box_h));
         let bg = if t.error {
-            lerp_c(p.card2, p.critical, 0.24)
+            lerp_c(with_alpha(p.card2, 1.0), p.critical, if p.dark { 0.30 } else { 0.16 })
         } else {
-            p.card2
+            with_alpha(p.card2, 1.0)
         };
-        painter.rect_filled(rect, CornerRadius::same(R_BTN as u8), with_alpha(bg, 0.96 * a));
+        let stroke = if t.error {
+            egui::Stroke::new(1.0_f32, with_alpha(p.critical, 0.75 * a))
+        } else {
+            egui::Stroke::new(1.0_f32, with_alpha(p.txt, 0.08 * a))
+        };
+        painter.rect(
+            rect,
+            CornerRadius::same(R_BTN as u8),
+            with_alpha(bg, 0.98 * a),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
         let gpos = Pos2::new(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,

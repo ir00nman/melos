@@ -1,13 +1,14 @@
 use crate::audio::engine::AudioOutputDevice;
 use crate::audio::eq::{eq_over_db, preset_label, FREQS, VLC_PRESETS, VLC_UNITY_PREAMP};
 use crate::audio::player::{Quality, PLAYER};
-use crate::core::{now_ms, toast_error, toast_long, toast_short, NetStatus, PageCache, RUNTIME};
+use crate::core::{now_ms, now_sec, toast_error, toast_short, NetStatus, PageCache, RUNTIME};
 use crate::download::{Downloads, DOWNLOAD_INDEX};
-use crate::library::SERVICE_LIKES;
+use crate::library::{StatsSnapshot, SERVICE_LIKES, STATS};
 use crate::platform::{
-    open_dir, open_url, pick_folder, UpdateState, APP_VERSION, RELEASES_PAGE, UPDATER,
+    copy_to_clipboard, open_dir, open_url, pick_folder, UpdateState, APP_VERSION, RELEASES_PAGE,
+    UPDATER,
 };
-use crate::services::{LoginStep, MusicService, SERVICES};
+use crate::services::{DeviceAuthPoll, DeviceAuthPrompt, LoginStep, MusicService, SERVICES};
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::images::ImageCache;
 use crate::ui::kit::{icon_btn, secondary_btn, switch_row, text_trunc};
@@ -26,9 +27,34 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+struct ActiveDeviceAuth {
+    gen: u64,
+    prompt: DeviceAuthPrompt,
+    qr_modules: Option<(usize, Vec<bool>)>,
+    status: String,
+    last_poll_ms: i64,
+    in_flight: bool,
+}
+
 enum LoginAsyncResult {
-    WebDone { service_id: String, res: Result<Option<String>, String> },
-    CredDone { service_id: String, res: Result<LoginStep, String> },
+    DeviceStarted {
+        service_id: String,
+        gen: u64,
+        res: Result<DeviceAuthPrompt, String>,
+    },
+    DevicePolled {
+        service_id: String,
+        gen: u64,
+        res: Result<DeviceAuthPoll, String>,
+    },
+    ExternalUrl {
+        service_id: String,
+        res: Result<String, String>,
+    },
+    CredDone {
+        service_id: String,
+        res: Result<LoginStep, String>,
+    },
 }
 
 pub struct SheetsState {
@@ -40,6 +66,9 @@ pub struct SheetsState {
     pub cred_step: HashMap<String, LoginStep>,
     pub cred_step_val: HashMap<String, String>,
     pub busy_logins: HashMap<String, bool>,
+    login_errors: HashMap<String, String>,
+    device_auth: HashMap<String, ActiveDeviceAuth>,
+    device_gen: u64,
     login_incoming: Arc<Mutex<Vec<LoginAsyncResult>>>,
     was_logged_on_open: HashMap<String, bool>,
 
@@ -64,6 +93,11 @@ pub struct SheetsState {
     pub eq_menu_open: bool,
     eq_menu_just_closed: bool,
     pub eq_last_click: [(i64, f32); 11],
+
+    // Кэш статистики прослушиваний (пересчитываем только при смене ревизии STATS)
+    stats_rev: u64,
+    stats_cache: StatsSnapshot,
+    stats_reset_confirm_until: i64,
 }
 
 impl SheetsState {
@@ -76,6 +110,9 @@ impl SheetsState {
             cred_step: HashMap::new(),
             cred_step_val: HashMap::new(),
             busy_logins: HashMap::new(),
+            login_errors: HashMap::new(),
+            device_auth: HashMap::new(),
+            device_gen: 1,
             login_incoming: Arc::new(Mutex::new(Vec::new())),
             was_logged_on_open: HashMap::new(),
             svc_counts_at: 0,
@@ -90,6 +127,43 @@ impl SheetsState {
             eq_menu_open: false,
             eq_menu_just_closed: false,
             eq_last_click: [(0, 0.0); 11],
+            stats_rev: 0,
+            stats_cache: StatsSnapshot::default(),
+            stats_reset_confirm_until: 0,
+        }
+    }
+
+    fn clear_service_login_state(&mut self, sid: &str) {
+        self.busy_logins.remove(sid);
+        self.login_errors.remove(sid);
+        self.device_auth.remove(sid);
+        self.cred_step.remove(sid);
+        self.cred_step_val.remove(sid);
+        self.cred_fields.retain(|(s, _), _| s != sid);
+        if self.expanded_login.as_deref() == Some(sid) {
+            self.expanded_login = None;
+        }
+    }
+
+    fn on_login_success(&mut self, sid: String, p: &Palette, nav: &mut NavState, look: &mut Look) {
+        self.clear_service_login_state(&sid);
+        // Автоматически закрепляем сервис в сайдбаре после успешного входа
+        if !look.pinned_services.iter().any(|x| x == &sid) {
+            look.toggle_pinned_service(&sid);
+        }
+        post_ui(UiCmd::BrainFlash(p.ok));
+        SERVICES.bump();
+        toast_short("Вход выполнен");
+        if nav.login_for.as_deref() == Some(sid.as_str()) {
+            nav.login_for = None;
+            nav.select_section(sid);
+            if matches!(nav.current(), Screen::Settings) {
+                if nav.can_back() {
+                    nav.back();
+                } else {
+                    nav.go(Screen::Home);
+                }
+            }
         }
     }
 
@@ -136,48 +210,113 @@ impl SheetsState {
         }
     }
 
-    fn poll_login(&mut self, p: &Palette, nav: &mut NavState) {
+    /// Вызывается каждый кадр из main.rs, чтобы вход по QR/коду завершался даже при уходе с экрана Настроек.
+    pub fn poll_login(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        nav: &mut NavState,
+        look: &mut Look,
+    ) {
+        // 1) Разбираем входящие ответы фоновых задач входа
         let items: Vec<LoginAsyncResult> = {
             let mut g = self.login_incoming.lock();
             if g.is_empty() {
-                return;
+                Vec::new()
+            } else {
+                std::mem::take(&mut *g)
             }
-            std::mem::take(&mut *g)
         };
         for item in items {
             match item {
-                LoginAsyncResult::WebDone { service_id, res } => {
+                LoginAsyncResult::DeviceStarted {
+                    service_id,
+                    gen,
+                    res,
+                } => {
                     self.busy_logins.insert(service_id.clone(), false);
                     match res {
-                        Ok(Some(msg)) => {
-                            // Сервисы сами открывают браузер и возвращают подсказку — URL открываем только если вернулся URL
-                            if msg.starts_with("http://") || msg.starts_with("https://") {
-                                open_url(&msg);
-                                toast_short("Завершите вход в открывшемся браузере");
-                            } else if !msg.is_empty() {
-                                toast_long(msg);
+                        Ok(prompt) => {
+                            if let Some(ref code) = prompt.user_code {
+                                copy_to_clipboard(code);
+                                toast_short(format!("Код {code} скопирован в буфер"));
                             }
+                            let qr_modules = if prompt.show_qr {
+                                encode_qr_matrix(&prompt.url)
+                            } else {
+                                None
+                            };
+                            self.login_errors.remove(&service_id);
+                            self.device_auth.insert(
+                                service_id,
+                                ActiveDeviceAuth {
+                                    gen,
+                                    prompt,
+                                    qr_modules,
+                                    status: "Ожидаю подтверждения…".into(),
+                                    last_poll_ms: now_ms(),
+                                    in_flight: false,
+                                },
+                            );
                         }
-                        Ok(None) => {
-                            if let Some(svc) = SERVICES.by_id(&service_id) {
-                                if svc.is_logged() {
-                                    post_ui(UiCmd::BrainFlash(p.ok));
-                                    SERVICES.bump();
-                                    if nav.login_for.as_deref() == Some(service_id.as_str()) {
-                                        nav.login_for = None;
-                                        nav.select_section(service_id);
-                                        if matches!(nav.current(), Screen::Settings) {
-                                            if nav.can_back() {
-                                                nav.back();
-                                            } else {
-                                                nav.go(Screen::Home);
-                                            }
-                                        }
-                                    }
+                        Err(e) => {
+                            self.login_errors.insert(service_id, e.clone());
+                            toast_error(format!("Вход: {e}"));
+                            post_ui(UiCmd::BrainShake);
+                        }
+                    }
+                }
+                LoginAsyncResult::DevicePolled {
+                    service_id,
+                    gen,
+                    res,
+                } => {
+                    let matches_cur = self
+                        .device_auth
+                        .get(&service_id)
+                        .is_some_and(|a| a.gen == gen);
+                    if !matches_cur {
+                        continue;
+                    }
+                    match res {
+                        Ok(DeviceAuthPoll::Pending { status }) => {
+                            if let Some(a) = self.device_auth.get_mut(&service_id) {
+                                a.in_flight = false;
+                                a.last_poll_ms = now_ms();
+                                if let Some(s) = status {
+                                    a.status = s;
                                 }
                             }
                         }
+                        Ok(DeviceAuthPoll::Success) => {
+                            self.on_login_success(service_id, p, nav, look);
+                        }
+                        Ok(DeviceAuthPoll::Expired) => {
+                            self.device_auth.remove(&service_id);
+                            self.login_errors.insert(
+                                service_id,
+                                "Срок действия кода истёк — попробуйте ещё раз".into(),
+                            );
+                        }
                         Err(e) => {
+                            self.device_auth.remove(&service_id);
+                            self.login_errors.insert(service_id, e.clone());
+                            toast_error(format!("Вход: {e}"));
+                            post_ui(UiCmd::BrainShake);
+                        }
+                    }
+                }
+                LoginAsyncResult::ExternalUrl { service_id, res } => {
+                    self.busy_logins.insert(service_id.clone(), false);
+                    match res {
+                        Ok(url) => {
+                            open_url(&url);
+                            self.manual_login_open.insert(service_id.clone());
+                            self.login_errors.remove(&service_id);
+                            toast_short("Страница входа открыта в браузере");
+                        }
+                        Err(e) => {
+                            self.login_errors.insert(service_id, e.clone());
                             toast_error(format!("Вход: {e}"));
                             post_ui(UiCmd::BrainShake);
                         }
@@ -187,38 +326,66 @@ impl SheetsState {
                     self.busy_logins.insert(service_id.clone(), false);
                     match res {
                         Ok(LoginStep::Success) => {
-                            self.cred_step.remove(&service_id);
-                            self.cred_step_val.remove(&service_id);
-                            self.cred_fields.retain(|(sid, _), _| sid != &service_id);
-                            if self.expanded_login.as_deref() == Some(service_id.as_str()) {
-                                self.expanded_login = None;
-                            }
-                            post_ui(UiCmd::BrainFlash(p.ok));
-                            SERVICES.bump();
-                            toast_short("Вход выполнен");
-                            if nav.login_for.as_deref() == Some(service_id.as_str()) {
-                                nav.login_for = None;
-                                nav.select_section(service_id);
-                                if matches!(nav.current(), Screen::Settings) {
-                                    if nav.can_back() {
-                                        nav.back();
-                                    } else {
-                                        nav.go(Screen::Home);
-                                    }
-                                }
-                            }
+                            self.on_login_success(service_id, p, nav, look);
                         }
                         Ok(step) => {
+                            self.login_errors.remove(&service_id);
                             self.cred_step.insert(service_id.clone(), step);
                             self.cred_step_val.insert(service_id, String::new());
                         }
                         Err(e) => {
+                            self.login_errors.insert(service_id, e.clone());
                             toast_error(format!("Вход: {e}"));
                             post_ui(UiCmd::BrainShake);
                         }
                     }
                 }
             }
+        }
+
+        // 2) Планируем периодический опрос активных QR / Device-Code сессий
+        if !self.device_auth.is_empty() {
+            let now = now_ms();
+            let now_s = now_sec();
+            let mut expired_sids = Vec::new();
+            let mut to_poll = Vec::new();
+            for (sid, auth) in &mut self.device_auth {
+                if auth.prompt.expires_at > 0 && now_s >= auth.prompt.expires_at {
+                    expired_sids.push(sid.clone());
+                    continue;
+                }
+                let interval_ms = (auth.prompt.poll_interval_sec.max(2) as i64) * 1000;
+                if !auth.in_flight && now - auth.last_poll_ms >= interval_ms {
+                    auth.in_flight = true;
+                    to_poll.push((sid.clone(), auth.gen, auth.prompt.state.clone()));
+                }
+            }
+            for sid in expired_sids {
+                self.device_auth.remove(&sid);
+                self.login_errors.insert(
+                    sid,
+                    "Срок действия кода истёк — запросите новый".into(),
+                );
+            }
+            for (sid, gen, state) in to_poll {
+                if let Some(svc) = SERVICES.by_id(&sid) {
+                    let inc = self.login_incoming.clone();
+                    let ctx_c = ctx.clone();
+                    RUNTIME.spawn(async move {
+                        let res = svc
+                            .poll_device_login(&state)
+                            .await
+                            .map_err(|e| e.to_string());
+                        inc.lock().push(LoginAsyncResult::DevicePolled {
+                            service_id: sid,
+                            gen,
+                            res,
+                        });
+                        ctx_c.request_repaint();
+                    });
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
@@ -250,7 +417,6 @@ impl SheetsState {
         atlas: &mut IconAtlas,
     ) {
         let ctx = ui.ctx().clone();
-        self.poll_login(p, nav);
         self.refresh_cache_size(&ctx);
         self.refresh_svc_counts();
         self.refresh_audio_devices(false);
@@ -267,6 +433,7 @@ impl SheetsState {
             if !was && svc.is_logged() {
                 self.was_logged_on_open.remove(svc.id());
                 let sid = svc.id().to_string();
+                SERVICES.bump();
                 nav.login_for = None;
                 nav.select_section(sid);
                 if nav.can_back() {
@@ -374,8 +541,24 @@ impl SheetsState {
             color: Color32::from_black_alpha(if p.dark { 120 } else { 36 }),
         };
         let menu_stroke = Stroke::new(1.0_f32, with_alpha(p.txt, 0.10));
+        let menu_fill = with_alpha(p.card2, 1.0);
+        let scroll_moved = ctx.input(|i| i.raw_scroll_delta.length_sq() > 1.0);
+        if scroll_moved && (self.preferred_menu_open || self.audio_dev_menu_open) {
+            self.preferred_menu_open = false;
+            self.audio_dev_menu_open = false;
+        }
 
         if self.preferred_menu_open && pref_anchor.width() > 0.0 {
+            let mut close_pref = false;
+            egui::Area::new(Id::new("preferred_service_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(win_rect.min)
+                .show(&ctx, |ui| {
+                    let (_, r) = ui.allocate_exact_size(win_rect.size(), Sense::click());
+                    if r.clicked() {
+                        close_pref = true;
+                    }
+                });
             let menu_w = pref_anchor.width().max(204.0);
             let menu_h = (services.len() as f32 * 32.0 + 12.0).min(240.0);
             let below_y = pref_anchor.bottom() + 4.0;
@@ -385,12 +568,12 @@ impl SheetsState {
                 (pref_anchor.top() - menu_h - 4.0).max(win_rect.top() + 8.0)
             };
             let pos = Pos2::new((pref_anchor.right() - menu_w).max(win_rect.left() + 8.0), pos_y);
-            let menu_area = egui::Area::new(Id::new("preferred_service_menu"))
-                .order(egui::Order::Tooltip)
+            let _menu_area = egui::Area::new(Id::new("preferred_service_menu"))
+                .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(p.card2)
+                        .fill(menu_fill)
                         .stroke(menu_stroke)
                         .shadow(menu_shadow)
                         .corner_radius(CornerRadius::same(R_MD as u8))
@@ -453,16 +636,22 @@ impl SheetsState {
                             }
                         });
                 });
-            if ctx.input(|i| i.pointer.any_pressed()) {
-                if let Some(pos) = ctx.pointer_interact_pos() {
-                    if !menu_area.response.rect.contains(pos) && !pref_anchor.contains(pos) {
-                        self.preferred_menu_open = false;
-                    }
-                }
+            if close_pref {
+                self.preferred_menu_open = false;
             }
         }
 
         if self.audio_dev_menu_open && audio_dev_anchor.width() > 0.0 {
+            let mut close_audio = false;
+            egui::Area::new(Id::new("audio_device_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(win_rect.min)
+                .show(&ctx, |ui| {
+                    let (_, r) = ui.allocate_exact_size(win_rect.size(), Sense::click());
+                    if r.clicked() {
+                        close_audio = true;
+                    }
+                });
             let cur_dev = PLAYER.audio_output_device();
             let devices = self.audio_devices_cache.clone();
             let show_backend = {
@@ -488,12 +677,12 @@ impl SheetsState {
                 (audio_dev_anchor.right() - menu_w).max(win_rect.left() + 8.0),
                 pos_y,
             );
-            let menu_area = egui::Area::new(Id::new("audio_device_menu"))
-                .order(egui::Order::Tooltip)
+            let _menu_area = egui::Area::new(Id::new("audio_device_menu"))
+                .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(p.card2)
+                        .fill(menu_fill)
                         .stroke(menu_stroke)
                         .shadow(menu_shadow)
                         .corner_radius(CornerRadius::same(R_MD as u8))
@@ -630,12 +819,8 @@ impl SheetsState {
                                 });
                         });
                 });
-            if ctx.input(|i| i.pointer.any_pressed()) {
-                if let Some(pos) = ctx.pointer_interact_pos() {
-                    if !menu_area.response.rect.contains(pos) && !audio_dev_anchor.contains(pos) {
-                        self.audio_dev_menu_open = false;
-                    }
-                }
+            if close_audio {
+                self.audio_dev_menu_open = false;
             }
         }
     }
@@ -1182,6 +1367,9 @@ impl SheetsState {
             NetStatus::set_manual_offline(offline);
         }
 
+        // ── 5. Статистика ────────────────────────────────────────────────────
+        self.draw_stats_section(ui, p, nav);
+
         // ── Футер: версия и обновления ───────────────────────────────────────
         ui.add_space(16.0);
         settings_section_divider(ui, p);
@@ -1250,6 +1438,299 @@ impl SheetsState {
         });
     }
 
+    fn draw_stats_section(&mut self, ui: &mut Ui, p: &Palette, nav: &mut NavState) {
+        let cur_rev = STATS.revision();
+        if cur_rev != self.stats_rev {
+            self.stats_cache = STATS.snapshot(5);
+            self.stats_rev = cur_rev;
+        }
+        let snap = self.stats_cache.clone();
+
+        ui.add_space(18.0);
+        settings_section_divider(ui, p);
+        ui.add_space(18.0);
+
+        let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(hdr_r.left(), hdr_r.center().y),
+            Align2::LEFT_CENTER,
+            "Статистика",
+            FontId::new(FS_TITLE - 2.0, font_semibold()),
+            p.txt,
+        );
+        if snap.total_plays > 0 || snap.total_listened_ms >= 60_000 {
+            let now = now_ms();
+            let confirming = now < self.stats_reset_confirm_until;
+            let btn_w = if confirming { 126.0 } else { 72.0 };
+            let reset_r = Rect::from_min_size(
+                Pos2::new(hdr_r.right() - btn_w, hdr_r.top()),
+                Vec2::new(btn_w, 24.0),
+            );
+            let reset_resp = ui
+                .interact(reset_r, Id::new("stats_reset_btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().text(
+                Pos2::new(reset_r.right(), reset_r.center().y),
+                Align2::RIGHT_CENTER,
+                if confirming { "Точно сбросить?" } else { "Сбросить" },
+                FontId::new(FS_SM, if confirming { font_semibold() } else { font_medium() }),
+                if confirming || reset_resp.hovered() { p.critical } else { sub_ink(p) },
+            );
+            if reset_resp.clicked() {
+                if confirming {
+                    self.stats_reset_confirm_until = 0;
+                    STATS.reset();
+                    self.stats_rev = 0;
+                    toast_short("Статистика сброшена");
+                } else {
+                    self.stats_reset_confirm_until = now + 3500;
+                }
+            }
+        }
+        ui.add_space(10.0);
+
+        // Три ключевые метрики — чистая типографика без лишних коробок
+        let total_min = snap.total_listened_ms / 60_000;
+        let listened_txt = fmt_listened_short(snap.total_listened_ms);
+        let metrics = [
+            (snap.launches.to_string(), "Запусков", None),
+            (listened_txt, "Прослушано", Some(format!("{total_min} мин всего"))),
+            (snap.total_plays.to_string(), "Включений", None),
+        ];
+        let (strip_r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+        let col_w = strip_r.width() / 3.0;
+        for (i, (val, label, tip)) in metrics.iter().enumerate() {
+            let cr = Rect::from_min_size(
+                Pos2::new(strip_r.left() + col_w * i as f32, strip_r.top()),
+                Vec2::new(col_w, strip_r.height()),
+            );
+            if let Some(tip_text) = tip {
+                let _ = ui
+                    .interact(cr, Id::new(("stats_metric", i)), Sense::hover())
+                    .on_hover_text(tip_text);
+            }
+            text_trunc(
+                ui.painter(),
+                Pos2::new(cr.left(), cr.top() + 15.0),
+                Align2::LEFT_CENTER,
+                val,
+                FontId::new(22.0, font_bold()),
+                p.txt,
+                (col_w - 12.0).max(40.0),
+            );
+            text_trunc(
+                ui.painter(),
+                Pos2::new(cr.left(), cr.top() + 38.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::new(FS_SM, FontFamily::Proportional),
+                sub_ink(p),
+                (col_w - 12.0).max(40.0),
+            );
+        }
+
+        if snap.top_tracks.is_empty() && snap.top_artists.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Топ-5 треков и исполнителей появится по мере прослушивания")
+                    .font(FontId::new(FS_SM, FontFamily::Proportional))
+                    .color(sub_ink(p)),
+            );
+            return;
+        }
+
+        ui.add_space(16.0);
+        let draw_top_tracks = |ui: &mut Ui, nav: &mut NavState| {
+            ui.label(
+                egui::RichText::new("Топ-5 треков")
+                    .font(FontId::new(FS_SM, font_semibold()))
+                    .color(sub_ink(p)),
+            );
+            ui.add_space(6.0);
+            for (idx, tr) in snap.top_tracks.iter().enumerate() {
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+                let mins = tr.listened_ms / 60_000;
+                let tip = if mins > 0 {
+                    format!("{} · {} мин", plays_label(tr.plays), mins)
+                } else {
+                    plays_label(tr.plays)
+                };
+                let resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                if resp.hovered() {
+                    let hi = Rect::from_min_max(
+                        Pos2::new(r.left() - 6.0, r.top() + 1.0),
+                        Pos2::new(r.right() + 6.0, r.bottom() - 1.0),
+                    );
+                    ui.painter().rect_filled(
+                        hi,
+                        CornerRadius::same(R_SM as u8),
+                        with_alpha(p.txt, if p.dark { 0.04 } else { 0.035 }),
+                    );
+                }
+                let cnt_txt = tr.plays.to_string();
+                let cnt_w = ui
+                    .painter()
+                    .layout_no_wrap(cnt_txt.clone(), FontId::new(FS_SM, font_medium()), sub_ink(p))
+                    .size()
+                    .x;
+                ui.painter().text(
+                    Pos2::new(r.left(), r.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{}", idx + 1),
+                    FontId::new(FS_SM, font_medium()),
+                    sub_ink(p),
+                );
+                let tx = r.left() + 20.0;
+                let max_tw = (r.right() - cnt_w - 10.0 - tx).max(30.0);
+                let has_art = !tr.artists.trim().is_empty();
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(tx, r.center().y - if has_art { 8.0 } else { 0.0 }),
+                    Align2::LEFT_CENTER,
+                    &tr.title,
+                    FontId::new(FS_BODY, font_medium()),
+                    p.txt,
+                    max_tw,
+                );
+                if has_art {
+                    text_trunc(
+                        ui.painter(),
+                        Pos2::new(tx, r.center().y + 9.0),
+                        Align2::LEFT_CENTER,
+                        &tr.artists,
+                        FontId::new(FS_SM, FontFamily::Proportional),
+                        sub_ink(p),
+                        max_tw,
+                    );
+                }
+                ui.painter().text(
+                    Pos2::new(r.right(), r.center().y),
+                    Align2::RIGHT_CENTER,
+                    &cnt_txt,
+                    FontId::new(FS_SM, font_medium()),
+                    sub_ink(p),
+                );
+                if resp.clicked() {
+                    let q = if has_art {
+                        format!("{} {}", tr.artists, tr.title)
+                    } else {
+                        tr.title.clone()
+                    };
+                    nav.go(Screen::Search { query: q, service: None });
+                }
+            }
+        };
+
+        let draw_top_artists = |ui: &mut Ui, nav: &mut NavState| {
+            ui.label(
+                egui::RichText::new("Топ-5 исполнителей")
+                    .font(FontId::new(FS_SM, font_semibold()))
+                    .color(sub_ink(p)),
+            );
+            ui.add_space(6.0);
+            for (idx, ar) in snap.top_artists.iter().enumerate() {
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                let mins = ar.listened_ms / 60_000;
+                let tip = if mins > 0 {
+                    format!("{} · {} мин", plays_label(ar.plays), mins)
+                } else {
+                    plays_label(ar.plays)
+                };
+                let resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                if resp.hovered() {
+                    let hi = Rect::from_min_max(
+                        Pos2::new(r.left() - 6.0, r.top() + 1.0),
+                        Pos2::new(r.right() + 6.0, r.bottom() - 1.0),
+                    );
+                    ui.painter().rect_filled(
+                        hi,
+                        CornerRadius::same(R_SM as u8),
+                        with_alpha(p.txt, if p.dark { 0.04 } else { 0.035 }),
+                    );
+                }
+                let cnt_txt = ar.plays.to_string();
+                let cnt_w = ui
+                    .painter()
+                    .layout_no_wrap(cnt_txt.clone(), FontId::new(FS_SM, font_medium()), sub_ink(p))
+                    .size()
+                    .x;
+                ui.painter().text(
+                    Pos2::new(r.left(), r.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{}", idx + 1),
+                    FontId::new(FS_SM, font_medium()),
+                    sub_ink(p),
+                );
+                let tx = r.left() + 20.0;
+                let max_tw = (r.right() - cnt_w - 10.0 - tx).max(30.0);
+                text_trunc(
+                    ui.painter(),
+                    Pos2::new(tx, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &ar.name,
+                    FontId::new(FS_BODY, font_medium()),
+                    p.txt,
+                    max_tw,
+                );
+                ui.painter().text(
+                    Pos2::new(r.right(), r.center().y),
+                    Align2::RIGHT_CENTER,
+                    &cnt_txt,
+                    FontId::new(FS_SM, font_medium()),
+                    sub_ink(p),
+                );
+                if resp.clicked() {
+                    nav.go(Screen::Search {
+                        query: ar.name.clone(),
+                        service: None,
+                    });
+                }
+            }
+        };
+
+        let avail = ui.available_width();
+        if avail >= 500.0 && !snap.top_tracks.is_empty() && !snap.top_artists.is_empty() {
+            let gap = 28.0_f32;
+            let half_w = (avail - gap) * 0.5;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(half_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(half_w);
+                        draw_top_tracks(ui, nav);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(half_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(half_w);
+                        draw_top_artists(ui, nav);
+                    },
+                );
+            });
+        } else {
+            if !snap.top_tracks.is_empty() {
+                draw_top_tracks(ui, nav);
+            }
+            if !snap.top_tracks.is_empty() && !snap.top_artists.is_empty() {
+                ui.add_space(14.0);
+            }
+            if !snap.top_artists.is_empty() {
+                draw_top_artists(ui, nav);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_service_row(
         &mut self,
@@ -1306,17 +1787,21 @@ impl SheetsState {
         if logged && can_login {
             if secondary_btn(&mut right_ui, p, atlas, "Выйти", None, true).clicked() {
                 svc.logout();
+                self.clear_service_login_state(&sid);
                 SERVICES.bump();
             }
         } else if can_login && !always_expand_login {
-            let lbl = if busy { "Вход…" } else { "Войти" };
-            let response = right_ui.add_enabled_ui(!busy, |ui| {
-                secondary_btn(ui, p, atlas, lbl, None, false)
-            }).inner;
-            if response.clicked() {
+            let lbl = if busy || self.device_auth.contains_key(&sid) {
+                "Вход…"
+            } else {
+                "Войти"
+            };
+            if secondary_btn(&mut right_ui, p, atlas, lbl, None, false).clicked() {
                 self.expanded_login = if self.expanded_login.as_deref() == Some(&sid) {
                     None
-                } else { Some(sid.clone()) };
+                } else {
+                    Some(sid.clone())
+                };
             }
         }
         let pin_tip = if pinned { "Убрать из меню" } else { "Закрепить в меню" };
@@ -1374,31 +1859,137 @@ impl SheetsState {
                             );
                             ui.add_space(10.0);
                         }
+                        if let Some(err_msg) = self.login_errors.get(&sid).cloned() {
+                            egui::Frame::NONE
+                                .fill(with_alpha(p.critical, if p.dark { 0.16 } else { 0.11 }))
+                                .stroke(Stroke::new(1.0_f32, with_alpha(p.critical, 0.45)))
+                                .corner_radius(CornerRadius::same(R_SM as u8))
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new(err_msg)
+                                            .font(FontId::new(FS_SM, font_medium()))
+                                            .color(p.txt),
+                                    );
+                                });
+                            ui.add_space(10.0);
+                        }
                         let has_web = d.web_label.is_some();
-                        if let Some(w_lbl) = d.web_label {
-                            let response = ui.add_enabled_ui(!busy, |ui| {
-                                compact_primary_btn(
-                                    ui,
-                                    p,
-                                    atlas,
-                                    if busy { "Жду завершения входа…" } else { w_lbl },
-                                    Some(Ic::Link),
-                                )
-                            }).inner;
+                        if let Some(active) = self.device_auth.get(&sid) {
+                            let url = active.prompt.url.clone();
+                            let user_code = active.prompt.user_code.clone();
+                            let hint = active.prompt.hint.clone();
+                            let open_label = active.prompt.open_label.clone();
+                            let status = active.status.clone();
+                            let qr_modules = active.qr_modules.clone();
+                            let mut cancel_device = false;
+                            ui.horizontal_top(|ui| {
+                                if let Some((dim, ref mods)) = qr_modules {
+                                    let qr_sz = 148.0_f32;
+                                    let (qr_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(qr_sz), Sense::hover());
+                                    paint_qr_code(ui.painter(), qr_r, dim, mods);
+                                    ui.add_space(12.0);
+                                }
+                                ui.vertical(|ui| {
+                                    if let Some(ref code) = user_code {
+                                        ui.horizontal(|ui| {
+                                            egui::Frame::NONE
+                                                .fill(with_alpha(p.txt, if p.dark { 0.09 } else { 0.07 }))
+                                                .stroke(Stroke::new(1.0_f32, with_alpha(p.acc, 0.45)))
+                                                .corner_radius(CornerRadius::same(R_SM as u8))
+                                                .inner_margin(egui::Margin::symmetric(12, 6))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(code)
+                                                            .font(FontId::new(20.0, font_bold()))
+                                                            .color(p.txt),
+                                                    );
+                                                });
+                                            if secondary_btn(ui, p, atlas, "Копировать", None, false).clicked() {
+                                                copy_to_clipboard(code);
+                                                toast_short("Код скопирован");
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&hint)
+                                            .font(FontId::new(FS_SM, FontFamily::Proportional))
+                                            .color(sub_ink(p)),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if compact_primary_btn(ui, p, atlas, &open_label, Some(Ic::Link)).clicked() {
+                                            if let Some(ref code) = user_code {
+                                                copy_to_clipboard(code);
+                                            }
+                                            open_url(&url);
+                                        }
+                                        if secondary_btn(ui, p, atlas, "Отмена", None, false).clicked() {
+                                            cancel_device = true;
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&status)
+                                            .font(FontId::new(FS_SM, font_medium()))
+                                            .color(p.acc),
+                                    );
+                                });
+                            });
+                            if cancel_device {
+                                self.device_auth.remove(&sid);
+                                self.busy_logins.insert(sid.clone(), false);
+                            }
+                        } else if let Some(w_lbl) = d.web_label {
+                            let response = ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    compact_primary_btn(
+                                        ui,
+                                        p,
+                                        atlas,
+                                        if busy { "Подготовка входа…" } else { w_lbl },
+                                        Some(Ic::Link),
+                                    )
+                                })
+                                .inner;
                             if response.clicked() {
+                                self.login_errors.remove(&sid);
                                 self.busy_logins.insert(sid.clone(), true);
                                 let svc_c = svc.clone();
                                 let inc = self.login_incoming.clone();
                                 let sid_c = sid.clone();
                                 let ctx_c = ui.ctx().clone();
-                                RUNTIME.spawn(async move {
-                                    let r = svc_c.start_web_login().await.map_err(|e| e.to_string());
-                                    inc.lock().push(LoginAsyncResult::WebDone {
-                                        service_id: sid_c,
-                                        res: r,
+                                if d.uses_device_auth {
+                                    self.device_gen = self.device_gen.wrapping_add(1);
+                                    let gen = self.device_gen;
+                                    RUNTIME.spawn(async move {
+                                        let r = svc_c
+                                            .start_device_login()
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        inc.lock().push(LoginAsyncResult::DeviceStarted {
+                                            service_id: sid_c,
+                                            gen,
+                                            res: r,
+                                        });
+                                        ctx_c.request_repaint();
                                     });
-                                    ctx_c.request_repaint();
-                                });
+                                } else {
+                                    RUNTIME.spawn(async move {
+                                        let r = svc_c
+                                            .external_login_url()
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        inc.lock().push(LoginAsyncResult::ExternalUrl {
+                                            service_id: sid_c,
+                                            res: r,
+                                        });
+                                        ctx_c.request_repaint();
+                                    });
+                                }
                             }
                         }
                         if !d.variants.is_empty() {
@@ -1617,12 +2208,28 @@ impl SheetsState {
                                 }
 
                                 let btn_lbl = if busy { "Вхожу…" } else { "Продолжить" };
-                                let clicked = if has_web {
-                                    secondary_btn(ui, p, atlas, btn_lbl, None, false).clicked()
-                                } else {
-                                    compact_primary_btn(ui, p, atlas, btn_lbl, None).clicked()
-                                };
+                                let has_step = self.cred_step.contains_key(&sid);
+                                let mut clicked = false;
+                                let mut cancel_step = false;
+                                ui.horizontal(|ui| {
+                                    clicked = if has_web {
+                                        secondary_btn(ui, p, atlas, btn_lbl, None, false).clicked()
+                                    } else {
+                                        compact_primary_btn(ui, p, atlas, btn_lbl, None).clicked()
+                                    };
+                                    if has_step && !busy {
+                                        if secondary_btn(ui, p, atlas, "Назад", None, false).clicked() {
+                                            cancel_step = true;
+                                        }
+                                    }
+                                });
+                                if cancel_step {
+                                    self.cred_step.remove(&sid);
+                                    self.cred_step_val.remove(&sid);
+                                    self.login_errors.remove(&sid);
+                                }
                                 if (clicked || submit_enter) && !busy {
+                                    self.login_errors.remove(&sid);
                                     let mut args = HashMap::new();
                                     match self.cred_step.get(&sid) {
                                         None => {
@@ -1710,9 +2317,11 @@ impl SheetsState {
 
         let panel_w = (win_rect.width() - 24.0).min(740.0).max(320.0);
         let narrow = panel_w < 680.0;
-        let sliders_h = if narrow { 356.0 } else { 250.0 };
-        let warn_h = if on && over >= 1.0 { 24.0 } else { 0.0 };
-        let panel_h = 84.0 + warn_h + sliders_h;
+        let warn_h: f32 = if on && over >= 1.0 { 24.0 } else { 0.0 };
+        let max_panel_h: f32 = (win_rect.height() - 126.0).max(196.0);
+        let desired_sliders_h: f32 = if narrow { 356.0 } else { 250.0 };
+        let panel_h = (84.0_f32 + warn_h + desired_sliders_h).min(max_panel_h);
+        let sliders_h = (panel_h - 84.0 - warn_h).max(112.0);
         let panel_rect = Rect::from_min_size(
             Pos2::new(
                 win_rect.center().x - panel_w * 0.5,
@@ -1848,12 +2457,13 @@ impl SheetsState {
                 child.add_space(12.0);
                 let alpha = if on { 1.0 } else { 0.48 };
                 if narrow {
-                    let row_h = 168.0;
+                    let row_h = ((sliders_h - 16.0) * 0.5).clamp(84.0, 168.0);
                     self.draw_eq_row(&mut child, 0..6, row_h, preamp, &amps, alpha, p);
                     child.add_space(12.0);
                     self.draw_eq_row(&mut child, 6..11, row_h, preamp, &amps, alpha, p);
                 } else {
-                    self.draw_eq_row(&mut child, 0..11, 246.0, preamp, &amps, alpha, p);
+                    let row_h = (sliders_h - 4.0).clamp(112.0, 246.0);
+                    self.draw_eq_row(&mut child, 0..11, row_h, preamp, &amps, alpha, p);
                 }
             });
 
@@ -2120,12 +2730,14 @@ impl SheetsState {
                 );
                 painter.rect_filled(knob_r, CornerRadius::same(3), with_alpha(knob_col, alpha));
 
-                // Перетаскивание / клик / двойной клик (сброс)
+                // Перетаскивание / клик / двойной клик (сброс); обновляем только при реальном изменении значения
                 if resp.double_clicked() {
-                    if i == 0 {
-                        PLAYER.set_eq_preamp(reset);
-                    } else {
-                        PLAYER.set_eq_band(i - 1, reset);
+                    if (val - reset).abs() > 0.01 {
+                        if i == 0 {
+                            PLAYER.set_eq_preamp(reset);
+                        } else {
+                            PLAYER.set_eq_band(i - 1, reset);
+                        }
                     }
                 } else if resp.dragged() || resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
@@ -2134,19 +2746,23 @@ impl SheetsState {
                         let now = now_ms();
                         let (prev_t, prev_v) = self.eq_last_click[i];
                         if resp.clicked() && now - prev_t < 320 && (nv - prev_v).abs() <= 2.0 {
-                            if i == 0 {
-                                PLAYER.set_eq_preamp(reset);
-                            } else {
-                                PLAYER.set_eq_band(i - 1, reset);
+                            if (val - reset).abs() > 0.01 {
+                                if i == 0 {
+                                    PLAYER.set_eq_preamp(reset);
+                                } else {
+                                    PLAYER.set_eq_band(i - 1, reset);
+                                }
                             }
                         } else {
                             if resp.clicked() {
                                 self.eq_last_click[i] = (now, nv);
                             }
-                            if i == 0 {
-                                PLAYER.set_eq_preamp(nv);
-                            } else {
-                                PLAYER.set_eq_band(i - 1, nv);
+                            if (nv - val).abs() > 0.01 {
+                                if i == 0 {
+                                    PLAYER.set_eq_preamp(nv);
+                                } else {
+                                    PLAYER.set_eq_band(i - 1, nv);
+                                }
                             }
                         }
                     }
@@ -2203,6 +2819,34 @@ fn paint_rainbow_disc(painter: &egui::Painter, center: Pos2, rad: f32) {
 
 fn sub_ink(p: &Palette) -> Color32 {
     with_alpha(p.txt, if p.dark { 0.54 } else { 0.56 })
+}
+
+fn fmt_listened_short(ms: u64) -> String {
+    let mins = ms / 60_000;
+    if mins < 60 {
+        format!("{mins} мин")
+    } else {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h} ч")
+        } else {
+            format!("{h} ч {m} мин")
+        }
+    }
+}
+
+fn plays_label(n: u64) -> String {
+    let m100 = n % 100;
+    let m10 = n % 10;
+    let word = if (11..=14).contains(&m100) {
+        "раз"
+    } else if (2..=4).contains(&m10) {
+        "раза"
+    } else {
+        "раз"
+    };
+    format!("{n} {word}")
 }
 
 struct ServiceRowLayout { text: Rect, actions: Rect }
@@ -2560,7 +3204,13 @@ fn compact_primary_btn(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
-        lerp_c(p.acc, Color32::WHITE, 0.08)
+        let [r, g, b, _] = crate::ui::theme::to_straight_srgba(p.acc);
+        let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        if lum > 0.72 {
+            lerp_c(p.acc, Color32::BLACK, 0.12)
+        } else {
+            lerp_c(p.acc, Color32::WHITE, 0.08)
+        }
     } else {
         p.acc
     };
@@ -2581,6 +3231,45 @@ fn compact_primary_btn(
     ui.painter()
         .text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, text, font, p.acc_ink);
     resp
+}
+
+fn encode_qr_matrix(url: &str) -> Option<(usize, Vec<bool>)> {
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let dim = code.width();
+    let mods: Vec<bool> = code
+        .to_colors()
+        .into_iter()
+        .map(|c| matches!(c, qrcode::Color::Dark))
+        .collect();
+    Some((dim, mods))
+}
+
+fn paint_qr_code(painter: &egui::Painter, rect: Rect, dim: usize, mods: &[bool]) {
+    if dim == 0 || mods.len() < dim * dim {
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::same(R_SM as u8), Color32::WHITE);
+    let quiet = 8.0_f32;
+    let inner = rect.shrink(quiet);
+    let cell = (inner.width().min(inner.height()) / dim as f32).max(1.0);
+    let used = cell * dim as f32;
+    let ox = inner.center().x - used * 0.5;
+    let oy = inner.center().y - used * 0.5;
+    let dark = Color32::from_rgb(14, 14, 16);
+    for y in 0..dim {
+        for x in 0..dim {
+            if mods[y * dim + x] {
+                let r = Rect::from_min_max(
+                    Pos2::new(ox + x as f32 * cell, oy + y as f32 * cell),
+                    Pos2::new(
+                        ox + (x + 1) as f32 * cell + 0.35,
+                        oy + (y + 1) as f32 * cell + 0.35,
+                    ),
+                );
+                painter.rect_filled(r, CornerRadius::ZERO, dark);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

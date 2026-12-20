@@ -94,7 +94,7 @@ pub fn draw_player_bar(
     let track = PLAYER.current();
     let cover_url = track.as_ref().and_then(|t| t.small_cover());
     let cov_sz = if tight { 48.0 } else { 58.0 };
-    let (text_left, burst_origin) = if let Some(url) = cover_url {
+    let (text_left, burst_origin) = if track.is_some() {
         let cov_rect = Rect::from_min_size(
             Pos2::new(left_rect.left(), cy - cov_sz * 0.5),
             Vec2::splat(cov_sz),
@@ -110,13 +110,13 @@ pub fn draw_player_bar(
             cov_rect,
             R_MD,
             false,
-            Some(url),
+            cover_url,
             Ic::Note,
             images,
             atlas,
             p,
         );
-        if cov_resp.clicked() && track.is_some() {
+        if cov_resp.clicked() {
             nav.go(Screen::Home);
             post_ui(UiCmd::EnterImmersion(true));
         }
@@ -363,7 +363,7 @@ pub fn draw_player_bar(
         }
 
         // Эквалайзер
-        let eq_active = PLAYER.eq_on() || nav.sheet == Some(Sheet::Eq);
+        let eq_open = nav.sheet == Some(Sheet::Eq);
         if icon_btn(
             ui,
             p,
@@ -371,7 +371,7 @@ pub fn draw_player_bar(
             Ic::Eq,
             34.0,
             17.0,
-            eq_active,
+            eq_open,
             None,
             false,
             Some("Эквалайзер"),
@@ -597,7 +597,11 @@ pub fn draw_seek(
                 let f = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
                 PLAYER.seek((f * len as f32) as i64);
             }
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            st.drag_frac = None;
         }
+    } else {
+        st.drag_frac = None;
     }
 
     let frac = st.drag_frac.unwrap_or_else(|| {
@@ -900,26 +904,38 @@ pub fn draw_mini_player(
             .as_ref()
             .map(|t| LIBRARY.is_disliked(t))
             .unwrap_or(false);
+        let has_track = track.is_some();
         let idle_tint = with_alpha(p.txt, 0.86);
+        let dim_tint = with_alpha(p.txt, 0.28);
 
-        if icon_btn(
-            ui,
-            p,
-            atlas,
-            if liked { Ic::HeartOn } else { Ic::Heart },
-            40.0,
-            20.0,
-            false,
-            if liked { Some(p.acc) } else { Some(idle_tint) },
-            false,
-            Some(if liked {
-                "Убрать из избранного"
-            } else {
-                "В избранное"
-            }),
-        )
-        .clicked()
-        {
+        let like_clicked = ui
+            .add_enabled_ui(has_track, |ui| {
+                icon_btn(
+                    ui,
+                    p,
+                    atlas,
+                    if liked { Ic::HeartOn } else { Ic::Heart },
+                    40.0,
+                    20.0,
+                    false,
+                    Some(if !has_track {
+                        dim_tint
+                    } else if liked {
+                        p.acc
+                    } else {
+                        idle_tint
+                    }),
+                    false,
+                    has_track.then_some(if liked {
+                        "Убрать из избранного"
+                    } else {
+                        "В избранное"
+                    }),
+                )
+            })
+            .inner
+            .clicked();
+        if like_clicked {
             if let Some(ref t) = track {
                 PLAYER.toggle_like(t.clone());
                 if !liked {
@@ -974,24 +990,34 @@ pub fn draw_mini_player(
         if next_r.clicked() {
             PLAYER.next();
         }
-        if icon_btn(
-            ui,
-            p,
-            atlas,
-            if disliked { Ic::DislikeOn } else { Ic::Dislike },
-            40.0,
-            20.0,
-            false,
-            if disliked { Some(p.acc) } else { Some(idle_tint) },
-            false,
-            Some(if disliked {
-                "Убрать из «Не нравится»"
-            } else {
-                "Не нравится"
-            }),
-        )
-        .clicked()
-        {
+        let dislike_clicked = ui
+            .add_enabled_ui(has_track, |ui| {
+                icon_btn(
+                    ui,
+                    p,
+                    atlas,
+                    if disliked { Ic::DislikeOn } else { Ic::Dislike },
+                    40.0,
+                    20.0,
+                    false,
+                    Some(if !has_track {
+                        dim_tint
+                    } else if disliked {
+                        p.acc
+                    } else {
+                        idle_tint
+                    }),
+                    false,
+                    has_track.then_some(if disliked {
+                        "Убрать из «Не нравится»"
+                    } else {
+                        "Не нравится"
+                    }),
+                )
+            })
+            .inner
+            .clicked();
+        if dislike_clicked {
             if let Some(ref t) = track {
                 PLAYER.toggle_dislike(t.clone());
             }

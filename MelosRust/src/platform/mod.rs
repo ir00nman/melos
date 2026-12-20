@@ -1,5 +1,3 @@
-pub mod chromium;
-
 use crate::audio::engine::DeckStatus;
 use crate::audio::player::PLAYER;
 use crate::core::model::Track;
@@ -364,6 +362,47 @@ fn is_linux_appimage() -> bool {
     false
 }
 
+fn is_trusted_update_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h.ends_with(".github.com")
+        || h == "githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+fn asset_matches_arch(lower_name: &str, arch: &str) -> bool {
+    match arch {
+        "aarch64" => lower_name.contains("arm64") || lower_name.contains("aarch64"),
+        _ => {
+            lower_name.contains("x86_64")
+                || lower_name.contains("x64")
+                || lower_name.contains("amd64")
+                || lower_name.contains("intel")
+        }
+    }
+}
+
+fn asset_has_other_arch(lower_name: &str, arch: &str) -> bool {
+    match arch {
+        "aarch64" => {
+            lower_name.contains("x86_64")
+                || lower_name.contains("x64")
+                || lower_name.contains("amd64")
+                || lower_name.contains("intel")
+        }
+        _ => lower_name.contains("arm64") || lower_name.contains("aarch64"),
+    }
+}
+
 fn pick_asset_for_platform(
     assets: &[(String, String, u64)],
     os: &str,
@@ -380,14 +419,21 @@ fn pick_asset_for_platform(
 
     match os {
         "macos" => {
-            find_first(&|n| n.ends_with(".dmg") && !n.contains("kotlin"))
-                .or_else(|| find_first(&|n| n.ends_with(".pkg")))
-                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("macos")))
+            // Сначала ищем точное совпадение архитектуры, затем универсальный (без тега чужой архитектуры)
+            find_first(&|n| n.ends_with(".dmg") && !n.contains("kotlin") && asset_matches_arch(n, arch))
+                .or_else(|| find_first(&|n| n.ends_with(".dmg") && !n.contains("kotlin") && !asset_has_other_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".pkg") && asset_matches_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".pkg") && !asset_has_other_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("macos") && asset_matches_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("macos") && !asset_has_other_arch(n, arch)))
         }
         "windows" => {
-            find_first(&|n| n.ends_with(".exe") && !n.contains("setup"))
-                .or_else(|| find_first(&|n| n.ends_with(".exe")))
-                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("windows")))
+            find_first(&|n| n.ends_with(".exe") && !n.contains("setup") && asset_matches_arch(n, arch))
+                .or_else(|| find_first(&|n| n.ends_with(".exe") && !n.contains("setup") && !asset_has_other_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".exe") && asset_matches_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".exe") && !asset_has_other_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("windows") && asset_matches_arch(n, arch)))
+                .or_else(|| find_first(&|n| n.ends_with(".zip") && n.contains("windows") && !asset_has_other_arch(n, arch)))
         }
         "linux" => {
             let (arch_tok, deb_arch) = match arch {
@@ -482,8 +528,11 @@ async fn download_release_asset(
     expected_size: u64,
 ) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
 
+    if !is_trusted_update_url(url) {
+        anyhow::bail!("Недоверенный URL обновления");
+    }
     let resp = HTTP
         .get(url)
         .timeout(Duration::from_secs(600))
@@ -492,42 +541,53 @@ async fn download_release_asset(
     if !resp.status().is_success() {
         anyhow::bail!("HTTP {}", resp.status().as_u16());
     }
+    if !is_trusted_update_url(resp.url().as_str()) {
+        anyhow::bail!("Редирект обновления на недоверенный хост");
+    }
     let total = resp.content_length().unwrap_or(expected_size);
     let part = dest.with_extension(format!(
         "{}.part",
         dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
     ));
-    let mut file = std::fs::File::create(&part)?;
+    let mut file = tokio::fs::File::create(&part).await?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_ui_ms: i64 = 0;
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes)?;
-        downloaded += bytes.len() as u64;
-        let now = now_ms();
-        if now - last_ui_ms >= 50 || (total > 0 && downloaded >= total) {
-            last_ui_ms = now;
-            let progress = if total > 0 {
-                (downloaded as f32 / total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            *UPDATER.state.write() = UpdateState::Downloading {
-                version: version.to_string(),
-                progress,
-                downloaded,
-                total,
-            };
+    let dl_res: anyhow::Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+            let now = now_ms();
+            if now - last_ui_ms >= 50 || (total > 0 && downloaded >= total) {
+                last_ui_ms = now;
+                let progress = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                *UPDATER.state.write() = UpdateState::Downloading {
+                    version: version.to_string(),
+                    progress,
+                    downloaded,
+                    total,
+                };
+            }
         }
+        file.flush().await?;
+        Ok(())
     }
-    file.flush()?;
+    .await;
     drop(file);
-
-    if downloaded < 512 * 1024 {
+    if let Err(e) = dl_res {
         let _ = std::fs::remove_file(&part);
-        anyhow::bail!("Файл обновления повреждён или слишком мал ({downloaded} Б)");
+        return Err(e);
+    }
+
+    if downloaded < 512 * 1024 || (total > 0 && downloaded != total) {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!("Файл обновления повреждён или недокачан ({downloaded}/{total} Б)");
     }
     let _ = std::fs::remove_file(dest);
     std::fs::rename(&part, dest)?;
@@ -616,6 +676,20 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
                     .stderr(Stdio::null())
                     .status();
 
+                // Проверяем целостность подписи нового бандла до замены текущего приложения
+                let sig_ok = Command::new("codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&staged_app)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !sig_ok {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    anyhow::bail!("Проверка подписи нового Melos.app не пройдена");
+                }
+
+                // Атомарная замена через резервную копию с откатом при ошибке; не трогаем живой процесс
                 let script = r#"
 pid="$1"; src="$2"; dst="$3"; dmg="$4"; stg="$5"
 i=0
@@ -623,7 +697,21 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   sleep 0.1
   i=$((i + 1))
 done
-rm -rf "$dst" && ditto "$src" "$dst" && xattr -cr "$dst" 2>/dev/null || true
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf "$stg" "$dmg" 2>/dev/null || true
+  exit 1
+fi
+bak="${dst}.melos-bak-${pid}"
+rm -rf "$bak" 2>/dev/null || true
+if mv "$dst" "$bak"; then
+  if ditto "$src" "$dst"; then
+    xattr -cr "$dst" 2>/dev/null || true
+    rm -rf "$bak" 2>/dev/null || true
+  else
+    rm -rf "$dst" 2>/dev/null || true
+    mv "$bak" "$dst" 2>/dev/null || true
+  fi
+fi
 rm -rf "$stg" "$dmg" 2>/dev/null || true
 open -a "$dst"
 "#;
@@ -668,17 +756,17 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
                     std::fs::copy(path, &staged)?;
                     let _ = std::fs::remove_file(path);
 
+                    // Передаём пути строго через переменные окружения (без batch-инъекций и битого ping -n 1)
                     let bat = std::env::temp_dir().join(format!("melos-update-{pid}.cmd"));
-                    let cur_s = cur_exe.to_string_lossy().replace('"', "");
-                    let stg_s = staged.to_string_lossy().replace('"', "");
-                    let script = format!(
-                        "@echo off\r\nchcp 65001 >nul\r\nset \"PID={pid}\"\r\nset \"SRC={stg_s}\"\r\nset \"DST={cur_s}\"\r\nfor /L %%i in (1,1,60) do (\r\n  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul || goto :replace\r\n  ping -n 1 -w 250 127.0.0.1 >nul\r\n)\r\n:replace\r\nfor /L %%i in (1,1,30) do (\r\n  move /Y \"%SRC%\" \"%DST%\" >nul 2>nul && goto :launch\r\n  ping -n 1 -w 250 127.0.0.1 >nul\r\n)\r\n:launch\r\nstart \"\" \"%DST%\"\r\ndel \"%~f0\" >nul 2>nul\r\n"
-                    );
+                    let script = "@echo off\r\nchcp 65001 >nul\r\nfor /L %%i in (1,1,30) do (\r\n  tasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul || goto :replace\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ntasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul && goto :abort\r\n:replace\r\nfor /L %%i in (1,1,20) do (\r\n  move /Y \"%MELOS_UPD_SRC%\" \"%MELOS_UPD_DST%\" >nul 2>nul && goto :launch\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ngoto :abort\r\n:launch\r\nstart \"\" \"%MELOS_UPD_DST%\"\r\n:abort\r\ndel \"%~f0\" >nul 2>nul\r\n";
                     std::fs::write(&bat, script)?;
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     Command::new("cmd")
                         .args(["/C"])
                         .arg(&bat)
+                        .env("MELOS_UPD_PID", pid.to_string())
+                        .env("MELOS_UPD_SRC", &staged)
+                        .env("MELOS_UPD_DST", &cur_exe)
                         .creation_flags(CREATE_NO_WINDOW)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -750,7 +838,11 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   sleep 0.1
   i=$((i + 1))
 done
-install -m 0755 "$src" "$dst"
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf "$stg" "$arc" 2>/dev/null || true
+  exit 1
+fi
+install -m 0755 "$src" "${dst}.new" && mv -f "${dst}.new" "$dst"
 rm -rf "$stg" "$arc" 2>/dev/null || true
 nohup "$dst" </dev/null >/dev/null 2>&1 &
 "#;
@@ -993,6 +1085,7 @@ impl MediaKeyBridge {
             self.last_track_id = tid.to_string();
             track_changed = true;
             if let Some(t) = track {
+                let full_title = t.full_title();
                 let artists = t.artists_str();
                 let dur = if t.duration_ms > 0 {
                     Some(Duration::from_millis(t.duration_ms as u64))
@@ -1002,7 +1095,7 @@ impl MediaKeyBridge {
                 let raw_cover = t.big_cover_url.as_deref().or(t.small_cover_url.as_deref());
                 let cover_owned: Option<String> = raw_cover.map(normalize_media_cover_url);
                 let meta = MediaMetadata {
-                    title: Some(&t.title),
+                    title: Some(&full_title),
                     artist: Some(&artists),
                     album: t.album_name.as_deref(),
                     cover_url: cover_owned.as_deref(),
@@ -1010,7 +1103,7 @@ impl MediaKeyBridge {
                 };
                 if mc.set_metadata(meta).is_err() && cover_owned.is_some() {
                     let _ = mc.set_metadata(MediaMetadata {
-                        title: Some(&t.title),
+                        title: Some(&full_title),
                         artist: Some(&artists),
                         album: t.album_name.as_deref(),
                         cover_url: None,
@@ -1038,9 +1131,14 @@ impl MediaKeyBridge {
             self.last_pos_sync_ms = now;
             self.last_synced_pos_ms = cur_pos;
             let prog = Some(MediaPosition(Duration::from_millis(cur_pos as u64)));
+            // При Opening/Buffering сохраняем Playing, чтобы системный виджет Now Playing/SMTC/MPRIS не мигал в Stopped
             let pb = match status {
-                DeckStatus::Playing => MediaPlayback::Playing { progress: prog },
-                DeckStatus::Paused => MediaPlayback::Paused { progress: prog },
+                DeckStatus::Playing | DeckStatus::Opening | DeckStatus::Buffering
+                    if track.is_some() =>
+                {
+                    MediaPlayback::Playing { progress: prog }
+                }
+                DeckStatus::Paused if track.is_some() => MediaPlayback::Paused { progress: prog },
                 _ => MediaPlayback::Stopped,
             };
             let _ = mc.set_playback(pb);
@@ -1068,7 +1166,7 @@ fn normalize_media_cover_url(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, normalize_media_cover_url, pick_asset_for_platform};
+    use super::{is_newer, is_trusted_update_url, normalize_media_cover_url, pick_asset_for_platform};
 
     #[test]
     fn semver_comparison_handles_releases_and_prereleases() {
@@ -1083,13 +1181,13 @@ mod tests {
     #[test]
     fn release_asset_picker_selects_direct_installers_per_os() {
         let assets = vec![
-            ("Melos.dmg".into(), "https://example.com/Melos.dmg".into(), 8_000_000),
-            ("Melos.pkg".into(), "https://example.com/Melos.pkg".into(), 8_000_000),
-            ("Melos-windows-x64.exe".into(), "https://example.com/Melos-windows-x64.exe".into(), 20_000_000),
-            ("Melos-windows-x64.zip".into(), "https://example.com/Melos-windows-x64.zip".into(), 9_000_000),
-            ("Melos-linux-x86_64.tar.gz".into(), "https://example.com/Melos-linux-x86_64.tar.gz".into(), 12_000_000),
-            ("Melos-linux-x86_64.AppImage".into(), "https://example.com/Melos-linux-x86_64.AppImage".into(), 14_000_000),
-            ("melos_amd64.deb".into(), "https://example.com/melos_amd64.deb".into(), 9_000_000),
+            ("Melos.dmg".into(), "https://github.com/r/Melos.dmg".into(), 8_000_000),
+            ("Melos.pkg".into(), "https://github.com/r/Melos.pkg".into(), 8_000_000),
+            ("Melos-windows-x64.exe".into(), "https://github.com/r/Melos-windows-x64.exe".into(), 20_000_000),
+            ("Melos-windows-x64.zip".into(), "https://github.com/r/Melos-windows-x64.zip".into(), 9_000_000),
+            ("Melos-linux-x86_64.tar.gz".into(), "https://github.com/r/Melos-linux-x86_64.tar.gz".into(), 12_000_000),
+            ("Melos-linux-x86_64.AppImage".into(), "https://github.com/r/Melos-linux-x86_64.AppImage".into(), 14_000_000),
+            ("melos_amd64.deb".into(), "https://github.com/r/melos_amd64.deb".into(), 9_000_000),
         ];
         assert_eq!(
             pick_asset_for_platform(&assets, "macos", "aarch64", false, false).map(|a| a.0),
@@ -1111,6 +1209,37 @@ mod tests {
             pick_asset_for_platform(&assets, "linux", "x86_64", false, true).map(|a| a.0),
             Some("Melos-linux-x86_64.AppImage".to_string())
         );
+    }
+
+    #[test]
+    fn release_asset_picker_respects_arch_and_trusted_urls() {
+        let arch_assets = vec![
+            ("Melos-macos-x86_64.dmg".into(), "https://github.com/r/Melos-macos-x86_64.dmg".into(), 8_000_000),
+            ("Melos-macos-arm64.dmg".into(), "https://github.com/r/Melos-macos-arm64.dmg".into(), 8_000_000),
+            ("Melos-windows-arm64.exe".into(), "https://github.com/r/Melos-windows-arm64.exe".into(), 12_000_000),
+            ("Melos-windows-x64.exe".into(), "https://github.com/r/Melos-windows-x64.exe".into(), 12_000_000),
+        ];
+        assert_eq!(
+            pick_asset_for_platform(&arch_assets, "macos", "aarch64", false, false).map(|a| a.0),
+            Some("Melos-macos-arm64.dmg".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&arch_assets, "macos", "x86_64", false, false).map(|a| a.0),
+            Some("Melos-macos-x86_64.dmg".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&arch_assets, "windows", "aarch64", false, false).map(|a| a.0),
+            Some("Melos-windows-arm64.exe".to_string())
+        );
+        assert_eq!(
+            pick_asset_for_platform(&arch_assets, "windows", "x86_64", false, false).map(|a| a.0),
+            Some("Melos-windows-x64.exe".to_string())
+        );
+
+        assert!(is_trusted_update_url("https://github.com/ir00nman/melos/releases/download/v1.0.17/Melos.dmg"));
+        assert!(is_trusted_update_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        assert!(!is_trusted_update_url("http://github.com/foo/bar"));
+        assert!(!is_trusted_update_url("https://evil-github.com/Melos.dmg"));
     }
 
     #[test]

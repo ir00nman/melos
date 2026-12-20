@@ -65,6 +65,7 @@ pub enum Sheet {
 // ── Thread-safe UI event queue (used by SmartNav, media keys, background tasks) ──
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub enum UiCmd {
     Go(Screen),
     SelectSection(String),
@@ -122,6 +123,7 @@ impl PinsStore {
     }
 
     pub fn toggle(&self, node: &NodeItem) -> bool {
+        static PIN_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
         let now_pinned;
         let text = {
             let mut l = self.list.write();
@@ -135,17 +137,20 @@ impl PinsStore {
             serde_json::to_string(&*l).unwrap_or_else(|_| "[]".into())
         };
         let f = PATHS.file("pins-rust.json");
-        std::thread::spawn(move || {
+        RUNTIME.spawn_blocking(move || {
+            let _g = PIN_IO.lock();
             let _ = atomic_write_text(&f, &text);
         });
         now_pinned
     }
 
     pub fn remember_last(&self, node: &NodeItem) {
+        static LAST_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
         *self.last.write() = Some(node.clone());
         if let Ok(text) = serde_json::to_string(node) {
             let f = PATHS.file("last-node-rust.json");
-            std::thread::spawn(move || {
+            RUNTIME.spawn_blocking(move || {
+                let _g = LAST_IO.lock();
                 let _ = atomic_write_text(&f, &text);
             });
         }
@@ -197,9 +202,11 @@ impl NavState {
     }
 
     fn persist_current(&self) {
+        static NAV_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
         if let Ok(text) = serde_json::to_string(self.current()) {
             let f = PATHS.file("last-screen-rust.json");
-            std::thread::spawn(move || {
+            RUNTIME.spawn_blocking(move || {
+                let _g = NAV_IO.lock();
                 let _ = atomic_write_text(&f, &text);
             });
         }
@@ -333,10 +340,6 @@ impl ImmersionState {
             last_playing_ms: 0,
             layout_target: 0.0,
         }
-    }
-
-    pub fn enabled_now(&self, auto_enabled: bool) -> bool {
-        auto_enabled || self.manual || self.locked || self.depth > 0.002
     }
 
     pub fn wake(&mut self, force: bool) -> bool {
@@ -1026,7 +1029,8 @@ pub struct LyricsTracker {
     pub media_id: String,
     pub loading: bool,
     pub lyrics: Option<Lyrics>,
-    result: Arc<Mutex<Option<(String, Option<Lyrics>)>>>,
+    req_gen: Arc<std::sync::atomic::AtomicU64>,
+    result: Arc<Mutex<Option<(u64, String, Option<Lyrics>)>>>,
 }
 
 impl LyricsTracker {
@@ -1035,6 +1039,7 @@ impl LyricsTracker {
             media_id: String::new(),
             loading: false,
             lyrics: None,
+            req_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             result: Arc::new(Mutex::new(None)),
         }
     }
@@ -1047,8 +1052,9 @@ impl LyricsTracker {
     }
 
     pub fn update(&mut self, ctx: &egui::Context, track: Option<&Track>) {
-        if let Some((mid, lyr)) = self.result.lock().take() {
-            if mid == self.media_id {
+        let cur_gen = self.req_gen.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((gen, mid, lyr)) = self.result.lock().take() {
+            if gen == cur_gen && mid == self.media_id {
                 if let Some(ref found) = lyr {
                     if let Some(ref synced) = found.synced {
                         let timings: Vec<LyricTiming> = synced
@@ -1069,6 +1075,11 @@ impl LyricsTracker {
         if target_id == self.media_id {
             return;
         }
+        let next_gen = self
+            .req_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.result.lock() = None;
         self.media_id = target_id.to_string();
         self.lyrics = None;
         let Some(tr) = track.cloned() else {
@@ -1077,12 +1088,16 @@ impl LyricsTracker {
         };
         self.loading = true;
         let res = self.result.clone();
+        let req_gen = self.req_gen.clone();
         let ctx_c = ctx.clone();
         RUNTIME.spawn(async move {
             let mid = tr.media_id.clone();
             let found = crate::lyrics::find_lyrics(&tr).await;
-            *res.lock() = Some((mid, found));
-            ctx_c.request_repaint();
+            // Записываем результат только если запрос всё ещё актуален (защита от гонки при быстром пропуске)
+            if req_gen.load(std::sync::atomic::Ordering::Acquire) == next_gen {
+                *res.lock() = Some((next_gen, mid, found));
+                ctx_c.request_repaint();
+            }
         });
     }
 }

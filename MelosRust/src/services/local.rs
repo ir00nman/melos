@@ -9,12 +9,17 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 use md5::{Digest, Md5};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
 use walkdir::WalkDir;
 
 const AUDIO_EXTS: &[&str] = &[
@@ -38,22 +43,24 @@ pub struct LocalEntry {
     pub cover: Option<String>,
 }
 
-static INVALIDATED: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+static INVALIDATE_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub fn invalidate_local_index() {
-    *INVALIDATED.lock() = true;
+    INVALIDATE_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 pub struct LocalService {
     prefs: Arc<JsonStore>,
-    index: RwLock<Option<Vec<LocalEntry>>>,
+    index: Arc<RwLock<Option<(u64, Vec<LocalEntry>)>>>,
+    scan_lock: Arc<Mutex<()>>,
 }
 
 impl LocalService {
     pub fn new() -> Self {
         Self {
             prefs: prefs_for("local"),
-            index: RwLock::new(None),
+            index: Arc::new(RwLock::new(None)),
+            scan_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -85,20 +92,33 @@ impl LocalService {
         hex::encode(&d[..8])
     }
 
-    fn entries(&self) -> Vec<LocalEntry> {
-        if *INVALIDATED.lock() {
-            *self.index.write() = None;
-            *INVALIDATED.lock() = false;
+    async fn entries_async(&self) -> Vec<LocalEntry> {
+        let cur_gen = INVALIDATE_GEN.load(Ordering::Acquire);
+        if let Some((gen, ref list)) = *self.index.read() {
+            if gen == cur_gen {
+                return list.clone();
+            }
         }
-        if let Some(list) = self.index.read().as_ref() {
-            return list.clone();
-        }
-        let scanned = self.scan();
-        *self.index.write() = Some(scanned.clone());
-        scanned
+        let folders = self.folders();
+        let index_arc = self.index.clone();
+        let lock_arc = self.scan_lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _g = lock_arc.lock();
+            let latest_gen = INVALIDATE_GEN.load(Ordering::Acquire);
+            if let Some((gen, ref list)) = *index_arc.read() {
+                if gen == latest_gen {
+                    return list.clone();
+                }
+            }
+            let scanned = Self::scan_folders(&folders);
+            *index_arc.write() = Some((latest_gen, scanned.clone()));
+            scanned
+        })
+        .await
+        .unwrap_or_default()
     }
 
-    fn scan(&self) -> Vec<LocalEntry> {
+    fn scan_folders(folders: &[PathBuf]) -> Vec<LocalEntry> {
         let idx_file = PATHS.cache.join("local-index.json");
         let cached: HashMap<String, LocalEntry> = fs::read_to_string(&idx_file)
             .ok()
@@ -112,7 +132,7 @@ impl LocalService {
         let mut seen = HashSet::new();
         let mut result = Vec::new();
 
-        for root in self.folders() {
+        for root in folders {
             if !root.is_dir() {
                 continue;
             }
@@ -207,7 +227,12 @@ impl LocalService {
                         .local_covers_dir()
                         .join(format!("{}.jpg", Self::short_hash(&key)));
                     if !out.exists() {
-                        let _ = fs::write(&out, pic.data());
+                        let tmp = out.with_extension(format!("tmp.{}", std::process::id()));
+                        if fs::write(&tmp, pic.data()).is_ok() {
+                            if fs::rename(&tmp, &out).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        }
                     }
                     url::Url::from_file_path(&out).ok().map(|u| u.to_string())
                 })
@@ -218,6 +243,10 @@ impl LocalService {
                         .clone()
                 });
 
+            let mut duration_ms = props.duration().as_millis() as i64;
+            if duration_ms <= 0 {
+                duration_ms = Self::probe_symphonia_duration_ms(p);
+            }
             return LocalEntry {
                 path: p.to_string_lossy().to_string(),
                 modified,
@@ -228,11 +257,16 @@ impl LocalService {
                 year,
                 track_no,
                 genre,
-                duration_ms: props.duration().as_millis() as i64,
+                duration_ms,
                 bitrate: props.audio_bitrate(),
                 cover,
             };
         }
+        let duration_ms = Self::probe_symphonia_duration_ms(p);
+        let cover = dir_covers
+            .entry(parent_str)
+            .or_insert_with(|| p.parent().and_then(find_dir_cover))
+            .clone();
         LocalEntry {
             path: p.to_string_lossy().to_string(),
             modified,
@@ -243,10 +277,39 @@ impl LocalService {
             year: None,
             track_no: None,
             genre: None,
-            duration_ms: 0,
+            duration_ms,
             bitrate: None,
-            cover: None,
+            cover,
         }
+    }
+
+    fn probe_symphonia_duration_ms(p: &Path) -> i64 {
+        let Ok(file) = fs::File::open(p) else { return 0 };
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let Ok(probed) = symphonia::default::get_probe().format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        ) else {
+            return 0;
+        };
+        let Some(track) = probed.format.default_track() else {
+            return 0;
+        };
+        let rate = track.codec_params.sample_rate.unwrap_or(0);
+        if rate == 0 {
+            return 0;
+        }
+        track
+            .codec_params
+            .n_frames
+            .map(|n| ((n as f64 / rate as f64) * 1000.0).round() as i64)
+            .unwrap_or(0)
     }
 
     pub fn entry_to_track(e: &LocalEntry) -> Track {
@@ -334,6 +397,7 @@ impl LocalService {
         } else {
             snap.title.clone()
         };
+        let kbps = if ext == "flac" || ext == "wav" { 1411 } else { 320 };
         Some(Track {
             id: raw_id.to_string(),
             service_id: service_id.clone(),
@@ -348,7 +412,7 @@ impl LocalService {
                 "downloaded",
                 Some(u.to_string()),
                 ext,
-                320,
+                kbps,
                 StreamContainer::Progressive,
             )],
             album_id: None,
@@ -366,8 +430,8 @@ impl LocalService {
         })
     }
 
-    fn all_tracks(&self) -> Vec<Track> {
-        let mut entries = self.entries();
+    async fn all_tracks_async(&self) -> Vec<Track> {
+        let mut entries = self.entries_async().await;
         entries.sort_by(|a, b| {
             a.artist
                 .to_lowercase()
@@ -409,14 +473,15 @@ impl MusicService for LocalService {
             let rest = path.strip_prefix("local/").unwrap_or(&path);
             if let Some(tid) = rest.strip_prefix("track-") {
                 let t = self
-                    .all_tracks()
+                    .all_tracks_async()
+                    .await
                     .into_iter()
                     .find(|t| t.id == tid)
                     .ok_or_else(|| anyhow::anyhow!("Файл не найден"))?;
                 return Ok(NodeItem::from_track(t));
             }
             if let Some(aid) = rest.strip_prefix("album-") {
-                let all = self.all_tracks();
+                let all = self.all_tracks_async().await;
                 if let Some(t) = all.iter().find(|t| t.album_id.as_deref() == Some(aid)) {
                     let name = t.album_name.clone().unwrap_or_else(|| "Альбом".into());
                     let mut n = NodeItem::root("local", &format!("album-{aid}"), &name, NodeKind::Album, NodeKind::Track, false, false);
@@ -427,7 +492,7 @@ impl MusicService for LocalService {
                 }
             }
             if let Some(aid) = rest.strip_prefix("artist-") {
-                let all = self.all_tracks();
+                let all = self.all_tracks_async().await;
                 if let Some(t) = all.iter().find(|t| t.artist_ids.first().map(|s| s.as_str()) == Some(aid)) {
                     let name = t.artist_names.first().cloned().unwrap_or_else(|| "Исполнитель".into());
                     let mut n = NodeItem::root("local", &format!("artist-{aid}"), &name, NodeKind::Artist, NodeKind::Track, false, false);
@@ -448,12 +513,12 @@ impl MusicService for LocalService {
         Box::pin(async move {
             let rest = path.strip_prefix("local/").unwrap_or(&path);
             if rest == "tracks" {
-                return Ok(self.all_tracks().into_iter().map(NodeItem::from_track).collect());
+                return Ok(self.all_tracks_async().await.into_iter().map(NodeItem::from_track).collect());
             }
             if rest == "albums" {
                 let mut seen = HashSet::<String>::new();
                 let mut out = Vec::new();
-                for t in self.all_tracks() {
+                for t in self.all_tracks_async().await {
                     if let Some(aid) = t.album_id.clone() {
                         if seen.insert(aid.clone()) {
                             let name = t.album_name.clone().unwrap_or_else(|| "Без альбома".into());
@@ -471,7 +536,7 @@ impl MusicService for LocalService {
             if rest == "artists" {
                 let mut seen = HashSet::<String>::new();
                 let mut out = Vec::new();
-                for t in self.all_tracks() {
+                for t in self.all_tracks_async().await {
                     if let (Some(aid), Some(name)) = (t.artist_ids.first().cloned(), t.artist_names.first().cloned()) {
                         if seen.insert(aid.clone()) {
                             let mut n = NodeItem::root("local", &format!("artist-{aid}"), &name, NodeKind::Artist, NodeKind::Track, false, false);
@@ -488,7 +553,8 @@ impl MusicService for LocalService {
                 let q = urlencoding::decode(enc_q).unwrap_or_default().to_lowercase();
                 let words: Vec<&str> = q.split_whitespace().collect();
                 return Ok(self
-                    .all_tracks()
+                    .all_tracks_async()
+                    .await
                     .into_iter()
                     .filter(|t| {
                         let hay = format!(
@@ -505,7 +571,8 @@ impl MusicService for LocalService {
             }
             if let Some(aid) = rest.strip_prefix("album-") {
                 let mut tr: Vec<Track> = self
-                    .all_tracks()
+                    .all_tracks_async()
+                    .await
                     .into_iter()
                     .filter(|t| t.album_id.as_deref() == Some(aid))
                     .collect();
@@ -514,7 +581,8 @@ impl MusicService for LocalService {
             }
             if let Some(aid) = rest.strip_prefix("artist-") {
                 return Ok(self
-                    .all_tracks()
+                    .all_tracks_async()
+                    .await
                     .into_iter()
                     .filter(|t| t.artist_ids.first().map(|s| s.as_str()) == Some(aid))
                     .map(NodeItem::from_track)
@@ -528,7 +596,8 @@ impl MusicService for LocalService {
         let ids: HashSet<String> = media_ids.iter().map(|m| parse_media_id(m).1.to_string()).collect();
         Box::pin(async move {
             Ok(self
-                .all_tracks()
+                .all_tracks_async()
+                .await
                 .into_iter()
                 .filter(|t| ids.contains(&t.id))
                 .collect())

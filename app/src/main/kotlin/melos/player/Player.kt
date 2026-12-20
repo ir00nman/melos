@@ -825,9 +825,20 @@ object Player {
 
     fun toggleDislike(track: BaseTrack) {
         val on = !Library.isDisliked(track)
+        val isCur = _current.value?.mediaId == track.mediaId
+        val playedMs = if (isCur) positionMs().coerceAtLeast(0L) else null
+        var wasServiceLiked = false
         if (on) {
             Library.dislikes.addFirst(track.snap())
-            if (isLiked(track)) toggleLike(track)                                 // не нравится — значит и не «нравится»
+            if (isLiked(track)) {
+                val r = Services.forTrack(track)?.murglar?.nodeResolver
+                val canLike = r != null && runCatching { r.supportsLikes && NodeType.TRACK in r.likesMapping && track.nodeParameters.isLikeable }.getOrDefault(false)
+                if (canLike) {
+                    melos.library.ServiceLikes.mark(track, false)
+                    wasServiceLiked = true
+                }
+                Library.favorites.remove(track.mediaId)
+            }
             Toasts.shortNotify("Больше не включу «${track.title}» сам — включить можно вручную")
         } else {
             Library.dislikes.items.value.filter { it.mediaId == track.mediaId || (it.title == track.fullTitle && it.artists == track.artists) }
@@ -837,13 +848,17 @@ object Player {
         scope.launch {
             val murglar = Services.forTrack(track)?.murglar
             runCatching {
+                if (wasServiceLiked && murglar !is melos.builtin.ytm.YtmMurglar && murglar != null) {
+                    runCatching { murglar.nodeResolver.likeNode(track, false) }
+                }
                 when {
-                    murglar is melos.builtin.yandex.YandexMurglar -> murglar.dislike(track as FTrack, on)
+                    murglar is melos.builtin.yandex.YandexMurglar -> murglar.dislike(track as FTrack, on, playedMs)
+                    murglar is melos.builtin.ytm.YtmMurglar -> murglar.dislikeTrack(track.id, on)
                     on && supports(track, PlayerEvent.DislikeTrack::class) -> murglar!!.nodeResolver.handleEvent(PlayerEvent.DislikeTrack, track)
                 }
             }.onFailure { Log.w("Player", "dislike: ${it.message}") }
         }
-        if (on && _current.value?.mediaId == track.mediaId) next()                // играет сейчас — дальше
+        if (on && isCur) next()                // играет сейчас — дальше
     }
 
 

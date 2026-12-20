@@ -60,7 +60,9 @@ impl AudioSource {
         container: StreamContainer,
     ) -> Self {
         let ext = ext.into().to_lowercase();
-        let tier = if ext == "flac" || ext == "wav" || bitrate_kbps >= 1411 {
+        let tier = if bitrate_kbps >= 2000 {
+            QualityTier::HiRes
+        } else if ext == "flac" || ext == "wav" || bitrate_kbps >= 1411 {
             QualityTier::Lossless
         } else if bitrate_kbps >= 256 {
             QualityTier::High

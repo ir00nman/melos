@@ -14,7 +14,6 @@ use egui::{Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Pos2, Rect,
 use std::sync::Arc;
 
 pub const SIDEBAR_RAIL_W: f32 = 64.0;
-pub const SIDEBAR_FULL_W: f32 = 220.0;
 
 #[derive(Default)]
 pub struct GlideState {
@@ -67,6 +66,7 @@ pub struct SidebarAnim {
     width_animating: bool,
     last_pin_cut: Option<(f32, f32)>,
     last_nav_cut: Option<(f32, f32)>,
+    last_set_cut: Option<(f32, f32)>,
 }
 
 impl SidebarAnim {
@@ -78,6 +78,7 @@ impl SidebarAnim {
             width_animating: false,
             last_pin_cut: None,
             last_nav_cut: None,
+            last_set_cut: None,
         }
     }
 
@@ -182,6 +183,11 @@ pub fn draw_sidebar(
                 cuts.push((y0.max(rect.top()), y1.min(rect.bottom())));
             }
         }
+        if let Some((y0, y1)) = anim.last_set_cut {
+            if y1 > y0 {
+                cuts.push((y0.max(rect.top()), y1.min(rect.bottom())));
+            }
+        }
         cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     if cuts.is_empty() {
@@ -260,6 +266,7 @@ pub fn draw_sidebar(
     }
     anim.last_pin_cut = None;
     anim.last_nav_cut = None;
+    anim.last_set_cut = None;
 
     let visible = SERVICES.visible();
     let pinned: Vec<Arc<dyn MusicService>> = visible
@@ -317,20 +324,29 @@ pub fn draw_sidebar(
     }
     y += 40.0;
 
-    if !pinned.is_empty() {
+    let footer_h = 36.0;
+    let footer_top = rect.bottom() - 8.0 - footer_h;
+    let div2_y = footer_top - 6.0;
+
+    if !pinned.is_empty() && y + 38.0 < div2_y {
         y += 2.0;
         let item_h = 36.0;
         let gap = 2.0;
         let step = item_h + gap;
+        // На коротких окнах ограничиваем количество видимых закреплённых сервисов, чтобы не налезать на Настройки
+        let max_pin_h = (div2_y - y - 16.0).max(0.0);
+        let max_vis = ((max_pin_h + gap) / step).floor() as usize;
+        let shown_pinned = &pinned[..pinned.len().min(max_vis)];
+        if !shown_pinned.is_empty() {
         let list_top = y;
         let active_idx = active_svc
             .as_ref()
-            .and_then(|a| pinned.iter().position(|s| s.id() == a.id()));
+            .and_then(|a| shown_pinned.iter().position(|s| s.id() == a.id()));
 
         let mut hovered_idx = None;
         let mut clicked_svc: Option<(String, bool)> = None;
-        for (i, s) in pinned.iter().enumerate() {
-            let slot_bot = if i + 1 < pinned.len() { gap } else { 0.0 };
+        for (i, s) in shown_pinned.iter().enumerate() {
+            let slot_bot = if i + 1 < shown_pinned.len() { gap } else { 0.0 };
             let r = Rect::from_min_max(
                 Pos2::new(rect.left(), list_top + i as f32 * step),
                 Pos2::new(right_x, list_top + i as f32 * step + item_h + slot_bot),
@@ -375,7 +391,7 @@ pub fn draw_sidebar(
             );
         }
 
-        for (i, s) in pinned.iter().enumerate() {
+        for (i, s) in shown_pinned.iter().enumerate() {
             let on = active_idx == Some(i);
             let hov = hovered_idx == Some(i);
             let cy = list_top + i as f32 * step + item_h * 0.5;
@@ -422,26 +438,25 @@ pub fn draw_sidebar(
             }
         }
 
-        y = list_top + pinned.len() as f32 * step - gap + 2.0;
+        y = list_top + shown_pinned.len() as f32 * step - gap + 2.0;
         y += 9.0;
         ui.painter().line_segment(
             [Pos2::new(rect.left() + 14.0, y), Pos2::new(right_x - 14.0, y)],
             egui::Stroke::new(1.0_f32, with_alpha(p.bd, 0.35 * chrome_alpha)),
         );
         y += 2.0;
+        }
     }
 
-    let footer_h = 36.0;
-    let footer_top = rect.bottom() - 8.0 - footer_h;
-    let div2_y = footer_top - 6.0;
     ui.painter().line_segment(
         [Pos2::new(rect.left() + 14.0, div2_y), Pos2::new(right_x - 14.0, div2_y)],
         egui::Stroke::new(1.0_f32, with_alpha(p.bd, 0.45 * chrome_alpha)),
     );
 
-    let mid_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(right_x, div2_y - 5.0));
+    let mid_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(right_x, (div2_y - 5.0).max(y)));
     let groups = build_menu_groups(active_svc.as_ref(), nav);
 
+    if mid_rect.height() > 16.0 {
     let mut mid_ui = ui.new_child(egui::UiBuilder::new().max_rect(mid_rect));
     ScrollArea::vertical()
         .id_salt("sidebar_mid_scroll")
@@ -619,6 +634,7 @@ pub fn draw_sidebar(
                 }
             }
         });
+    }
 
     let set_rect = Rect::from_min_max(
         Pos2::new(rect.left(), footer_top),
@@ -633,12 +649,15 @@ pub fn draw_sidebar(
     let set_on = matches!(nav.current(), Screen::Settings);
     let pad_l = rect.left() + 12.0;
     if set_on {
+        let ty0 = snap_px(footer_top);
+        let ty1 = snap_px(footer_top + footer_h);
+        anim.last_set_cut = Some((ty0, ty1));
         paint_concave_tab_right(
             ui.painter(),
             pad_l,
             right_x,
-            footer_top,
-            footer_top + footer_h,
+            ty0,
+            ty1,
             10.0,
             9.0,
             mul_alpha(p.card, chrome_alpha),

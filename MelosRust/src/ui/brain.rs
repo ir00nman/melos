@@ -1607,7 +1607,20 @@ impl BrainEngine {
         self.active_at = now_ms();
     }
 
-    pub fn is_animating(&self) -> bool {
+    pub fn clear_transient(&mut self) {
+        self.say = None;
+        self.pending_say = None;
+        self.absorb = None;
+        self.tentacle.active = false;
+        self.waves.clear();
+        self.flash = None;
+        self.sparks.clear();
+    }
+
+    pub fn is_animating(&self, decorative: bool) -> bool {
+        if decorative {
+            return !self.waves.is_empty() || self.flash.is_some();
+        }
         self.say.is_some()
             || self.pending_say.is_some()
             || self.absorb.is_some()
@@ -1620,11 +1633,6 @@ impl BrainEngine {
     pub fn halo_tex(&mut self, ctx: &Context) -> &TextureHandle {
         self.ensure_textures(ctx);
         self.halo_tex.as_ref().unwrap()
-    }
-
-    pub fn circle_tex(&mut self, ctx: &Context) -> &TextureHandle {
-        self.ensure_textures(ctx);
-        self.circle_tex.as_ref().unwrap()
     }
 
     fn ensure_textures(&mut self, ctx: &Context) {
@@ -2561,8 +2569,17 @@ impl BrainEngine {
             v.into_iter().take(take).map(|(i, _)| i).collect()
         };
 
-        // 4) Подключение к клику (absorb) — пропускаем на декоративном 8%-фоне подэкранов
-        if !decorative {
+        // 4) Подключение к клику (absorb) — на декоративном фоне подэкранов сразу подчищаем устаревший absorb
+        if decorative {
+            if let Some(ab) = &self.absorb {
+                if (now - ab.start) as f32 >= ABSORB_MS {
+                    self.absorb = None;
+                }
+            }
+            if !self.sparks.is_empty() {
+                self.sparks.retain(|sp| (now - sp.born) < 900);
+            }
+        } else {
             if let Some(mut ab) = self.absorb.take() {
                 let f = (now - ab.start) as f32 / ABSORB_MS;
                 if f >= 1.0 {
@@ -2763,7 +2780,9 @@ impl BrainEngine {
         } else {
             cx
         };
-        if !decorative {
+        if decorative {
+            self.pending_say = None;
+        } else {
             if let Some(text) = self.pending_say.take() {
                 if motion {
                     self.say = layout_say(
