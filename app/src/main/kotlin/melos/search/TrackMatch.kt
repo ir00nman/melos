@@ -84,7 +84,7 @@ object TrackMatch {
         "speed" to listOf("sped up", "speed up", "speedup", "slowed", "reverb", "nightcore", "daycore", "8d", "bass boosted", "tiktok"),
         "extended" to listOf("extended", "club mix", "dub mix"),
     )
-    // Android ICU поддерживает Unicode \b из коробки и падает на флаге (?U); на JVM флаг (?U) нужен для кириллицы
+    // Флаг (?U) включает Unicode-границы \b для кириллицы на JVM
     private fun uRegex(pattern: String, ignoreCase: Boolean = false): Regex {
         val flag = if (ignoreCase) "(?iU)" else "(?U)"
         val fallback = if (ignoreCase) "(?i)" else ""

@@ -58,7 +58,7 @@ import melos.host.Service
 import melos.host.Services
 import melos.library.Library
 
-// Меню разделов и сервисов — общий файл: слева в окне на десктопе, в шторке на Android.
+// Меню разделов и сервисов слева в окне.
 
 private data class NavEntry(val label: String, val on: Boolean, val icon: ImageVector, val badge: String? = null, val onClick: () -> Unit)
 

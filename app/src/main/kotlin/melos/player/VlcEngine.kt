@@ -50,7 +50,6 @@ class VlcEngine(private val tap: Boolean, private val silent: Boolean = false) {
             fun bands(): List<Float> = nativeFactory.equalizer().bands()
         }
 
-        /** Та же цепочка вызовов, что и у libVLC на Android: factory.equalizer().newEqualizer() */
         val factory: EqSupport get() = EqSupport
         object EqSupport { fun equalizer(): EqFactory = EqFactory }
         fun preset(name: String): PlayerEqualizer = EqFactory.newEqualizer(name)

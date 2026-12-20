@@ -40,14 +40,6 @@ Melos (бывш. Flayer) — десктопный музыкальный пле�
 - **Живой тест на Windows** по чек-листу `packaging/windows/ПРОВЕРКА.md` — главное хвостовое дело.
 - Сборка MSI на Windows-машине (`build-msi.bat`).
 - Медиа-клавиши/SMTC, трей — сознательно вне объёма, можно следующим шагом.
-- **Android (этап 2 готов)**: общий UI десктопа (Screens/Sheets/Kit/…) + мобильная оболочка
-  DroidRoot (шторка-меню); проверено на живом Poco — волна играет. Платформенные швы:
-  melos.core.Browse, SheetScroll/ScrollList, копии Rows/PlayerBar/Stage. Осталось: веб-вход,
-  MediaSession, загрузки, «мозг» (skia).
-  Грабли версий: AGP 9.x несовместим с KGP → AGP 8.13.2 + Gradle 9.1 (wrapper переключён!);
-  Compose BOM 2026.06.01 / activity 1.11 / okhttp 5.1 (новее требуют compileSdk 37 — его ещё нет).
-  Desktop `VlcEngine` и `Player.kt` отвязаны от vlcj-типов через `melos/player/PlayerEqualizer.kt` —
-  не сломать эту абстракцию при правках эквалайзера.
 
 ## Грабли (важно!)
 

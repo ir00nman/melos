@@ -1,8 +1,7 @@
 package melos.player
 
 /**
- * Эквалайзер без привязки к платформе: десктоп — vlcj, Android — libVLC.
- * Поверхность — ровно то, что дёргает Player.applyEq/loadEqPreset.
+ * Обёртка эквалайзера: поверхность — ровно то, что дёргает Player.applyEq/loadEqPreset.
  */
 interface PlayerEqualizer {
     fun bandCount(): Int

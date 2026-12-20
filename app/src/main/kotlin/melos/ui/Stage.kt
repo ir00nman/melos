@@ -65,7 +65,7 @@ import melos.host.Services
 import melos.library.Library
 import melos.player.Player
 
-// Сцена: экран по Nav.current (общий: десктоп — центр окна, Android — центр экрана).
+// Сцена: основной экран по Nav.current в центре окна.
 
 @Composable
 fun Stage(modifier: Modifier) {

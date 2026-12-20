@@ -62,7 +62,6 @@ object Nav {
     /** Правая панель открыта всегда; здесь — её вкладка (запоминается). */
     var side by mutableStateOf(Settings.store.string("side")?.let { runCatching { Side.valueOf(it) }.getOrNull() } ?: Side.QUEUE)
     fun showSide(s: Side) { side = s; Settings.store.put("side", s.name) }
-    fun toggleSide(s: Side) { showSide(s) }     // Android-оболочка: панель открыта всегда, только переключение
 
     /** Раздел левого меню, как в Murglar: свой (Melos) или id сервиса — справа от столбика показывается его меню. */
     var section by mutableStateOf(Settings.store.string("nav.section") ?: MELOS_SECTION)

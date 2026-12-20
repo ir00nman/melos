@@ -3,8 +3,8 @@ package melos.core
 import java.io.File
 
 /**
- * Открыть ссылку или папку средствами системы: на десктопе — java.awt.Desktop, на Android — Intent.
- * Реализацию присваивает платформа при старте (Main.kt / melos.droid.Droid), общий код зовёт отсюда.
+ * Открыть ссылку или папку средствами системы (`java.awt.Desktop`).
+ * Реализацию присваивает платформа при старте (`Main.kt`), общий код зовёт отсюда.
  */
 object Browse {
     var url: (String) -> Unit = { }

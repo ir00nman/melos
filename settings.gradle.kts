@@ -16,4 +16,4 @@ dependencyResolutionManagement {
     }
 }
 
-include("app", "android")
+include("app")
