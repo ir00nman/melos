@@ -1406,7 +1406,9 @@ impl AudioEngine {
                                 let _ = ch.send(playing.then_some(rate));
                             }
                             if playing {
+                                #[cfg(not(target_os = "windows"))]
                                 let opened_dev_name = _device.name().ok();
+                                #[cfg(not(target_os = "windows"))]
                                 let mut poll_ticks: u32 = 0;
                                 while !stream_lost.load(Ordering::Acquire) {
                                     if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
@@ -1416,7 +1418,10 @@ impl AudioEngine {
                                     if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
                                         break;
                                     }
-                                    poll_ticks = poll_ticks.wrapping_add(1);
+                                    #[cfg(not(target_os = "windows"))]
+                                    {
+                                        poll_ticks = poll_ticks.wrapping_add(1);
+                                    }
                                     // WASAPI can keep playing through the old endpoint (or stale format)
                                     // after Windows switches to/from Bluetooth headphones or changes profile.
                                     #[cfg(target_os = "windows")]

@@ -41,6 +41,7 @@ pub struct CredentialVariant {
 #[derive(Clone, Debug)]
 pub struct LoginDescriptor {
     pub web_label: Option<&'static str>,
+    pub secondary_web_label: Option<&'static str>,
     pub uses_device_auth: bool,
     pub help_text: &'static str,
     pub variants: Vec<CredentialVariant>,
@@ -61,6 +62,7 @@ pub struct DeviceAuthPrompt {
 #[derive(Clone, Debug)]
 pub enum DeviceAuthPoll {
     Pending { status: Option<String> },
+    NeedOtp { prompt: String },
     Success,
     Expired,
 }
@@ -90,6 +92,13 @@ pub trait MusicService: Send + Sync {
         _state: &HashMap<String, String>,
     ) -> BoxFut<'_, anyhow::Result<DeviceAuthPoll>> {
         Box::pin(async { anyhow::bail!("Вход по QR/коду не поддерживается") })
+    }
+    fn submit_device_code(
+        &self,
+        _state: &HashMap<String, String>,
+        _code: &str,
+    ) -> BoxFut<'_, anyhow::Result<()>> {
+        Box::pin(async { anyhow::bail!("Подтверждение кодом не поддерживается") })
     }
     fn external_login_url(&self) -> BoxFut<'_, anyhow::Result<String>> {
         Box::pin(async { anyhow::bail!("Внешний вход не поддерживается") })

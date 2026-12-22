@@ -233,7 +233,8 @@ cp -f "$DMG_WORK" "$DMG_OUT"
 # Build non-relocatable macOS .pkg installer targeting /Applications/Melos.app
 ditto "$APP_BUNDLE" "$PKG_ROOT/${APP_NAME}.app"
 pkgbuild --analyze --root "$PKG_ROOT" "$WORK_DIR/components.plist"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$WORK_DIR/components.plist"
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$WORK_DIR/components.plist" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$WORK_DIR/components.plist"
 pkgbuild \
   --root "$PKG_ROOT" \
   --component-plist "$WORK_DIR/components.plist" \

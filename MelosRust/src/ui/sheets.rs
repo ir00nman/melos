@@ -34,6 +34,10 @@ struct ActiveDeviceAuth {
     status: String,
     last_poll_ms: i64,
     in_flight: bool,
+    need_otp: Option<String>,
+    otp_input: String,
+    otp_busy: bool,
+    otp_error: Option<String>,
 }
 
 enum LoginAsyncResult {
@@ -46,6 +50,11 @@ enum LoginAsyncResult {
         service_id: String,
         gen: u64,
         res: Result<DeviceAuthPoll, String>,
+    },
+    DeviceOtpDone {
+        service_id: String,
+        gen: u64,
+        res: Result<(), String>,
     },
     ExternalUrl {
         service_id: String,
@@ -256,6 +265,10 @@ impl SheetsState {
                                     status: "Ожидаю подтверждения…".into(),
                                     last_poll_ms: now_ms(),
                                     in_flight: false,
+                                    need_otp: None,
+                                    otp_input: String::new(),
+                                    otp_busy: false,
+                                    otp_error: None,
                                 },
                             );
                         }
@@ -288,6 +301,14 @@ impl SheetsState {
                                 }
                             }
                         }
+                        Ok(DeviceAuthPoll::NeedOtp { prompt }) => {
+                            if let Some(a) = self.device_auth.get_mut(&service_id) {
+                                a.in_flight = false;
+                                a.last_poll_ms = now_ms();
+                                a.need_otp = Some(prompt);
+                                a.status = "Введите код подтверждения из приложения VK".into();
+                            }
+                        }
                         Ok(DeviceAuthPoll::Success) => {
                             self.on_login_success(service_id, p, nav, look);
                         }
@@ -306,14 +327,51 @@ impl SheetsState {
                         }
                     }
                 }
+                LoginAsyncResult::DeviceOtpDone {
+                    service_id,
+                    gen,
+                    res,
+                } => {
+                    if let Some(a) = self
+                        .device_auth
+                        .get_mut(&service_id)
+                        .filter(|a| a.gen == gen)
+                    {
+                        a.otp_busy = false;
+                        match res {
+                            Ok(()) => {
+                                a.need_otp = None;
+                                a.otp_input.clear();
+                                a.otp_error = None;
+                                a.status = "Код подтверждён — завершаю вход…".into();
+                                a.last_poll_ms = 0;
+                            }
+                            Err(e) => {
+                                a.otp_error = Some(e);
+                                a.otp_input.clear();
+                            }
+                        }
+                    }
+                }
                 LoginAsyncResult::ExternalUrl { service_id, res } => {
                     self.busy_logins.insert(service_id.clone(), false);
                     match res {
                         Ok(url) => {
                             open_url(&url);
                             self.manual_login_open.insert(service_id.clone());
+                            if let Some(svc) = SERVICES.by_id(&service_id) {
+                                if let Some(desc) = svc.login_descriptor() {
+                                    if let Some(tok_idx) =
+                                        desc.variants.iter().position(|v| v.id == "token")
+                                    {
+                                        self.cred_variant.insert(service_id.clone(), tok_idx);
+                                        self.cred_step.remove(&service_id);
+                                        self.cred_step_val.remove(&service_id);
+                                    }
+                                }
+                            }
                             self.login_errors.remove(&service_id);
-                            toast_short("Страница входа открыта в браузере");
+                            toast_short("Страница входа открыта в браузере — вставьте ссылку ниже");
                         }
                         Err(e) => {
                             self.login_errors.insert(service_id, e.clone());
@@ -1876,14 +1934,23 @@ impl SheetsState {
                             ui.add_space(10.0);
                         }
                         let has_web = d.web_label.is_some();
-                        if let Some(active) = self.device_auth.get(&sid) {
+                        let mut start_device = false;
+                        let mut start_external = false;
+                        let mut cancel_device = false;
+                        let mut submit_otp: Option<(u64, HashMap<String, String>, String)> = None;
+
+                        if let Some(active) = self.device_auth.get_mut(&sid) {
                             let url = active.prompt.url.clone();
                             let user_code = active.prompt.user_code.clone();
                             let hint = active.prompt.hint.clone();
                             let open_label = active.prompt.open_label.clone();
                             let status = active.status.clone();
                             let qr_modules = active.qr_modules.clone();
-                            let mut cancel_device = false;
+                            let need_otp = active.need_otp.clone();
+                            let otp_error = active.otp_error.clone();
+                            let otp_busy = active.otp_busy;
+                            let gen = active.gen;
+
                             ui.horizontal_top(|ui| {
                                 if let Some((dim, ref mods)) = qr_modules {
                                     let qr_sz = 148.0_f32;
@@ -1920,12 +1987,90 @@ impl SheetsState {
                                             .color(sub_ink(p)),
                                     );
                                     ui.add_space(8.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if compact_primary_btn(ui, p, atlas, &open_label, Some(Ic::Link)).clicked() {
-                                            if let Some(ref code) = user_code {
-                                                copy_to_clipboard(code);
+
+                                    if let Some(ref otp_prompt) = need_otp {
+                                        let fill = with_alpha(p.txt, if p.dark { 0.08 } else { 0.05 });
+                                        let fid = ui.make_persistent_id(("qr_otp", &sid));
+                                        let focused = ui.memory(|m| m.has_focus(fid));
+                                        let bd = if focused {
+                                            Stroke::new(1.0_f32, with_alpha(p.acc, 0.8))
+                                        } else {
+                                            Stroke::new(1.0_f32, with_alpha(p.acc, 0.4))
+                                        };
+                                        let mut enter_pressed = false;
+                                        ui.horizontal(|ui| {
+                                            let fr = egui::Frame::NONE
+                                                .fill(fill)
+                                                .stroke(bd)
+                                                .corner_radius(CornerRadius::same(R_SM as u8))
+                                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.add_sized(
+                                                        Vec2::new(160.0, 20.0),
+                                                        TextEdit::singleline(&mut active.otp_input)
+                                                            .id(fid)
+                                                            .frame(false)
+                                                            .font(FontId::new(FS_BODY, FontFamily::Proportional))
+                                                            .hint_text(otp_prompt.as_str()),
+                                                    )
+                                                });
+                                            if (fr.inner.lost_focus() || fr.inner.has_focus())
+                                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                            {
+                                                enter_pressed = true;
                                             }
-                                            open_url(&url);
+                                            let btn_clicked = ui
+                                                .add_enabled_ui(!otp_busy, |ui| {
+                                                    compact_primary_btn(
+                                                        ui,
+                                                        p,
+                                                        atlas,
+                                                        if otp_busy { "Проверяю…" } else { "Подтвердить" },
+                                                        None,
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked();
+                                            if (btn_clicked || enter_pressed)
+                                                && !otp_busy
+                                                && !active.otp_input.trim().is_empty()
+                                            {
+                                                active.otp_busy = true;
+                                                active.otp_error = None;
+                                                submit_otp = Some((
+                                                    gen,
+                                                    active.prompt.state.clone(),
+                                                    active.otp_input.trim().to_string(),
+                                                ));
+                                            }
+                                        });
+                                        if let Some(ref oerr) = otp_error {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(oerr)
+                                                    .font(FontId::new(FS_SM, font_medium()))
+                                                    .color(p.critical),
+                                            );
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !open_label.is_empty() {
+                                            if compact_primary_btn(ui, p, atlas, &open_label, Some(Ic::Link)).clicked() {
+                                                if let Some(ref code) = user_code {
+                                                    copy_to_clipboard(code);
+                                                }
+                                                open_url(&url);
+                                            }
+                                        } else if secondary_btn(ui, p, atlas, "Обновить QR", Some(Ic::Refresh), false).clicked() {
+                                            start_device = true;
+                                        }
+                                        if let Some(sec_lbl) = d.secondary_web_label {
+                                            if secondary_btn(ui, p, atlas, sec_lbl, Some(Ic::Link), false).clicked() {
+                                                cancel_device = true;
+                                                start_external = true;
+                                            }
                                         }
                                         if secondary_btn(ui, p, atlas, "Отмена", None, false).clicked() {
                                             cancel_device = true;
@@ -1939,58 +2084,101 @@ impl SheetsState {
                                     );
                                 });
                             });
-                            if cancel_device {
-                                self.device_auth.remove(&sid);
-                                self.busy_logins.insert(sid.clone(), false);
-                            }
                         } else if let Some(w_lbl) = d.web_label {
-                            let response = ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    compact_primary_btn(
-                                        ui,
-                                        p,
-                                        atlas,
-                                        if busy { "Подготовка входа…" } else { w_lbl },
-                                        Some(Ic::Link),
-                                    )
-                                })
-                                .inner;
-                            if response.clicked() {
-                                self.login_errors.remove(&sid);
-                                self.busy_logins.insert(sid.clone(), true);
-                                let svc_c = svc.clone();
-                                let inc = self.login_incoming.clone();
-                                let sid_c = sid.clone();
-                                let ctx_c = ui.ctx().clone();
-                                if d.uses_device_auth {
-                                    self.device_gen = self.device_gen.wrapping_add(1);
-                                    let gen = self.device_gen;
-                                    RUNTIME.spawn(async move {
-                                        let r = svc_c
-                                            .start_device_login()
-                                            .await
-                                            .map_err(|e| e.to_string());
-                                        inc.lock().push(LoginAsyncResult::DeviceStarted {
-                                            service_id: sid_c,
-                                            gen,
-                                            res: r,
-                                        });
-                                        ctx_c.request_repaint();
-                                    });
-                                } else {
-                                    RUNTIME.spawn(async move {
-                                        let r = svc_c
-                                            .external_login_url()
-                                            .await
-                                            .map_err(|e| e.to_string());
-                                        inc.lock().push(LoginAsyncResult::ExternalUrl {
-                                            service_id: sid_c,
-                                            res: r,
-                                        });
-                                        ctx_c.request_repaint();
-                                    });
+                            ui.horizontal_wrapped(|ui| {
+                                let primary_resp = ui
+                                    .add_enabled_ui(!busy, |ui| {
+                                        compact_primary_btn(
+                                            ui,
+                                            p,
+                                            atlas,
+                                            if busy { "Подготовка входа…" } else { w_lbl },
+                                            Some(if d.uses_device_auth { Ic::Shield } else { Ic::Link }),
+                                        )
+                                    })
+                                    .inner;
+                                if primary_resp.clicked() {
+                                    if d.uses_device_auth {
+                                        start_device = true;
+                                    } else {
+                                        start_external = true;
+                                    }
                                 }
-                            }
+                                if let Some(sec_lbl) = d.secondary_web_label {
+                                    let sec_resp = ui
+                                        .add_enabled_ui(!busy, |ui| {
+                                            secondary_btn(ui, p, atlas, sec_lbl, Some(Ic::Link), false)
+                                        })
+                                        .inner;
+                                    if sec_resp.clicked() {
+                                        start_external = true;
+                                    }
+                                }
+                            });
+                        }
+
+                        if let Some((gen, state, code)) = submit_otp {
+                            let svc_c = svc.clone();
+                            let inc = self.login_incoming.clone();
+                            let sid_c = sid.clone();
+                            let ctx_c = ui.ctx().clone();
+                            RUNTIME.spawn(async move {
+                                let r = svc_c
+                                    .submit_device_code(&state, &code)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                inc.lock().push(LoginAsyncResult::DeviceOtpDone {
+                                    service_id: sid_c,
+                                    gen,
+                                    res: r,
+                                });
+                                ctx_c.request_repaint();
+                            });
+                        }
+                        if cancel_device {
+                            self.device_auth.remove(&sid);
+                            self.busy_logins.insert(sid.clone(), false);
+                        }
+                        if start_device {
+                            self.device_auth.remove(&sid);
+                            self.login_errors.remove(&sid);
+                            self.busy_logins.insert(sid.clone(), true);
+                            self.device_gen = self.device_gen.wrapping_add(1);
+                            let gen = self.device_gen;
+                            let svc_c = svc.clone();
+                            let inc = self.login_incoming.clone();
+                            let sid_c = sid.clone();
+                            let ctx_c = ui.ctx().clone();
+                            RUNTIME.spawn(async move {
+                                let r = svc_c
+                                    .start_device_login()
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                inc.lock().push(LoginAsyncResult::DeviceStarted {
+                                    service_id: sid_c,
+                                    gen,
+                                    res: r,
+                                });
+                                ctx_c.request_repaint();
+                            });
+                        } else if start_external {
+                            self.login_errors.remove(&sid);
+                            self.busy_logins.insert(sid.clone(), true);
+                            let svc_c = svc.clone();
+                            let inc = self.login_incoming.clone();
+                            let sid_c = sid.clone();
+                            let ctx_c = ui.ctx().clone();
+                            RUNTIME.spawn(async move {
+                                let r = svc_c
+                                    .external_login_url()
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                inc.lock().push(LoginAsyncResult::ExternalUrl {
+                                    service_id: sid_c,
+                                    res: r,
+                                });
+                                ctx_c.request_repaint();
+                            });
                         }
                         if !d.variants.is_empty() {
                             let force_open = !has_web || self.cred_step.contains_key(&sid);

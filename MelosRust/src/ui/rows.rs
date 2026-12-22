@@ -481,18 +481,19 @@ pub fn finish_selection_frame(
     allow_marquee: bool,
     show_bar: bool,
 ) {
-    let (primary_pressed, primary_down, primary_released, ptr_pos, mods, dragged_id, ctx_menu_open) =
-        ctx.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.primary_released(),
-                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-                i.modifiers,
-                ctx.dragged_id(),
-                ctx.is_context_menu_open(),
-            )
-        });
+    // ВАЖНО: ctx.dragged_id() и ctx.is_context_menu_open() нельзя вызывать внутри ctx.input(|i| ...),
+    // т.к. is_context_menu_open() берёт write-lock на egui::ContextImpl поверх read-lock → deadlock на 1-м кадре.
+    let dragged_id = ctx.dragged_id();
+    let ctx_menu_open = ctx.is_context_menu_open();
+    let (primary_pressed, primary_down, primary_released, ptr_pos, mods) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.modifiers,
+        )
+    });
     let additive_mod = mods.shift || mods.command || mods.ctrl;
 
     let mut active_marquee_rect: Option<Rect> = None;
@@ -1604,5 +1605,18 @@ mod selection_tests {
         // А при очистке выделения bar_rect сбрасывается
         clear_selection();
         assert_eq!(TRACK_SELECTION.lock().bar_rect, None);
+    }
+
+    #[test]
+    fn finish_selection_frame_does_not_deadlock_egui_context() {
+        let ctx = egui::Context::default();
+        let mut anim = crate::ui::theme::PaletteAnimator::new();
+        let p = anim.update(&crate::ui::theme::Look::load(), true, 0.016);
+        let mut atlas = IconAtlas::new();
+        let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_selection_frame();
+            finish_selection_frame(ctx, stage, &p, &mut atlas, true, true);
+        });
     }
 }

@@ -963,6 +963,7 @@ impl MusicService for YandexService {
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
             web_label: Some("Войти через Яндекс"),
+            secondary_web_label: None,
             uses_device_auth: true,
             help_text: "Откройте ya.ru/device в вашем браузере (или отсканируйте QR) и введите код — вход выполнится автоматически без Chromium.",
             variants: vec![CredentialVariant {

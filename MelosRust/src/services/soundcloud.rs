@@ -673,6 +673,7 @@ impl MusicService for SoundCloudService {
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
             web_label: Some("Открыть вход в браузере"),
+            secondary_web_label: None,
             uses_device_auth: false,
             help_text: "Поиск и воспроизведение работают без входа. Для лайков и ленты войдите в браузере и вставьте ссылку после редиректа или значение cookie oauth_token.",
             variants: vec![CredentialVariant {

@@ -915,6 +915,7 @@ impl MusicService for YtmService {
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
             web_label: Some("Открыть YouTube Music"),
+            secondary_web_label: None,
             uses_device_auth: false,
             help_text: "Поиск, чарты и радио работают без входа. Для библиотеки и лайков откройте music.youtube.com, в DevTools (Сеть → browse) скопируйте запрос как cURL или заголовок Cookie и вставьте ниже.",
             variants: vec![CredentialVariant {

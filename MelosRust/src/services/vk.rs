@@ -7,6 +7,7 @@ use crate::services::{
     j_bool, j_i64, j_objs, j_str, j_str_any, prefs_for, BoxFut, CredentialField, CredentialVariant,
     DeviceAuthPoll, DeviceAuthPrompt, LoginDescriptor, LoginStep, MusicService,
 };
+use base64::Engine as _;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
@@ -18,12 +19,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
-const API: &str = "https://api.vk.com/method/";
+const API: &str = "https://api.vk.ru/method/";
+const OAUTH_TOKEN_URL: &str = "https://oauth.vk.ru/token";
+const OAUTH_TOKEN_FALLBACK_URL: &str = "https://oauth.vk.com/token";
 const VERSION: &str = "5.131";
 const AUTH_VERSION: &str = "5.207";
+const ID_API_VERSION: &str = "5.258";
 const WEB_VERSION: &str = "5.289";
+const WEB_APP_ID: &str = "6287487";
+const WEB_APP_SECRET: &str = "QbYic1K3lEV5kTGiqlq2";
 const CLIENT_ID: &str = "2274003";
 const CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
+const BROWSER_OAUTH_URL: &str = "https://oauth.vk.ru/authorize?client_id=6287487&display=page&redirect_uri=https://oauth.vk.ru/blank.html&scope=audio,offline&response_type=token&v=5.131";
 const ANDROID_UA: &str =
     "VKAndroidApp/8.99-23423 (Android 13; SDK 33; arm64-v8a; Pixel 7; ru; 1080x2400)";
 const LEGACY_ANDROID_UA: &str =
@@ -32,6 +39,26 @@ const KATE_UA: &str =
     "KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; en)";
 const PAGE: usize = 50;
 const MAX_MEASURED: usize = 512;
+
+#[cfg(target_os = "windows")]
+const WEB_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[cfg(target_os = "linux")]
+const WEB_BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+const WEB_BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+/// HTTP-клиент без авто-редиректов, чтобы собирать Set-Cookie на каждом шаге VK ID.
+static HTTP_NO_REDIRECT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .user_agent(WEB_BROWSER_UA)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("reqwest no-redirect client")
+});
 
 static TRACK_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"vk\.(?:com|ru)/audio(-?\d+_\d+(?:_[0-9a-f]+)?)").unwrap());
@@ -71,6 +98,11 @@ impl VkService {
     }
     fn is_web(&self) -> bool {
         self.prefs.string("auth.web").as_deref() == Some("1")
+    }
+    fn has_cookie(&self) -> bool {
+        self.prefs
+            .string("auth.cookie")
+            .is_some_and(|s| !s.trim().is_empty())
     }
     fn domain(&self) -> String {
         self.prefs
@@ -252,17 +284,19 @@ impl VkService {
                 Ok(resp) => {
                     let status = resp.status();
                     if web {
-                        let set_cookies: Vec<String> = resp
-                            .headers()
-                            .get_all(reqwest::header::SET_COOKIE)
-                            .iter()
-                            .filter_map(|h| h.to_str().ok().map(str::to_string))
-                            .collect();
-                        if !set_cookies.is_empty() {
-                            let cur = self.prefs.string("auth.cookie").unwrap_or_default();
-                            let merged = merge_set_cookies(&cur, &set_cookies);
-                            if merged != cur && !merged.is_empty() {
-                                self.prefs.put_str("auth.cookie", merged);
+                        let cur = self.prefs.string("auth.cookie").unwrap_or_default();
+                        if !cur.is_empty() {
+                            let set_cookies: Vec<String> = resp
+                                .headers()
+                                .get_all(reqwest::header::SET_COOKIE)
+                                .iter()
+                                .filter_map(|h| h.to_str().ok().map(str::to_string))
+                                .collect();
+                            if !set_cookies.is_empty() {
+                                let merged = merge_set_cookies(&cur, &set_cookies);
+                                if merged != cur && !merged.is_empty() {
+                                    self.prefs.put_str("auth.cookie", merged);
+                                }
                             }
                         }
                     }
@@ -325,7 +359,7 @@ impl VkService {
         let r = self
             .raw(
                 &format!("https://login.{domain}/?act=web_token"),
-                &[("version", "1".into()), ("app_id", "6287487".into())],
+                &[("version", "1".into()), ("app_id", WEB_APP_ID.into())],
                 true,
                 true,
             )
@@ -354,7 +388,7 @@ impl VkService {
             API.to_string()
         };
         for attempt in 0..2 {
-            if web && self.expired() {
+            if web && self.has_cookie() && self.expired() {
                 self.refresh_web(false).await?;
             }
             let token = self
@@ -370,7 +404,12 @@ impl VkService {
                 .await?;
             if let Some(e) = r.get("error") {
                 let code = j_i64(e, "error_code").unwrap_or(0);
-                if code == 5 && attempt == 0 && web && self.refresh_web(true).await.is_ok() {
+                if code == 5
+                    && attempt == 0
+                    && web
+                    && self.has_cookie()
+                    && self.refresh_web(true).await.is_ok()
+                {
                     continue;
                 }
                 if code == 6 && attempt == 0 {
@@ -750,18 +789,26 @@ impl VkService {
         Ok(self.catalog_tracks_from(cursor_ns, p, r).await)
     }
 
-    async fn probe_audio_access(&self, token: &str, web: bool, ua: Option<&str>) -> bool {
+    async fn probe_audio_access(
+        &self,
+        token: &str,
+        web: bool,
+        ua: Option<&str>,
+    ) -> Result<(), String> {
         let host = if web {
             format!("https://web.api.{}/method/", self.domain())
         } else {
             API.to_string()
         };
         let v = if web { WEB_VERSION } else { VERSION };
-        if let Ok(r) = self
+        let mut last_err = String::new();
+        let mut saw_unavailable = false;
+
+        match self
             .raw_with_ua(
                 &format!("{host}audio.get"),
                 &[
-                    ("count", "1".into()),
+                    ("count", "5".into()),
                     ("access_token", token.to_string()),
                     ("v", v.into()),
                     ("lang", "ru".into()),
@@ -773,15 +820,65 @@ impl VkService {
             )
             .await
         {
-            if r.get("response").is_some() {
-                return true;
+            Ok(r) => {
+                if let Some(resp) = r.get("response") {
+                    let items = j_objs(resp.get("items").or(Some(resp)));
+                    if !items.is_empty() {
+                        if response_has_playable_audio(resp) {
+                            return Ok(());
+                        }
+                        saw_unavailable = true;
+                    } else {
+                        // У пользователя может не быть сохранённых треков — проверяем через каталог
+                        if let Ok(cat) = self
+                            .raw_with_ua(
+                                &format!("{host}catalog.getAudio"),
+                                &[
+                                    ("need_blocks", "1".into()),
+                                    ("access_token", token.to_string()),
+                                    ("v", v.into()),
+                                    ("lang", "ru".into()),
+                                    ("https", "1".into()),
+                                ],
+                                true,
+                                web,
+                                ua,
+                            )
+                            .await
+                        {
+                            if let Some(cresp) = cat.get("response") {
+                                let audios = j_objs(cresp.get("audios"));
+                                let sections =
+                                    j_objs(cresp.get("catalog").and_then(|c| c.get("sections")));
+                                if response_has_playable_audio(cresp)
+                                    || (audios.is_empty() && !sections.is_empty())
+                                {
+                                    return Ok(());
+                                }
+                                if !audios.is_empty() {
+                                    saw_unavailable = true;
+                                }
+                            }
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                } else if let Some(e) = r.get("error") {
+                    last_err = j_str(e, "error_msg")
+                        .unwrap_or("Access denied")
+                        .to_string();
+                }
+            }
+            Err(e) => {
+                last_err = e.to_string();
             }
         }
-        if let Ok(r) = self
+
+        match self
             .raw_with_ua(
                 &format!("{host}catalog.getAudio"),
                 &[
-                    ("need_blocks", "0".into()),
+                    ("need_blocks", "1".into()),
                     ("access_token", token.to_string()),
                     ("v", v.into()),
                     ("lang", "ru".into()),
@@ -793,20 +890,47 @@ impl VkService {
             )
             .await
         {
-            if r.get("response").is_some() {
-                return true;
+            Ok(r) => {
+                if let Some(resp) = r.get("response") {
+                    let audios = j_objs(resp.get("audios"));
+                    let sections = j_objs(resp.get("catalog").and_then(|c| c.get("sections")));
+                    if response_has_playable_audio(resp)
+                        || (audios.is_empty() && !sections.is_empty())
+                    {
+                        return Ok(());
+                    }
+                    if !audios.is_empty() {
+                        saw_unavailable = true;
+                    }
+                } else if let Some(e) = r.get("error") {
+                    last_err = j_str(e, "error_msg")
+                        .unwrap_or("Access denied")
+                        .to_string();
+                }
+            }
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = e.to_string();
+                }
             }
         }
-        false
+
+        if saw_unavailable {
+            Err("VK скрыл ссылки на треки для этого типа токена (audio_api_unavailable)".into())
+        } else if !last_err.is_empty() {
+            Err(last_err)
+        } else {
+            Err("нет доступа к VK Музыке".into())
+        }
     }
 
     async fn save_token(
         &self,
         token: &str,
-        web: bool,
+        web_cookie_session: bool,
         ua_hint: Option<&str>,
     ) -> anyhow::Result<LoginStep> {
-        let host = if web {
+        let host = if web_cookie_session {
             format!("https://api.{}/method/", self.domain())
         } else {
             API.to_string()
@@ -820,7 +944,7 @@ impl VkService {
                     ("lang", "ru".into()),
                 ],
                 false,
-                web,
+                web_cookie_session,
                 ua_hint,
             )
             .await?;
@@ -845,44 +969,63 @@ impl VkService {
         .trim()
         .to_string();
 
-        // Подбираем рабочий User-Agent и проверяем реальный доступ к VK Музыке до сохранения входа
-        let mut chosen_ua = ua_hint.map(str::to_string);
-        if !web {
-            let mut candidates: Vec<&str> = Vec::new();
-            if let Some(h) = ua_hint {
-                candidates.push(h);
-            }
-            for c in [ANDROID_UA, LEGACY_ANDROID_UA, KATE_UA] {
-                if !candidates.contains(&c) {
-                    candidates.push(c);
-                }
-            }
-            let mut matched = None;
-            for cand in candidates {
-                if self.probe_audio_access(token, false, Some(cand)).await {
-                    matched = Some(cand.to_string());
-                    break;
-                }
-            }
-            if matched.is_none() {
+        // Подбираем рабочий режим (web.api.vk.ru или мобильный User-Agent) и проверяем реальные аудиоссылки
+        let mut final_web = web_cookie_session;
+        let mut chosen_ua: Option<String> = None;
+
+        if web_cookie_session {
+            if let Err(reason) = self.probe_audio_access(token, true, None).await {
                 anyhow::bail!(
-                    "Этот токен не имеет доступа к VK Музыке. Войдите по QR-коду или используйте токен официального приложения VK / Kate Mobile"
+                    "Веб-сессия VK не получила доступ к разделу Музыки ({reason}). Попробуйте вход по QR-коду или через браузер"
                 );
             }
-            chosen_ua = matched;
-        } else if !self.probe_audio_access(token, true, None).await {
-            anyhow::bail!(
-                "Веб-сессия VK не получила доступ к разделу Музыки. Попробуйте вход по QR-коду"
-            );
+        } else {
+            let mut probes: Vec<(bool, Option<&str>)> = Vec::new();
+            if let Some(h) = ua_hint {
+                probes.push((false, Some(h)));
+            }
+            // Сначала проверяем веб-API (для токенов vk.com app_id=6287487 из браузера и web_token)
+            probes.push((true, None));
+            for c in [ANDROID_UA, LEGACY_ANDROID_UA, KATE_UA] {
+                if ua_hint != Some(c) {
+                    probes.push((false, Some(c)));
+                }
+            }
+            let mut last_reason = String::new();
+            let mut matched = false;
+            for (as_web, ua) in probes {
+                match self.probe_audio_access(token, as_web, ua).await {
+                    Ok(()) => {
+                        final_web = as_web;
+                        chosen_ua = ua.map(str::to_string);
+                        matched = true;
+                        break;
+                    }
+                    Err(reason) => {
+                        last_reason = reason;
+                    }
+                }
+            }
+            if !matched {
+                anyhow::bail!(
+                    "Этот токен не даёт доступ к трекам VK Музыки ({last_reason}). Войдите по QR-коду или нажмите «Войти через браузер»"
+                );
+            }
         }
 
         self.audio_get_blocked.store(false, Ordering::Relaxed);
         self.prefs.put_str("auth.token", token);
         self.prefs.put_str("auth.uid", uid);
         self.prefs.put_str("auth.name", name);
-        if web {
+        if final_web {
             self.prefs.put_str("auth.web", "1");
             self.prefs.remove("auth.ua");
+            if !web_cookie_session {
+                // Прямой OAuth-токен vk.com (6287487) без кук — не пытаемся обновлять его через пустой cookie
+                self.prefs.put_str("auth.domain", "vk.ru");
+                self.prefs.remove("auth.cookie");
+                self.prefs.remove("auth.expires");
+            }
         } else {
             self.prefs.remove("auth.web");
             self.prefs.remove("auth.expires");
@@ -894,91 +1037,322 @@ impl VkService {
         Ok(LoginStep::Success)
     }
 
-    async fn exchange_qr_token(
+    async fn vk_id_api_post(
+        &self,
+        api_host: &str,
+        id_host: &str,
+        method: &str,
+        app_id: &str,
+        cookies: &str,
+        params: &[(&str, String)],
+    ) -> anyhow::Result<(Value, String)> {
+        let url = format!("https://{api_host}/method/{method}?v={ID_API_VERSION}&client_id={app_id}");
+        let mut req = HTTP_STATELESS
+            .post(&url)
+            .header("Origin", format!("https://{id_host}"))
+            .header("Referer", format!("https://{id_host}/"))
+            .header("Accept-Language", "ru-RU,ru;q=0.9")
+            .form(params);
+        if !cookies.is_empty() {
+            req = req.header("Cookie", cookies);
+        }
+        let resp = req.send().await?;
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok().map(str::to_string))
+            .collect();
+        let merged = merge_set_cookies(cookies, &set_cookies);
+        let code = resp.status().as_u16();
+        let text = resp.text().await?;
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("VK ID: некорректный ответ (HTTP {code})"))?;
+        Ok((val, merged))
+    }
+
+    /// Завершает QR-вход по официальному протоколу VK ID:
+    /// `super_app_token` → `login.vk.ru/?act=connect_code_auth` → куки `remixnsid`/`remixsid` → `act=web_token`.
+    async fn complete_qr_web_login(
         &self,
         resp: &Value,
-        auth_hash: &str,
-        anonym_token: &str,
-    ) -> anyhow::Result<String> {
-        if let Some(tok) = j_str(resp, "access_token").filter(|s| !s.is_empty()) {
-            return Ok(tok.to_string());
+        state: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let super_app_token = j_str(resp, "super_app_token")
+            .or_else(|| j_str(resp, "access_token"))
+            .filter(|s| !s.is_empty());
+        if j_bool(resp, "need_password") && super_app_token.is_none() {
+            anyhow::bail!(
+                "В аккаунте VK требуется ввод пароля — воспользуйтесь кнопкой «Войти через браузер» или вкладкой «Пароль»"
+            );
         }
-        if let Some(tok) = j_str(resp, "super_app_token").filter(|s| !s.is_empty()) {
-            return Ok(tok.to_string());
+        let super_app_token = super_app_token
+            .ok_or_else(|| anyhow::anyhow!("VK подтвердил QR-код, но не вернул super_app_token"))?;
+
+        let domain = state
+            .get("domain")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "vk.ru".into());
+        let login_host = state
+            .get("login_host")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("login.{domain}"));
+        let id_host = state
+            .get("id_host")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("id.{domain}"));
+        let app_id = state
+            .get("app_id")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| WEB_APP_ID.into());
+        let uuid = state
+            .get("uuid")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(random_hex_16);
+        let redirect_uri = state
+            .get("redirect_uri")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("https://{domain}/"));
+        let mut cookies = state.get("cookies").cloned().unwrap_or_default();
+
+        let to_b64 = base64::engine::general_purpose::STANDARD.encode(redirect_uri.as_bytes());
+        let form: Vec<(&str, String)> = vec![
+            ("token", super_app_token.to_string()),
+            ("uuid", uuid),
+            ("app_id", app_id),
+            ("version", "1".into()),
+            ("oauth_force_hash", "0".into()),
+            ("is_registration", "0".into()),
+            ("oauth_response_type", String::new()),
+            ("is_oauth_migrated_flow", "0".into()),
+            ("to", to_b64),
+        ];
+
+        let mut req = HTTP_NO_REDIRECT
+            .post(format!("https://{login_host}/?act=connect_code_auth"))
+            .header("Origin", format!("https://{id_host}"))
+            .header("Referer", format!("https://{id_host}/"))
+            .header("Accept-Language", "ru-RU,ru;q=0.9")
+            .form(&form);
+        if !cookies.is_empty() {
+            req = req.header("Cookie", &cookies);
         }
-        if let Some(silent) = j_str(resp, "silent_token").filter(|s| !s.is_empty()) {
-            let uuid = j_str(resp, "silent_token_uuid")
-                .or_else(|| j_str(resp, "uuid"))
-                .unwrap_or("");
-            if !uuid.is_empty() {
-                if let Ok(ex) = self
-                    .raw_with_ua(
-                        "https://oauth.vk.com/token",
-                        &[
-                            ("grant_type", "silent_token".into()),
-                            ("client_id", CLIENT_ID.into()),
-                            ("client_secret", CLIENT_SECRET.into()),
-                            ("silent_token", silent.to_string()),
-                            ("uuid", uuid.to_string()),
-                            ("v", AUTH_VERSION.into()),
-                        ],
-                        true,
-                        false,
-                        Some(ANDROID_UA),
-                    )
-                    .await
-                {
-                    if let Some(tok) = j_str(&ex, "access_token").filter(|s| !s.is_empty()) {
-                        return Ok(tok.to_string());
-                    }
-                }
-                if let Ok(ex) = self
-                    .raw_with_ua(
-                        &format!("{API}auth.exchangeSilentAuthToken"),
-                        &[
-                            ("token", silent.to_string()),
-                            ("uuid", uuid.to_string()),
-                            ("access_token", anonym_token.to_string()),
-                            ("v", AUTH_VERSION.into()),
-                        ],
-                        true,
-                        false,
-                        Some(ANDROID_UA),
-                    )
-                    .await
-                {
-                    if let Some(tok) = ex
-                        .get("response")
-                        .and_then(|r| j_str(r, "access_token"))
-                        .filter(|s| !s.is_empty())
+        let login_resp = req.send().await?;
+        let set_cookies: Vec<String> = login_resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok().map(str::to_string))
+            .collect();
+        cookies = merge_set_cookies(&cookies, &set_cookies);
+        let body = login_resp.text().await.unwrap_or_default();
+        let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+
+        if j_str(&val, "type") == Some("error") {
+            let info = j_str(&val, "error_info")
+                .or_else(|| j_str(&val, "error_code"))
+                .unwrap_or("ошибка connect_code_auth");
+            anyhow::bail!("VK QR: {info}");
+        }
+
+        let data = val.get("data").unwrap_or(&val);
+        let direct_token = j_str(data, "access_token")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let next_step_url = j_str(data, "next_step_url")
+            .or_else(|| data.get("auth_info").and_then(|a| j_str(a, "next_step_url")))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Если connect_code_auth вернул next_step_url (POST-редирект), проходим по цепочке и собираем куки сессии
+        if !has_vk_session_cookie(&cookies) {
+            if let Some(mut next_url) = next_step_url {
+                let mut use_post = true;
+                for _ in 0..6 {
+                    let Ok(parsed) = url::Url::parse(&next_url) else {
+                        break;
+                    };
+                    if parsed.scheme() != "https"
+                        || !parsed.host_str().is_some_and(is_vk_host)
                     {
-                        return Ok(tok.to_string());
+                        break;
+                    }
+                    let mut hop = if use_post {
+                        HTTP_NO_REDIRECT.post(next_url.clone())
+                    } else {
+                        HTTP_NO_REDIRECT.get(next_url.clone())
+                    };
+                    hop = hop
+                        .header("Referer", format!("https://{id_host}/"))
+                        .header("Accept-Language", "ru-RU,ru;q=0.9");
+                    if !cookies.is_empty() {
+                        hop = hop.header("Cookie", &cookies);
+                    }
+                    let Ok(r) = hop.send().await else { break };
+                    let sc: Vec<String> = r
+                        .headers()
+                        .get_all(reqwest::header::SET_COOKIE)
+                        .iter()
+                        .filter_map(|h| h.to_str().ok().map(str::to_string))
+                        .collect();
+                    cookies = merge_set_cookies(&cookies, &sc);
+                    if has_vk_session_cookie(&cookies) {
+                        break;
+                    }
+                    if r.status().is_redirection() {
+                        let Some(loc) = r
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                        else {
+                            break;
+                        };
+                        let Ok(resolved) = parsed.join(loc) else {
+                            break;
+                        };
+                        next_url = resolved.to_string();
+                        use_post = false;
+                    } else {
+                        break;
                     }
                 }
             }
         }
-        if let Ok(ex) = self
-            .raw_with_ua(
-                "https://oauth.vk.com/token",
-                &[
-                    ("grant_type", "auth_code".into()),
-                    ("client_id", CLIENT_ID.into()),
-                    ("client_secret", CLIENT_SECRET.into()),
-                    ("auth_hash", auth_hash.to_string()),
-                    ("v", AUTH_VERSION.into()),
-                ],
-                true,
-                false,
-                Some(ANDROID_UA),
-            )
-            .await
-        {
-            if let Some(tok) = j_str(&ex, "access_token").filter(|s| !s.is_empty()) {
-                return Ok(tok.to_string());
+
+        // Получаем полноценный веб-токен VK Музыки (app_id=6287487) по полученным кукам сессии
+        let alt_domain = if domain == "vk.ru" { "vk.com" } else { "vk.ru" };
+        let mut last_web_err: Option<anyhow::Error> = None;
+        if !cookies.is_empty() {
+            for d in [domain.as_str(), alt_domain] {
+                self.prefs.put_str("auth.domain", d);
+                self.prefs.put_str("auth.cookie", cookies.clone());
+                match self.refresh_web(true).await {
+                    Ok(()) => {
+                        if let Some(tok) = self.token() {
+                            match self.save_token(&tok, true, None).await {
+                                Ok(_) => return Ok(()),
+                                Err(e) => last_web_err = Some(e),
+                            }
+                        }
+                    }
+                    Err(e) => last_web_err = Some(e),
+                }
             }
         }
-        anyhow::bail!("VK подтвердил вход, но не вернул токен доступа")
+
+        // Запасной путь, если connect_code_auth вернул access_token без веб-кук
+        self.logout();
+        if let Some(tok) = direct_token {
+            if self.save_token(&tok, false, None).await.is_ok() {
+                return Ok(());
+            }
+        }
+
+        if let Some(e) = last_web_err {
+            anyhow::bail!("{e}. Попробуйте кнопку «Войти через браузер»");
+        }
+        anyhow::bail!(
+            "VK подтвердил QR-код, но не выдал веб-сессию — попробуйте кнопку «Войти через браузер»"
+        )
     }
+}
+
+fn random_hex_16() -> String {
+    let mut rng = rand::thread_rng();
+    (0..16).map(|_| format!("{:x}", rng.gen_range(0..16))).collect()
+}
+
+fn is_vk_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "vk.ru" || h.ends_with(".vk.ru") || h == "vk.com" || h.ends_with(".vk.com")
+}
+
+fn has_vk_session_cookie(cookies: &str) -> bool {
+    cookies.split(';').any(|pair| {
+        let Some((k, v)) = pair.trim().split_once('=') else {
+            return false;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        (k == "remixnsid" || k == "remixsid")
+            && !v.is_empty()
+            && !v.eq_ignore_ascii_case("deleted")
+    })
+}
+
+fn response_has_playable_audio(resp: &Value) -> bool {
+    let items = j_objs(resp.get("items").or_else(|| resp.get("audios")).or(Some(resp)));
+    items.iter().any(|o| {
+        j_str(o, "url")
+            .is_some_and(|u| u.starts_with("http") && !u.contains("audio_api_unavailable"))
+    })
+}
+
+/// Извлекает JSON-объект `window.init = {...};` из HTML-страницы `id.vk.ru/auth`.
+fn extract_window_init(html: &str) -> Option<Value> {
+    let marker = html.find("window.init")?;
+    let after = &html[marker + "window.init".len()..];
+    let eq = after.find('=')?;
+    let rest = after[eq + 1..].trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut end_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_idx = Some(i + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let json_slice = &rest[..end_idx?];
+    serde_json::from_str(json_slice).ok()
+}
+
+/// Извлекает access_token из ссылки `blank.html#access_token=...`, query-параметра или сырой строки.
+fn extract_token_input(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let candidate = if let Some(idx) = cleaned.find("access_token=") {
+        let rest = &cleaned[idx + "access_token=".len()..];
+        rest.split(['&', '#', ' ', '\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim()
+    } else {
+        cleaned
+    };
+    let decoded = urlencoding::decode(candidate)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| candidate.to_string());
+    let tok = decoded.trim().to_string();
+    (!tok.is_empty()).then_some(tok)
 }
 
 fn id3v2_size(b: &[u8]) -> usize {
@@ -1124,7 +1498,7 @@ impl MusicService for VkService {
 
     fn on_create(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
-            if self.is_logged() && self.is_web() && self.expired() {
+            if self.is_logged() && self.is_web() && self.has_cookie() && self.expired() {
                 let _ = self.refresh_web(false).await;
             }
         })
@@ -1132,10 +1506,20 @@ impl MusicService for VkService {
 
     fn login_descriptor(&self) -> Option<LoginDescriptor> {
         Some(LoginDescriptor {
-            web_label: Some("Войти по QR или в браузере"),
+            web_label: Some("Войти по QR-коду"),
+            secondary_web_label: Some("Войти через браузер"),
             uses_device_auth: true,
-            help_text: "Отсканируйте QR-код приложением VK на телефоне или откройте ссылку в браузере — Melos получит полноценный доступ к VK Музыке без Chromium.",
+            help_text: "Отсканируйте QR-код телефоном в приложении VK (вход завершится автоматически) или нажмите «Войти через браузер», разрешите доступ и вставьте ссылку blank.html#access_token=…",
             variants: vec![
+                CredentialVariant {
+                    id: "token",
+                    label: "Токен",
+                    fields: vec![CredentialField {
+                        id: "token",
+                        label: "Ссылка blank.html#access_token=… или токен VK",
+                        secure: true,
+                    }],
+                },
                 CredentialVariant {
                     id: "password",
                     label: "Пароль",
@@ -1153,15 +1537,6 @@ impl MusicService for VkService {
                     ],
                 },
                 CredentialVariant {
-                    id: "token",
-                    label: "Токен",
-                    fields: vec![CredentialField {
-                        id: "token",
-                        label: "Токен VK (или ссылка #access_token=...)",
-                        secure: true,
-                    }],
-                },
-                CredentialVariant {
                     id: "cookie",
                     label: "Cookie",
                     fields: vec![CredentialField {
@@ -1174,40 +1549,119 @@ impl MusicService for VkService {
         })
     }
 
+    fn external_login_url(&self) -> BoxFut<'_, anyhow::Result<String>> {
+        Box::pin(async move { Ok(BROWSER_OAUTH_URL.to_string()) })
+    }
+
     fn start_device_login(&self) -> BoxFut<'_, anyhow::Result<DeviceAuthPrompt>> {
         Box::pin(async move {
-            let anon = self
-                .raw_with_ua(
-                    "https://oauth.vk.com/get_anonym_token",
-                    &[
-                        ("client_id", CLIENT_ID.into()),
-                        ("client_secret", CLIENT_SECRET.into()),
-                        ("v", AUTH_VERSION.into()),
-                    ],
-                    true,
-                    false,
-                    Some(ANDROID_UA),
-                )
-                .await?;
-            let anonym_token = j_str(&anon, "token")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("VK не выдал анонимный токен для QR-входа"))?
-                .to_string();
+            let mut uuid = random_hex_16();
+            let mut domain = "vk.ru".to_string();
+            let mut api_host = "api.vk.ru".to_string();
+            let mut login_host = "login.vk.ru".to_string();
+            let mut id_host = "id.vk.ru".to_string();
+            let mut app_id = WEB_APP_ID.to_string();
+            let mut redirect_uri = "https://vk.ru/".to_string();
+            let mut cookies = String::new();
+            let mut anonym_token = String::new();
 
-            let r = self
-                .raw_with_ua(
-                    &format!("{API}auth.getAuthCode"),
+            // 1) Инициализируем официальную сессию VK ID (id.vk.ru/auth?app_id=6287487) без браузера
+            let init_url = format!(
+                "https://id.vk.ru/auth?app_id={WEB_APP_ID}&v=1.54.0&redirect_uri=https%3A%2F%2Fvk.ru%2F&uuid={uuid}&scheme=bright_light"
+            );
+            if let Ok(resp) = HTTP_STATELESS
+                .get(&init_url)
+                .header("Accept-Language", "ru-RU,ru;q=0.9")
+                .send()
+                .await
+            {
+                let sc: Vec<String> = resp
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|h| h.to_str().ok().map(str::to_string))
+                    .collect();
+                cookies = merge_set_cookies("", &sc);
+                if let Ok(html) = resp.text().await {
+                    if let Some(init) = extract_window_init(&html) {
+                        if let Some(h) = init.get("hosts") {
+                            if let Some(d) = j_str(h, "domain").filter(|s| !s.is_empty()) {
+                                domain = d.to_string();
+                            }
+                            if let Some(a) = j_str(h, "api").filter(|s| !s.is_empty()) {
+                                api_host = a.to_string();
+                            }
+                            if let Some(l) = j_str(h, "login").filter(|s| !s.is_empty()) {
+                                login_host = l.to_string();
+                            }
+                            if let Some(i) = j_str(h, "id").filter(|s| !s.is_empty()) {
+                                id_host = i.to_string();
+                            }
+                        }
+                        if let Some(auth) = init.get("auth") {
+                            if let Some(t) =
+                                j_str(auth, "anonymous_token").filter(|s| !s.is_empty())
+                            {
+                                anonym_token = t.to_string();
+                            }
+                            if let Some(aid) = j_str_any(auth, "host_app_id").filter(|s| !s.is_empty())
+                            {
+                                app_id = aid;
+                            }
+                        }
+                        if let Some(data) = init.get("data") {
+                            if let Some(u) = j_str(data, "uuid").filter(|s| !s.is_empty()) {
+                                uuid = u.to_string();
+                            }
+                            if let Some(ru) = data
+                                .get("settings")
+                                .and_then(|s| s.get("redirect"))
+                                .and_then(|r| j_str(r, "uri"))
+                                .filter(|s| !s.is_empty())
+                            {
+                                redirect_uri = ru.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Резервный способ получить anonymous_token, если id.vk.ru не отдал window.init
+            if anonym_token.is_empty() {
+                let anon = self
+                    .raw_with_ua(
+                        "https://oauth.vk.ru/get_anonym_token",
+                        &[
+                            ("client_id", WEB_APP_ID.into()),
+                            ("client_secret", WEB_APP_SECRET.into()),
+                            ("v", AUTH_VERSION.into()),
+                        ],
+                        true,
+                        false,
+                        Some(WEB_BROWSER_UA),
+                    )
+                    .await?;
+                anonym_token = j_str(&anon, "token")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("VK не выдал анонимный токен для QR-входа"))?
+                    .to_string();
+            }
+
+            // 2) Запрашиваем настоящий десктопный QR-код (auth_code_flow = 0 = AUTH_QR)
+            let (r, cookies) = self
+                .vk_id_api_post(
+                    &api_host,
+                    &id_host,
+                    "auth.getAuthCode",
+                    &app_id,
+                    &cookies,
                     &[
-                        ("client_id", CLIENT_ID.into()),
-                        ("access_token", anonym_token.clone()),
                         ("device_name", "Melos".into()),
-                        ("scope", "all".into()),
-                        ("auth_code_flow", "1".into()),
-                        ("v", AUTH_VERSION.into()),
+                        ("auth_code_flow", "0".into()),
+                        ("anonymous_token", anonym_token.clone()),
+                        ("v", ID_API_VERSION.into()),
+                        ("client_id", app_id.clone()),
                     ],
-                    true,
-                    false,
-                    Some(ANDROID_UA),
                 )
                 .await?;
             if let Some(e) = r.get("error") {
@@ -1237,13 +1691,21 @@ impl MusicService for VkService {
             let mut state = HashMap::new();
             state.insert("auth_hash".into(), auth_hash);
             state.insert("anonym_token".into(), anonym_token);
+            state.insert("cookies".into(), cookies);
+            state.insert("uuid".into(), uuid);
+            state.insert("domain".into(), domain);
+            state.insert("api_host".into(), api_host);
+            state.insert("login_host".into(), login_host);
+            state.insert("id_host".into(), id_host);
+            state.insert("app_id".into(), app_id);
+            state.insert("redirect_uri".into(), redirect_uri);
 
             Ok(DeviceAuthPrompt {
                 url: auth_url,
                 user_code: None,
                 show_qr: true,
-                hint: "Отсканируйте QR-код камерой или в приложении VK — либо нажмите «Открыть в браузере» и подтвердите вход.".into(),
-                open_label: "Открыть в браузере".into(),
+                hint: "Отсканируйте QR-код камерой телефона или в приложении VK (Сервисы → QR-код) и подтвердите вход. Этот QR предназначен только для телефона — для входа с компьютера нажмите «Войти через браузер».".into(),
+                open_label: String::new(),
                 poll_interval_sec: 2,
                 expires_at,
                 state,
@@ -1255,25 +1717,44 @@ impl MusicService for VkService {
         &self,
         state: &HashMap<String, String>,
     ) -> BoxFut<'_, anyhow::Result<DeviceAuthPoll>> {
-        let auth_hash = state.get("auth_hash").cloned().unwrap_or_default();
-        let anonym_token = state.get("anonym_token").cloned().unwrap_or_default();
+        let state = state.clone();
         Box::pin(async move {
+            let auth_hash = state.get("auth_hash").cloned().unwrap_or_default();
+            let anonym_token = state.get("anonym_token").cloned().unwrap_or_default();
             if auth_hash.is_empty() || anonym_token.is_empty() {
                 return Ok(DeviceAuthPoll::Expired);
             }
-            let r = self
-                .raw_with_ua(
-                    &format!("{API}auth.checkAuthCode"),
+            let api_host = state
+                .get("api_host")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "api.vk.ru".into());
+            let id_host = state
+                .get("id_host")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "id.vk.ru".into());
+            let app_id = state
+                .get("app_id")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| WEB_APP_ID.into());
+            let cookies = state.get("cookies").cloned().unwrap_or_default();
+
+            let (r, merged_cookies) = self
+                .vk_id_api_post(
+                    &api_host,
+                    &id_host,
+                    "auth.checkAuthCode",
+                    &app_id,
+                    &cookies,
                     &[
-                        ("client_id", CLIENT_ID.into()),
-                        ("access_token", anonym_token.clone()),
                         ("auth_hash", auth_hash.clone()),
-                        ("web_auth", "0".into()),
-                        ("v", AUTH_VERSION.into()),
+                        ("web_auth", "1".into()),
+                        ("anonymous_token", anonym_token.clone()),
+                        ("v", ID_API_VERSION.into()),
+                        ("client_id", app_id.clone()),
                     ],
-                    true,
-                    false,
-                    Some(ANDROID_UA),
                 )
                 .await?;
             if let Some(e) = r.get("error") {
@@ -1292,20 +1773,87 @@ impl MusicService for VkService {
             let status = j_i64(resp, "status").unwrap_or(0);
             match status {
                 0 => Ok(DeviceAuthPoll::Pending {
-                    status: Some("Ожидаю сканирования или открытия ссылки…".into()),
+                    status: Some("Отсканируйте QR-код на телефоне…".into()),
                 }),
                 1 => Ok(DeviceAuthPoll::Pending {
-                    status: Some("Подтвердите вход в приложении VK…".into()),
+                    status: Some("QR-код отсканирован — подтвердите вход на телефоне…".into()),
+                }),
+                5 => Ok(DeviceAuthPoll::NeedOtp {
+                    prompt: "Введите код подтверждения из приложения VK".into(),
                 }),
                 2 => {
-                    let token = self
-                        .exchange_qr_token(resp, &auth_hash, &anonym_token)
-                        .await?;
-                    self.save_token(&token, false, Some(ANDROID_UA)).await?;
+                    let mut final_state = state;
+                    final_state.insert("cookies".into(), merged_cookies);
+                    self.complete_qr_web_login(resp, &final_state).await?;
                     Ok(DeviceAuthPoll::Success)
                 }
-                3 => anyhow::bail!("Вход отменён в VK"),
+                3 => anyhow::bail!("Вход отменён в приложении VK"),
                 _ => Ok(DeviceAuthPoll::Expired),
+            }
+        })
+    }
+
+    fn submit_device_code(
+        &self,
+        state: &HashMap<String, String>,
+        code: &str,
+    ) -> BoxFut<'_, anyhow::Result<()>> {
+        let state = state.clone();
+        let clean: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        Box::pin(async move {
+            if clean.is_empty() {
+                anyhow::bail!("Введите код подтверждения из приложения VK");
+            }
+            let auth_hash = state.get("auth_hash").cloned().unwrap_or_default();
+            let anonym_token = state.get("anonym_token").cloned().unwrap_or_default();
+            let api_host = state
+                .get("api_host")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "api.vk.ru".into());
+            let id_host = state
+                .get("id_host")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "id.vk.ru".into());
+            let app_id = state
+                .get("app_id")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| WEB_APP_ID.into());
+            let cookies = state.get("cookies").cloned().unwrap_or_default();
+
+            let (r, _) = self
+                .vk_id_api_post(
+                    &api_host,
+                    &id_host,
+                    "auth.validateAuthCode",
+                    &app_id,
+                    &cookies,
+                    &[
+                        ("auth_hash", auth_hash),
+                        ("validation_code", clean),
+                        ("anonymous_token", anonym_token),
+                        ("v", ID_API_VERSION.into()),
+                        ("client_id", app_id.clone()),
+                    ],
+                )
+                .await?;
+            if let Some(e) = r.get("error") {
+                anyhow::bail!(
+                    "VK QR: {}",
+                    j_str(e, "error_msg").unwrap_or("не удалось проверить код")
+                );
+            }
+            let status = r
+                .get("response")
+                .and_then(|v| j_i64(v, "status"))
+                .unwrap_or(0);
+            match status {
+                0 => Ok(()),
+                1 => anyhow::bail!("Неверный код — проверьте цифры в приложении VK"),
+                2 => anyhow::bail!("Срок действия QR-кода истёк — нажмите «Обновить QR»"),
+                _ => anyhow::bail!("VK не принял код подтверждения (статус {status})"),
             }
         })
     }
@@ -1319,16 +1867,9 @@ impl MusicService for VkService {
         Box::pin(async move {
             if variant == "token" {
                 let raw = args.get("token").cloned().unwrap_or_default();
-                let tok = if let Some(idx) = raw.find("access_token=") {
-                    let rest = &raw[idx + "access_token=".len()..];
-                    rest.split('&').next().unwrap_or("").trim()
-                } else {
-                    raw.trim()
-                };
-                if tok.is_empty() {
-                    anyhow::bail!("Пустой токен");
-                }
-                return self.save_token(tok, false, None).await;
+                let tok = extract_token_input(&raw)
+                    .ok_or_else(|| anyhow::anyhow!("Вставьте ссылку blank.html#access_token=… или токен"))?;
+                return self.save_token(&tok, false, None).await;
             }
             if variant == "cookie" {
                 let raw = args.get("cookie").cloned().unwrap_or_default();
@@ -1368,9 +1909,7 @@ impl MusicService for VkService {
                 anyhow::bail!("Введите телефон или почту и пароль");
             }
             let device = self.prefs.string("auth.device").unwrap_or_else(|| {
-                let d: String = (0..16)
-                    .map(|_| format!("{:x}", rand::thread_rng().gen_range(0..16)))
-                    .collect();
+                let d = random_hex_16();
                 self.prefs.put_str("auth.device", d.clone());
                 d
             });
@@ -1395,15 +1934,28 @@ impl MusicService for VkService {
             if let Some(key) = args.get("captcha_key").filter(|s| !s.is_empty()) {
                 params.push(("captcha_key", key.trim().to_string()));
             }
-            let r = self
+            let r = match self
                 .raw_with_ua(
-                    "https://oauth.vk.com/token",
+                    OAUTH_TOKEN_URL,
                     &params,
                     true,
                     false,
                     Some(LEGACY_ANDROID_UA),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    self.raw_with_ua(
+                        OAUTH_TOKEN_FALLBACK_URL,
+                        &params,
+                        true,
+                        false,
+                        Some(LEGACY_ANDROID_UA),
+                    )
+                    .await?
+                }
+            };
             if let Some(tok) = j_str(&r, "access_token") {
                 return self.save_token(tok, false, Some(LEGACY_ANDROID_UA)).await;
             }
@@ -2054,7 +2606,7 @@ impl MusicService for VkService {
             if !self.is_logged() {
                 return Ok(None);
             }
-            if self.is_web() && self.expired() {
+            if self.is_web() && self.has_cookie() && self.expired() {
                 let _ = self.refresh_web(true).await;
             }
             let fresh = self
@@ -2109,5 +2661,94 @@ mod tests {
         let curl = "curl 'https://vk.ru/' -H 'Cookie: remixsid=abc123; p=xyz' -H 'Origin: https://vk.ru'";
         assert_eq!(extract_cookie_input(curl), "remixsid=abc123; p=xyz");
         assert_eq!(extract_cookie_input("Cookie: a=1; b=2"), "a=1; b=2");
+    }
+
+    #[test]
+    fn extract_window_init_handles_nested_braces_and_semicolons_in_strings() {
+        let html = r#"<html><script>window.init = {"hosts":{"api":"api.vk.ru","domain":"vk.ru"},"auth":{"anonymous_token":"anonym.a;b{c}","host_app_id":6287487}};</script></html>"#;
+        let v = extract_window_init(html).expect("window.init json");
+        assert_eq!(j_str(&v["hosts"], "api"), Some("api.vk.ru"));
+        assert_eq!(j_str(&v["auth"], "anonymous_token"), Some("anonym.a;b{c}"));
+        assert_eq!(j_i64(&v["auth"], "host_app_id"), Some(6287487));
+    }
+
+    #[test]
+    fn extract_token_input_handles_blank_html_and_raw_tokens() {
+        let url = "https://oauth.vk.ru/blank.html#access_token=vk1.a.test_tok_123&expires_in=0&user_id=42";
+        assert_eq!(extract_token_input(url).as_deref(), Some("vk1.a.test_tok_123"));
+        assert_eq!(extract_token_input("  vk1.a.raw_tok  ").as_deref(), Some("vk1.a.raw_tok"));
+        assert_eq!(extract_token_input("   "), None);
+    }
+
+    #[test]
+    fn session_cookie_and_playable_audio_helpers_validate_properly() {
+        assert!(has_vk_session_cookie("remixstid=1; remixnsid=abc123"));
+        assert!(!has_vk_session_cookie("remixstid=1; remixnsid=DELETED"));
+        assert!(is_vk_host("vk.ru"));
+        assert!(is_vk_host("login.vk.ru"));
+        assert!(!is_vk_host("evil-vk.ru"));
+
+        let unavail = serde_json::json!({
+            "items": [{"id": 1, "url": "https://vk.com/mp3/audio_api_unavailable.mp3"}]
+        });
+        assert!(!response_has_playable_audio(&unavail));
+
+        let ok = serde_json::json!({
+            "items": [{"id": 1, "url": "https://cs1.vkuseraudio.net/p1/index.m3u8"}]
+        });
+        assert!(response_has_playable_audio(&ok));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_vk_qr_and_browser_oauth_smoke() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let svc = VkService::new();
+            let prompt = svc.start_device_login().await.expect("start_device_login");
+            assert!(
+                prompt.url.starts_with("https://qr.vk.ru/ca?q="),
+                "unexpected QR URL: {}",
+                prompt.url
+            );
+            assert!(
+                !prompt.url.contains("app_id="),
+                "QR URL must be desktop AUTH_QR (no app_id=): {}",
+                prompt.url
+            );
+            assert!(
+                prompt.open_label.is_empty(),
+                "QR prompt must not open qr.vk.ru in desktop browser"
+            );
+            let poll = svc
+                .poll_device_login(&prompt.state)
+                .await
+                .expect("poll_device_login");
+            assert!(
+                matches!(poll, DeviceAuthPoll::Pending { .. }),
+                "expected Pending immediately after QR creation, got {poll:?}"
+            );
+
+            let oauth_url = svc.external_login_url().await.expect("external_login_url");
+            assert!(oauth_url.starts_with("https://oauth.vk.ru/authorize?"));
+            let resp = HTTP_STATELESS
+                .get(&oauth_url)
+                .header("Accept-Language", "ru-RU,ru;q=0.9")
+                .send()
+                .await
+                .expect("GET browser oauth_url");
+            assert!(resp.status().is_success(), "HTTP {}", resp.status());
+            let final_url = resp.url().as_str().to_string();
+            assert!(
+                final_url.contains("id.vk.ru/auth") || final_url.contains("id.vk.com/auth"),
+                "browser OAuth must open VK ID auth, not feed: {final_url}"
+            );
+            let html = resp.text().await.unwrap();
+            let init = extract_window_init(&html).expect("window.init on OAuth page");
+            assert_eq!(
+                j_str(&init["data"]["settings"]["redirect"], "uri"),
+                Some("https://oauth.vk.ru/blank.html")
+            );
+        });
     }
 }
