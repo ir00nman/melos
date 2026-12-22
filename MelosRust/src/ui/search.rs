@@ -98,6 +98,7 @@ pub struct SearchView {
     cached_groups_query: String,
     cached_groups_ynd_plus: bool,
     cached_groups_vk_rev: u64,
+    last_vk_rebuild_ms: i64,
     copied_until: HashMap<String, i64>,
     focus_next: bool,
 }
@@ -131,6 +132,7 @@ impl SearchView {
             cached_groups_query: String::new(),
             cached_groups_ynd_plus: false,
             cached_groups_vk_rev: 0,
+            last_vk_rebuild_ms: 0,
             copied_until: HashMap::new(),
             focus_next: true,
         }
@@ -177,6 +179,8 @@ impl SearchView {
         self.extra_tracks.clear();
         self.lyric_hits.clear();
         self.lyric_loading = false;
+        self.url_loading = false;
+        self.url_error = None;
         self.missing_page1_fetched = false;
         self.gen_counter.fetch_add(1, Ordering::SeqCst);
     }
@@ -610,15 +614,14 @@ impl SearchView {
             self.scoped_tab.as_deref().unwrap_or("")
         );
 
-        if !typing && self.active_query.chars().count() >= 2 {
-            if !(self.searched_started
+        if !typing && self.active_query.chars().count() >= 2
+            && !(self.searched_started
                 && self.searched_query == self.active_query
                 && self.searched_scope == scope_key)
             {
                 let aq = self.active_query.clone();
                 self.start_search(ui.ctx(), aq, scope_key.clone());
             }
-        }
 
         let ready = !typing
             && self.active_query.chars().count() >= 2
@@ -819,10 +822,18 @@ impl SearchView {
                             }
                             let ynd_plus = SERVICES.yandex().has_plus();
                             let vk_rev_now = self.vk_measure_rev.load(Ordering::Relaxed);
+                            let now_vk = now_ms();
+                            let vk_due = self.cached_groups_vk_rev != vk_rev_now
+                                && (now_vk - self.last_vk_rebuild_ms >= 250);
+                            if self.cached_groups_vk_rev != vk_rev_now && !vk_due {
+                                let rem = (250 - (now_vk - self.last_vk_rebuild_ms)).max(30) as u64;
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(rem));
+                            }
                             if self.cached_groups_dirty
                                 || self.cached_groups_query != self.active_query
                                 || self.cached_groups_ynd_plus != ynd_plus
-                                || self.cached_groups_vk_rev != vk_rev_now
+                                || vk_due
                             {
                                 let mut seen = HashSet::new();
                                 let mut raw_tracks: Vec<Track> = Vec::new();
@@ -854,6 +865,7 @@ impl SearchView {
                                 self.cached_groups_query = self.active_query.clone();
                                 self.cached_groups_ynd_plus = ynd_plus;
                                 self.cached_groups_vk_rev = vk_rev_now;
+                                self.last_vk_rebuild_ms = now_vk;
                             }
                             let groups = &self.cached_groups;
                             let loading_any = self
@@ -865,7 +877,7 @@ impl SearchView {
                             ui.add_space(6.0);
                             if !loading_any && !self.refs.is_empty() {
                                 if let Some(miss) =
-                                    missing_original(&self.active_query, &self.refs, &groups)
+                                    missing_original(&self.active_query, &self.refs, groups)
                                 {
                                     // Автодогрузка 2-й страницы треков в поисках оригинала (предупреждение показываем только после неё)
                                     if !self.missing_page1_fetched {
@@ -1014,8 +1026,8 @@ impl SearchView {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if !sec.items.is_empty() {
-                                                if pill(
+                                            if !sec.items.is_empty()
+                                                && pill(
                                                     ui,
                                                     p,
                                                     atlas,
@@ -1029,7 +1041,6 @@ impl SearchView {
                                                         sec.spec_node.clone(),
                                                     )));
                                                 }
-                                            }
                                         },
                                     );
                                 });

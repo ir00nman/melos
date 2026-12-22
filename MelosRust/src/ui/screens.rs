@@ -172,65 +172,63 @@ impl NodeLoader {
             account
         );
 
-        if let Some(cached) = PageCache::get_json::<Vec<NodeItem>>(&cache_key) {
-            if !cached.is_empty() {
-                if self.pages.len() <= page {
-                    self.pages.resize_with(page + 1, Vec::new);
-                }
-                self.pages[page] = cached;
-                self.rebuild_items();
-                self.page = page + 1;
-                if !pageable {
-                    self.end = true;
-                }
-                self.loading = false;
-                // Фоновая ревалидация кэша (обновляем даже если плейлист опустел на сервере)
-                let inc = self.incoming.clone();
-                RUNTIME.spawn(async move {
-                    if let Ok(fresh) = svc
-                        .get_node_content(&path, if pageable { Some(page) } else { None })
-                        .await
-                    {
-                        PageCache::put_json(&cache_key, &fresh);
-                        inc.lock().push(NodeFetchResult {
-                            items: fresh,
-                            error: None,
-                            page,
-                            is_revalidate: true,
-                        });
-                        if let Some(c) = ctx {
-                            c.request_repaint();
-                        }
-                    }
-                });
-                return;
-            }
-        }
-
         let inc = self.incoming.clone();
         RUNTIME.spawn(async move {
+            let key_read = cache_key.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                PageCache::get_json::<Vec<NodeItem>>(&key_read)
+            })
+            .await
+            .ok()
+            .flatten();
+            let had_cache = if let Some(cached) = cached {
+                if !cached.is_empty() {
+                    inc.lock().push(NodeFetchResult {
+                        items: cached,
+                        error: None,
+                        page,
+                        is_revalidate: false,
+                    });
+                    if let Some(ref c) = ctx {
+                        c.request_repaint();
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             match svc
                 .get_node_content(&path, if pageable { Some(page) } else { None })
                 .await
             {
                 Ok(list) => {
-                    if !list.is_empty() {
-                        PageCache::put_json(&cache_key, &list);
+                    if had_cache || !list.is_empty() {
+                        let key_write = cache_key;
+                        let list_write = list.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            PageCache::put_json(&key_write, &list_write);
+                        })
+                        .await;
                     }
                     inc.lock().push(NodeFetchResult {
                         items: list,
                         error: None,
                         page,
-                        is_revalidate: false,
+                        is_revalidate: had_cache,
                     });
                 }
                 Err(e) => {
-                    inc.lock().push(NodeFetchResult {
-                        items: Vec::new(),
-                        error: Some(e.to_string()),
-                        page,
-                        is_revalidate: false,
-                    });
+                    if !had_cache {
+                        inc.lock().push(NodeFetchResult {
+                            items: Vec::new(),
+                            error: Some(e.to_string()),
+                            page,
+                            is_revalidate: false,
+                        });
+                    }
                 }
             }
             if let Some(c) = ctx {
@@ -252,17 +250,50 @@ impl NodeLoader {
     }
 }
 
+#[derive(Default)]
+struct NodeTrackCache {
+    path: String,
+    items_len: usize,
+    first_id: String,
+    last_id: String,
+    sort_key: Option<SortKey>,
+    sort_asc: bool,
+    fav_order_rev: u64,
+    is_likes: bool,
+    all_tracks: Vec<Track>,
+    base_ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct LibTrackCache {
+    sig: u64,
+    offline: bool,
+    only_dl: bool,
+    sort_key: Option<SortKey>,
+    sort_asc: bool,
+    fav_order_rev: u64,
+    q: String,
+    lib_all_ids: Vec<String>,
+    filtered: Vec<Track>,
+}
+
+type PathPendingSlot = Arc<Mutex<Option<Result<NodeItem, String>>>>;
+type TrackRelatedEntry = (Vec<NamedPath>, Vec<(NamedPath, NodeLoader)>);
+type NodeSupBatch = Vec<(String, String, Vec<Track>)>;
+type HistIncomingSlot = Arc<Mutex<Option<(u64, HashMap<String, Track>)>>>;
+type FavIncomingSlot = Arc<Mutex<Option<(u64, Vec<Track>)>>>;
+
 pub struct ScreensState {
     loaders: HashMap<String, NodeLoader>,
-    path_pending: HashMap<String, Arc<Mutex<Option<Result<NodeItem, String>>>>>,
-    track_related: HashMap<String, (Vec<NamedPath>, Vec<(NamedPath, NodeLoader)>)>,
+    path_pending: HashMap<String, PathPendingSlot>,
+    track_related: HashMap<String, TrackRelatedEntry>,
     pub node_filter: HashMap<String, String>,
     pub node_sort: HashMap<String, TrackSort>,
     node_sort_open: HashMap<String, bool>,
     node_sup_edit: HashMap<String, (String, i64)>,
     node_sup_sent: HashMap<String, String>,
     node_sup_res: HashMap<String, (String, Vec<Track>)>,
-    node_sup_incoming: Arc<Mutex<Vec<(String, String, Vec<Track>)>>>,
+    node_sup_incoming: Arc<Mutex<NodeSupBatch>>,
     pub lib_filter: String,
     pub lib_only_dl: bool,
     pub lib_sort: TrackSort,
@@ -272,11 +303,11 @@ pub struct ScreensState {
     hist_sort_open: bool,
     hist_resolved: HashMap<String, Track>,
     hist_rev: u64,
-    hist_incoming: Arc<Mutex<Option<(u64, HashMap<String, Track>)>>>,
+    hist_incoming: HistIncomingSlot,
     pub copied_until: HashMap<String, i64>,
     fav_resolved: Vec<Track>,
     fav_rev: u64,
-    fav_incoming: Arc<Mutex<Option<(u64, Vec<Track>)>>>,
+    fav_incoming: FavIncomingSlot,
     last_offline_cache_sig: u64,
     last_svc_rev: u64,
     pub last_had_filter_input: bool,
@@ -284,6 +315,8 @@ pub struct ScreensState {
     fav_dragging_idx: Option<usize>,
     fav_drag_dy: f32,
     history_clear_confirm_until: i64,
+    node_track_cache: NodeTrackCache,
+    lib_track_cache: LibTrackCache,
 }
 
 impl ScreensState {
@@ -320,6 +353,8 @@ impl ScreensState {
             fav_dragging_idx: None,
             fav_drag_dy: 0.0,
             history_clear_confirm_until: 0,
+            node_track_cache: NodeTrackCache::default(),
+            lib_track_cache: LibTrackCache::default(),
         }
     }
 
@@ -462,22 +497,60 @@ impl ScreensState {
             .node_sort
             .entry(path.clone())
             .or_insert_with(|| TrackSort::load(&sort_key_name));
-        let mut all_tracks = if !tracks_raw.is_empty() {
+        let raw_tracks = if !tracks_raw.is_empty() {
             tracks_raw
         } else {
             pop_tracks
         };
         let is_likes_collection = is_likes_node(node);
-        let total_tracks = all_tracks.len();
-        if is_likes_collection && sort.key == SortKey::Service {
-            LIBRARY.apply_favorites_order(&mut all_tracks);
-        }
-        let collection_all_ids: Vec<String> = if is_likes_collection {
-            all_tracks.iter().map(|t| t.media_id.clone()).collect()
+        let total_tracks = raw_tracks.len();
+        let fav_ord_rev = if is_likes_collection {
+            LIBRARY.favorites_order_rev()
         } else {
-            Vec::new()
+            0
         };
-        sort_tracks(&mut all_tracks, sort);
+        let first_id = raw_tracks
+            .first()
+            .map(|t| t.media_id.clone())
+            .unwrap_or_default();
+        let last_id = raw_tracks
+            .last()
+            .map(|t| t.media_id.clone())
+            .unwrap_or_default();
+        let cache_hit = self.node_track_cache.path == path
+            && self.node_track_cache.items_len == total_tracks
+            && self.node_track_cache.first_id == first_id
+            && self.node_track_cache.last_id == last_id
+            && self.node_track_cache.sort_key == Some(sort.key)
+            && self.node_track_cache.sort_asc == sort.asc
+            && self.node_track_cache.fav_order_rev == fav_ord_rev
+            && self.node_track_cache.is_likes == is_likes_collection;
+        if !cache_hit {
+            let mut sorted = raw_tracks;
+            if is_likes_collection {
+                LIBRARY.apply_favorites_order(&mut sorted);
+            }
+            let base_ids: Vec<String> = if is_likes_collection {
+                sorted.iter().map(|t| t.media_id.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            sort_tracks(&mut sorted, sort);
+            self.node_track_cache = NodeTrackCache {
+                path: path.clone(),
+                items_len: total_tracks,
+                first_id,
+                last_id,
+                sort_key: Some(sort.key),
+                sort_asc: sort.asc,
+                fav_order_rev: fav_ord_rev,
+                is_likes: is_likes_collection,
+                all_tracks: sorted,
+                base_ids,
+            };
+        }
+        let all_tracks = self.node_track_cache.all_tracks.clone();
+        let collection_all_ids = self.node_track_cache.base_ids.clone();
 
         // При включённой сортировке пагинированного списка подгружаем все страницы (до 5000 треков)
         let active_tracks_end = if artist_pop_node.is_some() && end {
@@ -486,7 +559,7 @@ impl ScreensState {
             end
         };
         let collecting_for_sort =
-            sort.key != SortKey::Service && !active_tracks_end && total_tracks < 5000;
+            sort.key != SortKey::Service && !active_tracks_end && total_tracks < 5000 && error.is_none();
         if collecting_for_sort {
             let target_path = if artist_pop_node.is_some() && end {
                 artist_pop_node
@@ -497,7 +570,7 @@ impl ScreensState {
                 path.as_str()
             };
             if let Some(l) = self.loaders.get_mut(target_path) {
-                if !l.loading && !l.end {
+                if !l.loading && !l.end && l.error.is_none() {
                     l.load_more(Some(ui.ctx().clone()));
                 }
             }
@@ -611,6 +684,8 @@ impl ScreensState {
         let mut want_more = false;
         let mut want_more_pop = false;
         let mut retry = false;
+        let mut rescan_local = false;
+        let is_local_node = node.service_id == "local";
 
         ScrollArea::vertical()
             .id_salt(("node_scroll", &path))
@@ -631,9 +706,9 @@ impl ScreensState {
                             196.0
                         };
 
-                        let draw_meta = |ui: &mut Ui,
-                                         atlas: &mut IconAtlas,
-                                         copied_until: &mut HashMap<String, i64>| {
+                        let mut draw_meta = |ui: &mut Ui,
+                                             atlas: &mut IconAtlas,
+                                             copied_until: &mut HashMap<String, i64>| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
                                 ui.horizontal(|ui| {
@@ -720,9 +795,25 @@ impl ScreensState {
                                 if !filtered_tracks.is_empty()
                                     || share_url.is_some()
                                     || !related.is_empty()
+                                    || is_local_node
                                 {
                                     ui.horizontal_wrapped(|ui| {
+                                        if is_local_node
+                                            && pill(
+                                                ui,
+                                                p,
+                                                atlas,
+                                                "Пересканировать",
+                                                false,
+                                                Some(Ic::Refresh),
+                                            )
+                                            .on_hover_text("Заново просканировать локальные папки")
+                                            .clicked()
+                                        {
+                                            rescan_local = true;
+                                        }
                                         if !filtered_tracks.is_empty()
+                                            && !is_local_node
                                             && pill(
                                                 ui,
                                                 p,
@@ -750,13 +841,16 @@ impl ScreensState {
                                                 Some(if is_copied { Ic::Check } else { Ic::Share }),
                                             );
                                             if r.clicked() {
-                                                copy_to_clipboard(u);
-                                                copied_until.insert(path.clone(), now_ms() + 1800);
-                                                toast_short(if is_playlist_like {
-                                                    "Ссылка на плейлист скопирована"
+                                                if copy_to_clipboard(u) {
+                                                    copied_until.insert(path.clone(), now_ms() + 1800);
+                                                    toast_short(if is_playlist_like {
+                                                        "Ссылка на плейлист скопирована"
+                                                    } else {
+                                                        "Ссылка скопирована"
+                                                    });
                                                 } else {
-                                                    "Ссылка скопирована"
-                                                });
+                                                    crate::core::toast_error("Не удалось скопировать ссылку");
+                                                }
                                             }
                                         }
                                         for r in &related {
@@ -846,13 +940,16 @@ impl ScreensState {
                             }
                             if let Some(ref u) = share_url {
                                 if ui.button("Поделиться ссылкой").clicked() {
-                                    copy_to_clipboard(u);
-                                    self.copied_until.insert(path.clone(), now_ms() + 1800);
-                                    toast_short(if is_playlist_like {
-                                        "Ссылка на плейлист скопирована"
+                                    if copy_to_clipboard(u) {
+                                        self.copied_until.insert(path.clone(), now_ms() + 1800);
+                                        toast_short(if is_playlist_like {
+                                            "Ссылка на плейлист скопирована"
+                                        } else {
+                                            "Ссылка скопирована"
+                                        });
                                     } else {
-                                        "Ссылка скопирована"
-                                    });
+                                        crate::core::toast_error("Не удалось скопировать ссылку");
+                                    }
                                     ui.close_menu();
                                 }
                                 if let Some(ref s) = svc {
@@ -988,16 +1085,14 @@ impl ScreensState {
                             self.fav_dragging_idx = None;
                             self.fav_drag_dy = 0.0;
                         }
-                        if !likes_draggable
+                        if (!likes_draggable
                             || self
                                 .fav_dragging_idx
-                                .map_or(false, |idx| idx >= filtered_tracks.len())
-                        {
-                            if is_likes_collection {
+                                .is_some_and(|idx| idx >= filtered_tracks.len()))
+                            && is_likes_collection {
                                 self.fav_dragging_idx = None;
                                 self.fav_drag_dy = 0.0;
                             }
-                        }
                         let row_step = 54.0 + ui.spacing().item_spacing.y;
                         let target_slot: Option<usize> = if likes_draggable {
                             self.fav_dragging_idx.map(|from| {
@@ -1312,7 +1407,12 @@ impl ScreensState {
                     });
             });
 
-        if retry {
+        if rescan_local {
+            crate::services::local::invalidate_local_index();
+            self.loaders.retain(|k, _| !k.starts_with("local/"));
+            self.node_track_cache.path.clear();
+            toast_short("Пересканирую локальную библиотеку…");
+        } else if retry {
             if let Some(l) = self.loaders.get_mut(&path) {
                 l.error = None;
                 l.end = false;
@@ -1588,9 +1688,17 @@ impl ScreensState {
                                     }
                                 }
                                 ui.horizontal_wrapped(|ui| {
-                                    for (i, name) in
-                                        split_artists(&track.artists_str()).iter().enumerate()
-                                    {
+                                    let artists_list: Vec<String> = if !track.artist_names.is_empty() {
+                                        track
+                                            .artist_names
+                                            .iter()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        split_artists(&track.artists_str())
+                                    };
+                                    for (i, name) in artists_list.iter().enumerate() {
                                         if i > 0 {
                                             ui.label(
                                                 egui::RichText::new("·")
@@ -1722,6 +1830,40 @@ impl ScreensState {
                                         ui,
                                         p,
                                         atlas,
+                                        Ic::PlayNext,
+                                        40.0,
+                                        17.0,
+                                        false,
+                                        None,
+                                        false,
+                                        Some("Сыграть следующим"),
+                                    )
+                                    .clicked()
+                                    {
+                                        PLAYER.play_next(track.clone());
+                                        toast_short("Сыграет следующим");
+                                    }
+                                    if icon_btn(
+                                        ui,
+                                        p,
+                                        atlas,
+                                        Ic::Plus,
+                                        40.0,
+                                        17.0,
+                                        false,
+                                        None,
+                                        false,
+                                        Some("Добавить в очередь"),
+                                    )
+                                    .clicked()
+                                    {
+                                        PLAYER.enqueue(vec![track.clone()]);
+                                        toast_short("Добавлено в очередь");
+                                    }
+                                    if icon_btn(
+                                        ui,
+                                        p,
+                                        atlas,
                                         if liked { Ic::HeartOn } else { Ic::Heart },
                                         40.0,
                                         17.0,
@@ -1794,8 +1936,11 @@ impl ScreensState {
                                         )
                                         .clicked()
                                         {
-                                            copy_to_clipboard(u);
-                                            toast_short("Ссылка скопирована");
+                                            if copy_to_clipboard(u) {
+                                                toast_short("Ссылка скопирована");
+                                            } else {
+                                                crate::core::toast_error("Не удалось скопировать ссылку");
+                                            }
                                         }
                                     }
                                 });
@@ -1893,8 +2038,8 @@ impl ScreensState {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if !l.items.is_empty() {
-                                            if pill(
+                                        if !l.items.is_empty()
+                                            && pill(
                                                 ui,
                                                 p,
                                                 atlas,
@@ -1913,7 +2058,6 @@ impl ScreensState {
                                                     title: r.name.clone(),
                                                 }));
                                             }
-                                        }
                                     },
                                 );
                             });
@@ -1999,7 +2143,7 @@ impl ScreensState {
 
         if offline {
             let mut dl_sorted = dl_entries;
-            dl_sorted.sort_by(|a, b| b.at.cmp(&a.at));
+            dl_sorted.sort_by_key(|b| std::cmp::Reverse(b.at));
             for e in &dl_sorted {
                 if let Some(tr) = LocalService::offline_track_from_snap(&e.snap) {
                     mix.push(tr);
@@ -2050,19 +2194,53 @@ impl ScreensState {
         }
 
         let total_count = mix.len();
-        if !offline && self.lib_sort.key == SortKey::Service {
-            LIBRARY.apply_favorites_order(&mut mix);
+        let fav_ord_rev = if !offline {
+            LIBRARY.favorites_order_rev()
+        } else {
+            0
+        };
+        let mix_sig = {
+            let mut h = DefaultHasher::new();
+            mix.len().hash(&mut h);
+            for t in &mix {
+                t.media_id.hash(&mut h);
+            }
+            h.finish()
+        };
+        let lib_cache_hit = self.lib_track_cache.sig == mix_sig
+            && self.lib_track_cache.offline == offline
+            && self.lib_track_cache.only_dl == self.lib_only_dl
+            && self.lib_track_cache.sort_key == Some(self.lib_sort.key)
+            && self.lib_track_cache.sort_asc == self.lib_sort.asc
+            && self.lib_track_cache.fav_order_rev == fav_ord_rev
+            && self.lib_track_cache.q == q;
+        if !lib_cache_hit {
+            if !offline {
+                LIBRARY.apply_favorites_order(&mut mix);
+            }
+            let all_ids: Vec<String> = mix.iter().map(|t| t.media_id.clone()).collect();
+            sort_tracks(&mut mix, self.lib_sort);
+            let filt: Vec<Track> = mix
+                .into_iter()
+                .filter(|t| {
+                    (!self.lib_only_dl || DOWNLOAD_INDEX.has(&t.media_id))
+                        && (q.chars().count() < 2 || Library::track_matches(t, &q))
+                })
+                .collect();
+            self.lib_track_cache = LibTrackCache {
+                sig: mix_sig,
+                offline,
+                only_dl: self.lib_only_dl,
+                sort_key: Some(self.lib_sort.key),
+                sort_asc: self.lib_sort.asc,
+                fav_order_rev: fav_ord_rev,
+                q: q.clone(),
+                lib_all_ids: all_ids,
+                filtered: filt,
+            };
         }
-        let lib_all_ids: Vec<String> = mix.iter().map(|t| t.media_id.clone()).collect();
-        sort_tracks(&mut mix, self.lib_sort);
-
-        let filtered: Vec<Track> = mix
-            .into_iter()
-            .filter(|t| {
-                (!self.lib_only_dl || DOWNLOAD_INDEX.has(&t.media_id))
-                    && (q.chars().count() < 2 || Library::track_matches(t, &q))
-            })
-            .collect();
+        let lib_all_ids = self.lib_track_cache.lib_all_ids.clone();
+        let filtered = self.lib_track_cache.filtered.clone();
         let filtered_dim: Vec<Snap> = offline_dim_snaps
             .into_iter()
             .filter(|s| q.chars().count() < 2 || Library::snap_matches(s, &q))
@@ -2131,8 +2309,8 @@ impl ScreensState {
                                     .color(p.txt),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if !offline {
-                                    if icon_btn(
+                                if !offline
+                                    && icon_btn(
                                         ui,
                                         p,
                                         atlas,
@@ -2148,9 +2326,8 @@ impl ScreensState {
                                     {
                                         SERVICE_LIKES.refresh();
                                     }
-                                }
-                                if can_dl_lib {
-                                    if pill(
+                                if can_dl_lib
+                                    && pill(
                                         ui,
                                         p,
                                         atlas,
@@ -2163,9 +2340,8 @@ impl ScreensState {
                                     {
                                         save_to_device(filtered.clone());
                                     }
-                                }
-                                if total_count > 0 {
-                                    if sort_pill(
+                                if total_count > 0
+                                    && sort_pill(
                                         ui,
                                         p,
                                         atlas,
@@ -2175,7 +2351,6 @@ impl ScreensState {
                                     ) {
                                         self.lib_sort.save("library");
                                     }
-                                }
                             });
                         });
                         ui.add_space(2.0);
@@ -2267,7 +2442,7 @@ impl ScreensState {
                             if !lib_draggable
                                 || self
                                     .fav_dragging_idx
-                                    .map_or(false, |idx| idx >= filtered.len())
+                                    .is_some_and(|idx| idx >= filtered.len())
                             {
                                 self.fav_dragging_idx = None;
                                 self.fav_drag_dy = 0.0;
@@ -2753,6 +2928,7 @@ impl ScreensState {
                             }
                             if act.play {
                                 let target_id = t.media_id.clone();
+                                let mut played_local = false;
                                 if self.hist_resolved.contains_key(&target_id)
                                     || DOWNLOAD_INDEX.has(&target_id)
                                 {
@@ -2770,9 +2946,11 @@ impl ScreensState {
                                     {
                                         PLAYER.play_list(ready, start, Some("История".into()));
                                         post_ui(UiCmd::BrainWave(1.0));
+                                        played_local = true;
                                     }
-                                } else {
-                                    // Если фоновая догрузка ещё не успела, резолвим окно вокруг кликнутого трека.
+                                }
+                                if !played_local {
+                                    // Если фоновая догрузка ещё не успела или скачанный файл был удалён — резолвим окно вокруг кликнутого трека.
                                     let win_start = i.saturating_sub(40);
                                     let win_end = (i + 100).min(shown.len());
                                     let slice = shown[win_start..win_end].to_vec();
@@ -2810,7 +2988,7 @@ impl ScreensState {
     ) {
         let states = DOWNLOADS.snapshot();
         let mut indexed = DOWNLOAD_INDEX.all();
-        indexed.sort_by(|a, b| b.at.cmp(&a.at));
+        indexed.sort_by_key(|b| std::cmp::Reverse(b.at));
         let folder = crate::download::Downloads::folder();
 
         let dl_tracks: Vec<Track> = indexed

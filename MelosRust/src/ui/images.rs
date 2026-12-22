@@ -1,12 +1,17 @@
-use crate::core::{atomic_write_bytes, now_ms, sha_hex, PageCache, HTTP, PATHS, RUNTIME};
+use crate::core::{atomic_write_bytes, now_ms, sha_hex, PageCache, HTTP_STATELESS, PATHS, RUNTIME};
 use crate::ui::theme::lerp_c;
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
+use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+static IMAGE_FETCH_SEM: Lazy<tokio::sync::Semaphore> =
+    Lazy::new(|| tokio::sync::Semaphore::new(10));
 
 struct DecodedEntry {
     key: String,
@@ -91,7 +96,13 @@ impl ImageCache {
     }
 
     pub fn get_cover(&mut self, ctx: &Context, url: &str, max_px: u32) -> Option<TextureHandle> {
-        let bucket = if max_px <= 96 { 96 } else { 256 };
+        let bucket = if max_px <= 96 {
+            96
+        } else if max_px <= 256 {
+            256
+        } else {
+            512
+        };
         let key = format!("{url}@{bucket}");
         if let Some(tex) = self.textures.get(&key) {
             if self.lru.back().map(String::as_str) != Some(key.as_str()) {
@@ -151,6 +162,12 @@ impl ImageCache {
         self.palettes.get(url)
     }
 
+    pub fn is_palette_failed(&self, url: &str) -> bool {
+        let key256 = format!("{url}@256");
+        let key512 = format!("{url}@512");
+        self.failed_at.contains_key(&key256) || self.failed_at.contains_key(&key512)
+    }
+
     /// Загружает картинку без квадратной обрезки (например, широкую капчу VK).
     pub fn get_raw(&mut self, ctx: &Context, url: &str) -> Option<TextureHandle> {
         let key = format!("{url}@raw");
@@ -177,7 +194,16 @@ impl ImageCache {
                     let Ok(dyn_img) = image::load_from_memory(&b) else {
                         return DecodedEntry { key, image: None, palette: None };
                     };
-                    let rgba = dyn_img.to_rgba8();
+                    let (w, h) = (dyn_img.width(), dyn_img.height());
+                    if w == 0 || h == 0 {
+                        return DecodedEntry { key, image: None, palette: None };
+                    }
+                    let clamped = if w > 2048 || h > 2048 {
+                        dyn_img.resize(2048, 2048, FilterType::Triangle)
+                    } else {
+                        dyn_img
+                    };
+                    let rgba = clamped.to_rgba8();
                     let img = ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],
                         rgba.as_raw(),
@@ -195,26 +221,47 @@ impl ImageCache {
 }
 
 async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+    use futures_util::StreamExt;
+
     if let Some(path_str) = url.strip_prefix("file://") {
         let p = url::Url::parse(url)
             .ok()
             .and_then(|u| u.to_file_path().ok())
             .unwrap_or_else(|| std::path::PathBuf::from(path_str));
-        return fs::read(p).ok();
+        return tokio::task::spawn_blocking(move || {
+            let meta = fs::metadata(&p).ok()?;
+            if meta.len() == 0 || meta.len() as usize > MAX_IMAGE_BYTES {
+                return None;
+            }
+            fs::read(&p).ok()
+        })
+        .await
+        .ok()
+        .flatten();
     }
     let disk = PATHS.covers_dir().join(sha_hex(url));
-    if disk.is_file() {
-        if let Ok(b) = fs::read(&disk) {
-            if !b.is_empty() {
-                return Some(b);
+    let disk_read = disk.clone();
+    if let Ok(Some(b)) = tokio::task::spawn_blocking(move || {
+        if disk_read.is_file() {
+            if let Ok(b) = fs::read(&disk_read) {
+                if !b.is_empty() && b.len() <= MAX_IMAGE_BYTES {
+                    return Some(b);
+                }
             }
         }
+        None
+    })
+    .await
+    {
+        return Some(b);
     }
     if crate::core::NetStatus::is_offline() {
         return None;
     }
-    let resp = HTTP
+    let _permit = IMAGE_FETCH_SEM.acquire().await.ok()?;
+    let resp = HTTP_STATELESS
         .get(url)
+        .timeout(std::time::Duration::from_secs(12))
         .header("User-Agent", "Mozilla/5.0 Melos")
         .send()
         .await
@@ -222,12 +269,35 @@ async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?.to_vec();
-    if !bytes.is_empty() {
-        let _ = atomic_write_bytes(&disk, &bytes);
-        if WRITES.fetch_add(1, Ordering::Relaxed) % 40 == 0 {
-            PageCache::trim();
+    if resp
+        .content_length()
+        .is_some_and(|n| n as usize > MAX_IMAGE_BYTES)
+    {
+        return None;
+    }
+    let cap = resp
+        .content_length()
+        .unwrap_or(0)
+        .min(MAX_IMAGE_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let b = chunk.ok()?;
+        if bytes.len().saturating_add(b.len()) > MAX_IMAGE_BYTES {
+            return None;
         }
+        bytes.extend_from_slice(&b);
+    }
+    if !bytes.is_empty() {
+        let to_save = bytes.clone();
+        let do_trim = WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(40);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = atomic_write_bytes(&disk, &to_save);
+            if do_trim {
+                PageCache::trim();
+            }
+        })
+        .await;
     }
     Some(bytes)
 }

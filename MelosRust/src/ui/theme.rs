@@ -536,6 +536,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
         Arc::new(FontData::from_static(include_bytes!("../../assets/fonts/Inter-Bold.ttf"))),
     );
 
+    let default_fallbacks: Vec<String> = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     fonts
         .families
         .entry(FontFamily::Proportional)
@@ -546,17 +551,25 @@ pub fn setup_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "Inter-Regular".to_owned());
+    let with_fallbacks = |mut base: Vec<String>| {
+        for f in &default_fallbacks {
+            if !base.contains(f) {
+                base.push(f.clone());
+            }
+        }
+        base
+    };
     fonts.families.insert(
         font_medium(),
-        vec!["Inter-Medium".to_owned(), "Inter-Regular".to_owned()],
+        with_fallbacks(vec!["Inter-Medium".to_owned(), "Inter-Regular".to_owned()]),
     );
     fonts.families.insert(
         font_semibold(),
-        vec!["Inter-SemiBold".to_owned(), "Inter-Regular".to_owned()],
+        with_fallbacks(vec!["Inter-SemiBold".to_owned(), "Inter-Regular".to_owned()]),
     );
     fonts.families.insert(
         font_bold(),
-        vec!["Inter-Bold".to_owned(), "Inter-SemiBold".to_owned()],
+        with_fallbacks(vec!["Inter-Bold".to_owned(), "Inter-SemiBold".to_owned()]),
     );
     ctx.set_fonts(fonts);
 }

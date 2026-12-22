@@ -283,13 +283,14 @@ impl Lyrics {
         let Some(lines) = &self.synced else {
             return self.plain.clone();
         };
+        let clean = |s: &str| s.replace(['\r', '\n'], " ");
         let mut out = String::new();
         if with_header {
             if !self.artist.is_empty() {
-                out.push_str(&format!("[ar:{}]\n", self.artist));
+                out.push_str(&format!("[ar:{}]\n", clean(&self.artist)));
             }
             if !self.title.is_empty() {
-                out.push_str(&format!("[ti:{}]\n", self.title));
+                out.push_str(&format!("[ti:{}]\n", clean(&self.title)));
             }
         }
         for l in lines {
@@ -297,7 +298,7 @@ impl Lyrics {
             let m = ms / 60_000;
             let s = (ms / 1000) % 60;
             let cs = (ms % 1000) / 10;
-            out.push_str(&format!("[{:02}:{:02}.{:02}]{}\n", m, s, cs, l.text));
+            out.push_str(&format!("[{:02}:{:02}.{:02}]{}\n", m, s, cs, clean(&l.text)));
         }
         out
     }

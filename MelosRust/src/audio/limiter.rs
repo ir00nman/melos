@@ -96,7 +96,7 @@ impl Limiter {
             self.avg_sum += self.r as f64 - self.avg_buf[self.avg_pos] as f64;
             self.avg_buf[self.avg_pos] = self.r;
             self.avg_pos = (self.avg_pos + 1) % self.l;
-            let g = (self.avg_sum / self.l as f64).min(1.0) as f32;
+            let g = (self.avg_sum / self.l as f64).clamp(0.0, 1.0) as f32;
             if g < min_gain {
                 min_gain = g;
             }
@@ -110,7 +110,7 @@ impl Limiter {
             self.t += 1;
         }
         self.reduction_db = if min_gain < 1.0 {
-            20.0 * min_gain.log10()
+            20.0 * min_gain.max(1e-6).log10()
         } else {
             0.0
         };

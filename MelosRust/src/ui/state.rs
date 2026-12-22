@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub const MELOS_SECTION: &str = "melos";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum Screen {
     Home,
     Search { query: String, service: Option<String> },
@@ -65,7 +66,7 @@ pub enum Sheet {
 // ── Thread-safe UI event queue (used by SmartNav, media keys, background tasks) ──
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub enum UiCmd {
     Go(Screen),
     SelectSection(String),
@@ -82,9 +83,17 @@ pub enum UiCmd {
 }
 
 static UI_CMDS: Lazy<Mutex<VecDeque<UiCmd>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+static UI_CTX: Lazy<RwLock<Option<egui::Context>>> = Lazy::new(|| RwLock::new(None));
+
+pub fn set_ui_ctx(ctx: egui::Context) {
+    *UI_CTX.write() = Some(ctx);
+}
 
 pub fn post_ui(cmd: UiCmd) {
     UI_CMDS.lock().push_back(cmd);
+    if let Some(ctx) = UI_CTX.read().as_ref() {
+        ctx.request_repaint();
+    }
 }
 
 pub fn drain_ui_cmds() -> Vec<UiCmd> {
@@ -96,21 +105,13 @@ pub fn drain_ui_cmds() -> Vec<UiCmd> {
 
 pub struct PinsStore {
     list: RwLock<Vec<NodeItem>>,
-    last: RwLock<Option<NodeItem>>,
 }
 
 impl PinsStore {
     fn open() -> Self {
-        let list: Vec<NodeItem> = fs::read_to_string(PATHS.file("pins-rust.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let last: Option<NodeItem> = fs::read_to_string(PATHS.file("last-node-rust.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
+        let list: Vec<NodeItem> = crate::core::read_json_or_backup(&PATHS.file("pins-rust.json"));
         Self {
             list: RwLock::new(list),
-            last: RwLock::new(last),
         }
     }
 
@@ -124,37 +125,29 @@ impl PinsStore {
 
     pub fn toggle(&self, node: &NodeItem) -> bool {
         static PIN_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-        let now_pinned;
-        let text = {
+        let now_pinned = {
             let mut l = self.list.write();
             if let Some(pos) = l.iter().position(|n| n.path == node.path) {
                 l.remove(pos);
-                now_pinned = false;
+                false
             } else {
                 l.push(node.clone());
-                now_pinned = true;
+                true
             }
-            serde_json::to_string(&*l).unwrap_or_else(|_| "[]".into())
         };
         let f = PATHS.file("pins-rust.json");
         RUNTIME.spawn_blocking(move || {
             let _g = PIN_IO.lock();
+            let text = {
+                let l = PINS.list.read();
+                serde_json::to_string(&*l).unwrap_or_else(|_| "[]".into())
+            };
             let _ = atomic_write_text(&f, &text);
         });
         now_pinned
     }
 
-    pub fn remember_last(&self, node: &NodeItem) {
-        static LAST_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-        *self.last.write() = Some(node.clone());
-        if let Ok(text) = serde_json::to_string(node) {
-            let f = PATHS.file("last-node-rust.json");
-            RUNTIME.spawn_blocking(move || {
-                let _g = LAST_IO.lock();
-                let _ = atomic_write_text(&f, &text);
-            });
-        }
-    }
+    pub fn remember_last(&self, _node: &NodeItem) {}
 }
 
 pub static PINS: Lazy<PinsStore> = Lazy::new(PinsStore::open);
@@ -202,11 +195,17 @@ impl NavState {
     }
 
     fn persist_current(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
         static NAV_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+        static NAV_GEN: AtomicU64 = AtomicU64::new(0);
         if let Ok(text) = serde_json::to_string(self.current()) {
+            let gen = NAV_GEN.fetch_add(1, Ordering::AcqRel) + 1;
             let f = PATHS.file("last-screen-rust.json");
             RUNTIME.spawn_blocking(move || {
                 let _g = NAV_IO.lock();
+                if NAV_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
                 let _ = atomic_write_text(&f, &text);
             });
         }
@@ -775,7 +774,7 @@ impl PulseState {
                 }
                 AnalyzerEvent::Hat { at, power } => {
                     self.hat = self.hat.max(power.clamp(0.25, 1.0));
-                    if map_ref.map_or(true, |m| m.hats.is_empty()) {
+                    if map_ref.is_none_or(|m| m.hats.is_empty()) {
                         self.hat_at = at;
                         self.hat_power = power;
                     }
@@ -801,7 +800,7 @@ impl PulseState {
         let from_map = frame.is_none()
             && playing
             && !live
-            && map.as_ref().map_or(false, |m| m.has_spectrum());
+            && map.as_ref().is_some_and(|m| m.has_spectrum());
         if let Some(ref f) = frame {
             self.raw_bands.copy_from_slice(&f.bands);
         } else if from_map {
@@ -890,7 +889,7 @@ impl PulseState {
             self.st_tension = self.structure.tension;
             self.st_drop = self.structure.drop;
             self.st_inhale = self.structure.inhale;
-            if self.structure.drop_event && map.as_ref().map_or(true, |m| m.drops.is_empty()) {
+            if self.structure.drop_event && map.as_ref().is_none_or(|m| m.drops.is_empty()) {
                 self.drop_at = now;
                 self.drop_power = self.structure.drop_strength.max(0.7);
                 self.drop_seq = self.drop_seq.wrapping_add(1);
@@ -929,11 +928,11 @@ impl PulseState {
             if has_drums {
                 let scan_hits = |times: &[i64], powers: &[f32], min_gap: i64, last_at: &mut i64, last_pw: &mut f32, beat_also: bool, beat_at: &mut i64| {
                     let lo = times.partition_point(|&t| t <= prev);
-                    for i in lo..times.len() {
-                        if times[i] > pos {
+                    for (i, &t) in times.iter().enumerate().skip(lo) {
+                        if t > pos {
                             break;
                         }
-                        let at = now - (pos - times[i]);
+                        let at = now - (pos - t);
                         if at - *last_at >= min_gap {
                             *last_at = at;
                             *last_pw = powers.get(i).copied().unwrap_or(0.6);
@@ -977,7 +976,7 @@ impl PulseState {
                         }
                         j -= 1;
                     }
-                    if bars > 0 && bars % 8 == 0 {
+                    if bars > 0 && bars.is_multiple_of(8) {
                         self.phrase_at = self.down_at;
                     }
                 }
@@ -1025,12 +1024,14 @@ impl PulseState {
 
 // ── Lyrics cache manager (active track) ──
 
+type LyricsResultSlot = Arc<Mutex<Option<(u64, String, Option<Lyrics>)>>>;
+
 pub struct LyricsTracker {
     pub media_id: String,
     pub loading: bool,
     pub lyrics: Option<Lyrics>,
     req_gen: Arc<std::sync::atomic::AtomicU64>,
-    result: Arc<Mutex<Option<(u64, String, Option<Lyrics>)>>>,
+    result: LyricsResultSlot,
 }
 
 impl LyricsTracker {
@@ -1048,7 +1049,7 @@ impl LyricsTracker {
         self.lyrics
             .as_ref()
             .and_then(|l| l.synced.as_ref())
-            .map_or(false, |lines| lines.iter().any(|l| !l.text.trim().is_empty()))
+            .is_some_and(|lines| lines.iter().any(|l| !l.text.trim().is_empty()))
     }
 
     pub fn update(&mut self, ctx: &egui::Context, track: Option<&Track>) {

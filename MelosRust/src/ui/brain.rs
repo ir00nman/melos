@@ -663,7 +663,7 @@ impl Choreo {
                 }
             }
             self.face_list.clear();
-            let dfs: Vec<usize> = self.batch_d_faces.drain(..).collect();
+            let dfs: Vec<usize> = std::mem::take(&mut self.batch_d_faces);
             for fi in dfs {
                 self.add_face(fi, now + 140, 560.0, 1.0);
             }
@@ -1019,7 +1019,7 @@ impl BrainEngine {
                         y: v[1],
                         z: v[2],
                         size: 1.6,
-                        beat: rand.next_f32() * 6.28,
+                        beat: rand.next_f32() * std::f32::consts::TAU,
                         appear: 0.0,
                         order: 0.0,
                         r: 0.0,
@@ -1040,7 +1040,7 @@ impl BrainEngine {
                         y: v[1],
                         z: v[2],
                         size: 1.0,
-                        beat: rand.next_f32() * 6.28,
+                        beat: rand.next_f32() * std::f32::consts::TAU,
                         appear: 0.0,
                         order: 0.0,
                         r: 0.0,
@@ -1064,7 +1064,7 @@ impl BrainEngine {
                         y: v[1],
                         z: v[2],
                         size: 1.0,
-                        beat: rand.next_f32() * 6.28,
+                        beat: rand.next_f32() * std::f32::consts::TAU,
                         appear: 0.0,
                         order: 0.0,
                         r: 0.0,
@@ -1223,7 +1223,7 @@ impl BrainEngine {
                 edge_idx: -1,
                 t: 0.0,
                 core: true,
-                j: rand.next_f32() * 6.28,
+                j: rand.next_f32() * std::f32::consts::TAU,
                 r: (x * x + y * y + z * z).sqrt(),
                 at: 0.0,
                 appear: 0.0,
@@ -1256,7 +1256,7 @@ impl BrainEngine {
             for _ in 0..nodes.len() {
                 let mut u = None;
                 for i in 0..nodes.len() {
-                    if !done[i] && d[i].is_finite() && u.map_or(true, |bu| d[i] < d[bu]) {
+                    if !done[i] && d[i].is_finite() && u.is_none_or(|bu| d[i] < d[bu]) {
                         u = Some(i);
                     }
                 }
@@ -1372,7 +1372,7 @@ impl BrainEngine {
                 y: sr.next_f32(),
                 r: 0.5 + sr.next_f32().powf(2.4) * 1.5,
                 tw: 0.6 + sr.next_f32() * 1.8,
-                ph: sr.next_f32() * 6.28,
+                ph: sr.next_f32() * std::f32::consts::TAU,
                 base: 0.25 + sr.next_f32() * 0.5,
                 tint: sr.next_f32() < 0.18,
                 appear: sr.next_f32() * 0.9,
@@ -1537,6 +1537,14 @@ impl BrainEngine {
             self.grid_d.resize(gsize, 0.0);
             self.grid_used.resize(gsize, 0);
             self.grid_v.fill(0.0);
+        } else if self.grid_v.capacity() > 65_536 && gsize.saturating_mul(4) < self.grid_v.capacity() {
+            let cap = gsize.max(4096);
+            self.grid_v.truncate(cap);
+            self.grid_d.truncate(cap);
+            self.grid_used.truncate(cap);
+            self.grid_v.shrink_to(cap);
+            self.grid_d.shrink_to(cap);
+            self.grid_used.shrink_to(cap);
         }
     }
 
@@ -1725,11 +1733,10 @@ impl BrainEngine {
                 ui.id().with(if immersion_host { "brain_imm" } else { "brain" }),
                 Sense::click(),
             );
-            if resp.hovered() {
-                if ui.input(|i| i.pointer.delta().length_sq() > 1.0) {
+            if resp.hovered()
+                && ui.input(|i| i.pointer.delta().length_sq() > 1.0) {
                     self.wake(motion);
                 }
-            }
             if motion && resp.clicked() {
                 self.wake(motion);
                 self.wave(1.0);
@@ -2017,10 +2024,14 @@ impl BrainEngine {
                     if !playing {
                         self.nodes[w.to].fire_at = now;
                     }
-                    let opts: Vec<&Adj> = self.adj[w.to].iter().filter(|a| a.to != w.from).collect();
                     let list: &[Adj] = &self.adj[w.to];
-                    let chosen = if !opts.is_empty() {
-                        opts[self.rng.next_usize(opts.len())]
+                    let opt_cnt = list.iter().filter(|a| a.to != w.from).count();
+                    let chosen = if opt_cnt > 0 {
+                        let pick = self.rng.next_usize(opt_cnt);
+                        list.iter()
+                            .filter(|a| a.to != w.from)
+                            .nth(pick)
+                            .unwrap_or(&list[0])
                     } else {
                         &list[self.rng.next_usize(list.len())]
                     };
@@ -2209,7 +2220,7 @@ impl BrainEngine {
 
         let core_jit = 0.008 * live * (1.0 + bass * 0.9 + drop * 0.9);
         let core_swell = 1.0 + bass * 0.22 + punch * 0.12;
-        let core_absorb = self.absorb.as_ref().map_or(false, |ab| {
+        let core_absorb = self.absorb.as_ref().is_some_and(|ab| {
             let f = (now - ab.start) as f32 / ABSORB_MS;
             f > GROW_F && f < PULL_F
         });
@@ -2263,7 +2274,7 @@ impl BrainEngine {
             let is_core = self.pt_core[pi];
             if is_core {
                 if jitter_active {
-                    let dj = (self.pt_j[pi] - 3.14) * 0.31;
+                    let dj = (self.pt_j[pi] - std::f32::consts::PI) * 0.31;
                     x = x * core_swell + sin_t * dj * core_jit;
                     y = y * core_swell - cos_t * dj * core_jit;
                 } else {
@@ -2617,7 +2628,7 @@ impl BrainEngine {
                                 );
                             }
                         }
-                        if f >= GROW_F && f < PULL_F {
+                        if (GROW_F..PULL_F).contains(&f) {
                             let pf = (f - GROW_F) / (PULL_F - GROW_F);
                             for j in 0..4 {
                                 let u = 1.0 - (pf * 3.2 + j as f32 * 0.25 + li as f32 * 0.13).rem_euclid(1.0);
@@ -2630,7 +2641,7 @@ impl BrainEngine {
                         }
                     }
                     // Пульсирующий кластер точек в месте клика во время втягивания трека в мозг
-                    if f >= GROW_F && f < PULL_F {
+                    if (GROW_F..PULL_F).contains(&f) {
                         let pulse_r = cell * (1.2 + 0.6 * (time * 12.0).sin().abs());
                         for k in 0..5 {
                             let a = time * 4.5 + (k as f32 / 5.0) * std::f32::consts::TAU;
@@ -3120,7 +3131,7 @@ impl BrainEngine {
             && PLAYER.has_next()
             && now - self.drawn_at < 250
         {
-            if let (Some(ref tr), Some(next_pos)) = (track.as_ref(), pulse.next_btn_pos) {
+            if let (Some(tr), Some(next_pos)) = (track.as_ref(), pulse.next_btn_pos) {
                 let dur = PLAYER.length_ms();
                 let pos = PLAYER.time_ms();
                 let rem = dur - pos;
@@ -3536,6 +3547,7 @@ fn add_quad(mesh: &mut Mesh, cx: f32, cy: f32, half: f32, color: Color32) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn add_ray(
     mesh: &mut Mesh,
     x0: f32,
@@ -3974,7 +3986,7 @@ mod tests {
         let font = build_dot_font();
         for ch in SAY_TOO_LONG_TEXT.chars().filter(|c| !c.is_whitespace()) {
             let has = font.contains_key(&ch)
-                || ch.to_uppercase().next().map_or(false, |u| font.contains_key(&u));
+                || ch.to_uppercase().next().is_some_and(|u| font.contains_key(&u));
             assert!(has, "missing dot-font glyph for '{ch}' in SAY_TOO_LONG_TEXT");
         }
 

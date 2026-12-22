@@ -5,7 +5,6 @@ use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,16 +15,14 @@ pub struct SnapList {
     items: Arc<RwLock<Vec<Snap>>>,
     id_set: RwLock<HashSet<String>>,
     io_lock: Arc<Mutex<()>>,
+    save_scheduled: Arc<AtomicBool>,
     rev: AtomicU64,
 }
 
 impl SnapList {
     pub fn open(name: &str, limit: usize) -> Self {
         let file = PATHS.file(&format!("{name}.json"));
-        let initial: Vec<Snap> = fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let initial: Vec<Snap> = crate::core::read_json_or_backup(&file);
         let ids = initial.iter().map(|s| s.media_id.clone()).collect();
         Self {
             file,
@@ -33,6 +30,7 @@ impl SnapList {
             items: Arc::new(RwLock::new(initial)),
             id_set: RwLock::new(ids),
             io_lock: Arc::new(Mutex::new(())),
+            save_scheduled: Arc::new(AtomicBool::new(false)),
             rev: AtomicU64::new(1),
         }
     }
@@ -69,6 +67,14 @@ impl SnapList {
         self.update(|v| v.retain(|o| o.media_id != media_id));
     }
 
+    pub fn remove_many(&self, media_ids: &[String]) {
+        if media_ids.is_empty() {
+            return;
+        }
+        let drop_set: HashSet<&str> = media_ids.iter().map(String::as_str).collect();
+        self.update(|v| v.retain(|o| !drop_set.contains(o.media_id.as_str())));
+    }
+
     pub fn clear(&self) {
         self.update(|v| v.clear());
     }
@@ -84,18 +90,31 @@ impl SnapList {
             }
             self.rev.fetch_add(1, Ordering::Relaxed);
         }
-        // Сериализуем запись в файл строго под замком, читая актуальное состояние (без гонки устаревших снимков)
-        let file = self.file.clone();
-        let lock = self.io_lock.clone();
-        let items_ref = self.items.clone();
-        std::thread::spawn(move || {
-            let _g = lock.lock();
-            let text = {
-                let v = items_ref.read();
-                serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
-            };
-            let _ = atomic_write_text(&file, &text);
-        });
+        if self
+            .save_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let file = self.file.clone();
+            let lock = self.io_lock.clone();
+            let items_ref = self.items.clone();
+            let sched = self.save_scheduled.clone();
+            RUNTIME.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                sched.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _g = lock.lock();
+                    let text = {
+                        let v = items_ref.read();
+                        serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
+                    };
+                    if let Err(e) = atomic_write_text(&file, &text) {
+                        crate::core::log_error(&format!("Ошибка записи {}: {e}", file.display()));
+                    }
+                })
+                .await;
+            });
+        }
     }
 
     pub fn flush(&self) {
@@ -104,7 +123,16 @@ impl SnapList {
             let v = self.items.read();
             serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
         };
-        let _ = atomic_write_text(&self.file, &text);
+        if let Err(e) = atomic_write_text(&self.file, &text) {
+            crate::core::log_error(&format!("Ошибка записи {}: {e}", self.file.display()));
+        }
+    }
+}
+
+struct AtomicFlagGuard(&'static AtomicBool);
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -114,11 +142,15 @@ pub struct Library {
     pub dislikes: SnapList,
     dislike_keys: RwLock<HashSet<String>>,
     service_dislike_ids: RwLock<HashSet<String>>,
+    service_dislikes_by_svc: RwLock<HashMap<String, HashSet<String>>>,
     service_dislikes_loading: AtomicBool,
     offline_snaps: Arc<RwLock<Vec<Snap>>>,
     offline_io_lock: Arc<Mutex<()>>,
+    offline_save_scheduled: Arc<AtomicBool>,
     favorites_order: Arc<RwLock<Vec<String>>>,
     favorites_order_io_lock: Arc<Mutex<()>>,
+    favorites_order_save_scheduled: Arc<AtomicBool>,
+    favorites_order_rev: AtomicU64,
 }
 
 impl Library {
@@ -167,11 +199,28 @@ impl Library {
                 sids.remove(id);
             }
         }
-        for id in matches {
-            self.dislikes.remove(&id);
+        {
+            let mut by_svc = self.service_dislikes_by_svc.write();
+            for set in by_svc.values_mut() {
+                set.remove(&track.media_id);
+                for id in &matches {
+                    set.remove(id);
+                }
+            }
         }
+        self.dislikes.remove_many(&matches);
         self.rebuild_dislike_keys();
         self.dislike_keys.write().remove(&k);
+    }
+
+    /// Быстрый подсчёт избранных (лайки сервисов + недублирующиеся локальные) без клонирования Vec<Snap>.
+    pub fn total_favorites_count(&self) -> usize {
+        let favs = self.favorites.items.read();
+        SERVICE_LIKES.total_with_extra(favs.iter().map(|s| s.media_id.as_str()))
+    }
+
+    pub fn favorites_order_rev(&self) -> u64 {
+        self.favorites_order_rev.load(Ordering::Relaxed)
     }
 
     fn service_dislikes_cache_key() -> String {
@@ -199,31 +248,50 @@ impl Library {
             return;
         }
         RUNTIME.spawn(async {
+            let _guard = AtomicFlagGuard(&LIBRARY.service_dislikes_loading);
             let mut handles = Vec::new();
             for svc in crate::services::SERVICES.all() {
                 if !svc.is_logged() {
                     continue;
                 }
+                let sid = svc.id().to_string();
                 handles.push(tokio::spawn(async move {
-                    svc.get_disliked_media_ids().await.ok()
+                    (sid, svc.get_disliked_media_ids().await.ok())
                 }));
             }
             let mut fetched_any = false;
-            let mut ids = HashSet::new();
+            let mut updates: Vec<(String, HashSet<String>)> = Vec::new();
             for h in handles {
-                if let Ok(Some(list)) = h.await {
+                if let Ok((sid, Some(list))) = h.await {
                     fetched_any = true;
-                    ids.extend(list);
+                    updates.push((sid, list.into_iter().collect()));
                 }
             }
             if fetched_any {
-                let ser: Vec<String> = ids.iter().cloned().collect();
-                PageCache::put_json(&Self::service_dislikes_cache_key(), &ser);
-                *LIBRARY.service_dislike_ids.write() = ids;
+                // Сохраняем дизлайки по каждому сервису отдельно, чтобы сбой одного сервиса не стирал остальные
+                let merged: HashSet<String> = {
+                    let mut by_svc = LIBRARY.service_dislikes_by_svc.write();
+                    for (sid, set) in updates {
+                        by_svc.insert(sid, set);
+                    }
+                    let mut all: HashSet<String> = by_svc
+                        .values()
+                        .flat_map(|s| s.iter().cloned())
+                        .collect();
+                    // Сохраняем локальные дизлайки, добавленные во время фонового запроса
+                    for local_id in LIBRARY.dislikes.id_set.read().iter() {
+                        all.insert(local_id.clone());
+                    }
+                    all
+                };
+                let ser: Vec<String> = merged.iter().cloned().collect();
+                let key = Self::service_dislikes_cache_key();
+                let _ = tokio::task::spawn_blocking(move || {
+                    PageCache::put_json(&key, &ser);
+                })
+                .await;
+                *LIBRARY.service_dislike_ids.write() = merged;
             }
-            LIBRARY
-                .service_dislikes_loading
-                .store(false, Ordering::SeqCst);
         });
     }
 
@@ -245,17 +313,31 @@ impl Library {
             return;
         }
         *self.offline_snaps.write() = snaps.to_vec();
-        let f = PATHS.file("library-offline.json");
-        let lock = self.offline_io_lock.clone();
-        let snaps_ref = self.offline_snaps.clone();
-        std::thread::spawn(move || {
-            let _g = lock.lock();
-            let text = {
-                let v = snaps_ref.read();
-                serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
-            };
-            let _ = atomic_write_text(&f, &text);
-        });
+        if self
+            .offline_save_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let f = PATHS.file("library-offline.json");
+            let lock = self.offline_io_lock.clone();
+            let snaps_ref = self.offline_snaps.clone();
+            let sched = self.offline_save_scheduled.clone();
+            RUNTIME.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                sched.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _g = lock.lock();
+                    let text = {
+                        let v = snaps_ref.read();
+                        serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
+                    };
+                    if let Err(e) = atomic_write_text(&f, &text) {
+                        crate::core::log_error(&format!("Ошибка записи library-offline: {e}"));
+                    }
+                })
+                .await;
+            });
+        }
     }
 
     /// Применяет пользовательский порядок треков в «Избранном» / «Мне нравится».
@@ -267,17 +349,32 @@ impl Library {
 
     fn save_favorites_order(&self, next_order: Vec<String>) {
         *self.favorites_order.write() = next_order;
-        let f = PATHS.file("favorites-order.json");
-        let lock = self.favorites_order_io_lock.clone();
-        let order_ref = self.favorites_order.clone();
-        std::thread::spawn(move || {
-            let _g = lock.lock();
-            let text = {
-                let v = order_ref.read();
-                serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
-            };
-            let _ = atomic_write_text(&f, &text);
-        });
+        self.favorites_order_rev.fetch_add(1, Ordering::Relaxed);
+        if self
+            .favorites_order_save_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let f = PATHS.file("favorites-order.json");
+            let lock = self.favorites_order_io_lock.clone();
+            let order_ref = self.favorites_order.clone();
+            let sched = self.favorites_order_save_scheduled.clone();
+            RUNTIME.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                sched.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _g = lock.lock();
+                    let text = {
+                        let v = order_ref.read();
+                        serde_json::to_string(&*v).unwrap_or_else(|_| "[]".into())
+                    };
+                    if let Err(e) = atomic_write_text(&f, &text) {
+                        crate::core::log_error(&format!("Ошибка записи favorites-order: {e}"));
+                    }
+                })
+                .await;
+            });
+        }
     }
 
     /// Переставляет трек с позиции `from` на позицию `to` в пользовательском порядке избранного.
@@ -318,12 +415,20 @@ impl Library {
     }
 
     pub fn words_match(query: &str, fields: &[&str]) -> bool {
-        let words: Vec<&str> = query.trim().split(' ').filter(|w| !w.is_empty()).collect();
+        let fold = |s: &str| -> String {
+            s.to_lowercase()
+                .replace('ё', "е")
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+                .collect()
+        };
+        let q = fold(query);
+        let words: Vec<&str> = q.split_whitespace().collect();
         if words.is_empty() {
             return true;
         }
-        let hay = norm(&fields.join(" "));
-        words.iter().all(|w| hay.contains(&norm(w)))
+        let hay = fold(&fields.join(" "));
+        words.iter().all(|w| hay.contains(w))
     }
 
     pub fn snap_matches(s: &Snap, query: &str) -> bool {
@@ -417,25 +522,24 @@ pub static LIBRARY: Lazy<Library> = Lazy::new(|| {
         .iter()
         .map(|s| Library::song_key(&s.artists, &s.title))
         .collect();
-    let offline: Vec<Snap> = fs::read_to_string(PATHS.file("library-offline.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let favorites_order: Vec<String> = fs::read_to_string(PATHS.file("favorites-order.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let offline: Vec<Snap> = crate::core::read_json_or_backup(&PATHS.file("library-offline.json"));
+    let favorites_order: Vec<String> =
+        crate::core::read_json_or_backup(&PATHS.file("favorites-order.json"));
     Library {
         favorites,
         history,
         dislikes,
         dislike_keys: RwLock::new(keys),
         service_dislike_ids: RwLock::new(HashSet::new()),
+        service_dislikes_by_svc: RwLock::new(HashMap::new()),
         service_dislikes_loading: AtomicBool::new(false),
         offline_snaps: Arc::new(RwLock::new(offline)),
         offline_io_lock: Arc::new(Mutex::new(())),
+        offline_save_scheduled: Arc::new(AtomicBool::new(false)),
         favorites_order: Arc::new(RwLock::new(favorites_order)),
         favorites_order_io_lock: Arc::new(Mutex::new(())),
+        favorites_order_save_scheduled: Arc::new(AtomicBool::new(false)),
+        favorites_order_rev: AtomicU64::new(1),
     }
 });
 
@@ -485,10 +589,6 @@ impl ServiceLikes {
         self.state.read().ids.contains(media_id)
     }
 
-    pub fn count(&self) -> usize {
-        self.state.read().ids.len()
-    }
-
     pub fn is_loading(&self) -> bool {
         self.loading.load(Ordering::Relaxed)
     }
@@ -496,6 +596,12 @@ impl ServiceLikes {
     #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.rev.load(Ordering::Relaxed)
+    }
+
+    pub fn total_with_extra<'a, I: Iterator<Item = &'a str>>(&self, local_ids: I) -> usize {
+        let st = self.state.read();
+        let extra = local_ids.filter(|id| !st.ids.contains(*id)).count();
+        st.ids.len() + extra
     }
 
     fn apply_mark_to(all: &mut Vec<LikedBucket>, ids: &mut HashSet<String>, track: &Track, liked: bool) {
@@ -606,6 +712,7 @@ impl ServiceLikes {
             return;
         }
         RUNTIME.spawn(async {
+            let _guard = AtomicFlagGuard(&SERVICE_LIKES.loading);
             let (prev, start_gen): (HashMap<String, LikedBucket>, u64) = {
                 let st = SERVICE_LIKES.state.read();
                 (
@@ -645,9 +752,13 @@ impl ServiceLikes {
                     .iter()
                     .map(|b| (b.service_id.clone(), b.service_name.clone(), b.tracks.clone()))
                     .collect();
-                PageCache::put_json(&Self::cache_key(), &ser);
+                let key = Self::cache_key();
+                let _ = tokio::task::spawn_blocking(move || {
+                    PageCache::put_json(&key, &ser);
+                })
+                .await;
             }
-            SERVICE_LIKES.loading.store(false, Ordering::SeqCst);
+            drop(_guard);
             if SERVICE_LIKES.refresh_pending.swap(false, Ordering::AcqRel) {
                 SERVICE_LIKES.refresh();
             }
@@ -745,6 +856,7 @@ pub struct StatsStore {
     file: PathBuf,
     data: Arc<RwLock<StatsData>>,
     io_lock: Arc<Mutex<()>>,
+    save_scheduled: Arc<AtomicBool>,
     rev: AtomicU64,
     dirty: AtomicBool,
     last_saved_ms: AtomicI64,
@@ -774,14 +886,12 @@ fn split_stat_artists(raw: &str) -> Vec<String> {
 
 impl StatsStore {
     fn open_at(file: PathBuf) -> Self {
-        let initial: StatsData = fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let initial: StatsData = crate::core::read_json_or_backup(&file);
         Self {
             file,
             data: Arc::new(RwLock::new(initial)),
             io_lock: Arc::new(Mutex::new(())),
+            save_scheduled: Arc::new(AtomicBool::new(false)),
             rev: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             last_saved_ms: AtomicI64::new(0),
@@ -824,7 +934,7 @@ impl StatsStore {
         {
             let mut d = self.data.write();
             d.total_plays = d.total_plays.saturating_add(1);
-            if !title.trim().is_empty() && !tkey.is_empty() {
+            if !title.trim().is_empty() && tkey != "|" {
                 let entry = d.tracks.entry(tkey).or_insert_with(|| TrackStat {
                     title: title.clone(),
                     artists: artists_joined.clone(),
@@ -851,6 +961,27 @@ impl StatsStore {
                 });
                 entry.plays = entry.plays.saturating_add(1);
             }
+            // Ограничиваем неограниченный рост статистики в долгих сессиях (держим топ 4000 треков / 2000 артистов)
+            if d.tracks.len() > 4500 {
+                let mut pairs: Vec<(String, u64, u64)> = d
+                    .tracks
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.plays, v.listened_ms))
+                    .collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                let keep: HashSet<String> = pairs.into_iter().take(4000).map(|p| p.0).collect();
+                d.tracks.retain(|k, _| keep.contains(k));
+            }
+            if d.artists.len() > 2500 {
+                let mut pairs: Vec<(String, u64, u64)> = d
+                    .artists
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.plays, v.listened_ms))
+                    .collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                let keep: HashSet<String> = pairs.into_iter().take(2000).map(|p| p.0).collect();
+                d.artists.retain(|k, _| keep.contains(k));
+            }
         }
         self.rev.fetch_add(1, Ordering::Relaxed);
         self.save_async(true);
@@ -867,7 +998,13 @@ impl StatsStore {
                 let title = t.full_title();
                 let artists_joined = t.artists_str();
                 let tkey = Library::song_key(&artists_joined, &title);
-                if let Some(entry) = d.tracks.get_mut(&tkey) {
+                if !title.trim().is_empty() && tkey != "|" {
+                    let entry = d.tracks.entry(tkey).or_insert_with(|| TrackStat {
+                        title: title.clone(),
+                        artists: artists_joined.clone(),
+                        plays: 0,
+                        listened_ms: 0,
+                    });
                     entry.listened_ms = entry.listened_ms.saturating_add(dt_ms);
                 }
                 let artist_list = if !t.artist_names.is_empty() {
@@ -882,9 +1019,12 @@ impl StatsStore {
                 for name in artist_list {
                     let key = norm(&name);
                     if !key.is_empty() && seen.insert(key.clone()) {
-                        if let Some(entry) = d.artists.get_mut(&key) {
-                            entry.listened_ms = entry.listened_ms.saturating_add(dt_ms);
-                        }
+                        let entry = d.artists.entry(key).or_insert_with(|| ArtistStat {
+                            name: name.clone(),
+                            plays: 0,
+                            listened_ms: 0,
+                        });
+                        entry.listened_ms = entry.listened_ms.saturating_add(dt_ms);
                     }
                 }
             }
@@ -945,17 +1085,31 @@ impl StatsStore {
         }
         self.dirty.store(false, Ordering::Release);
         self.last_saved_ms.store(now_ms(), Ordering::Relaxed);
-        let file = self.file.clone();
-        let lock = self.io_lock.clone();
-        let data_ref = self.data.clone();
-        std::thread::spawn(move || {
-            let _g = lock.lock();
-            let text = {
-                let d = data_ref.read();
-                serde_json::to_string(&*d).unwrap_or_else(|_| "{}".into())
-            };
-            let _ = atomic_write_text(&file, &text);
-        });
+        if self
+            .save_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let file = self.file.clone();
+            let lock = self.io_lock.clone();
+            let data_ref = self.data.clone();
+            let sched = self.save_scheduled.clone();
+            RUNTIME.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                sched.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _g = lock.lock();
+                    let text = {
+                        let d = data_ref.read();
+                        serde_json::to_string(&*d).unwrap_or_else(|_| "{}".into())
+                    };
+                    if let Err(e) = atomic_write_text(&file, &text) {
+                        crate::core::log_error(&format!("Ошибка записи stats: {e}"));
+                    }
+                })
+                .await;
+            });
+        }
     }
 
     pub fn flush(&self) {
@@ -966,7 +1120,9 @@ impl StatsStore {
             let d = self.data.read();
             serde_json::to_string(&*d).unwrap_or_else(|_| "{}".into())
         };
-        let _ = atomic_write_text(&self.file, &text);
+        if let Err(e) = atomic_write_text(&self.file, &text) {
+            crate::core::log_error(&format!("Ошибка записи stats: {e}"));
+        }
     }
 }
 
@@ -1099,7 +1255,7 @@ mod tests {
         assert_eq!(snap.top_artists[0].plays, 3);
         assert_eq!(snap.top_artists[1].name, "Julian Casablancas");
         assert_eq!(snap.top_artists[1].plays, 2);
-        let _ = fs::remove_file(tmp);
+        let _ = std::fs::remove_file(tmp);
     }
 
     #[test]

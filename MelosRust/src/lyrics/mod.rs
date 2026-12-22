@@ -1,5 +1,5 @@
 use crate::core::model::{Lyrics, SyncedLine, Track};
-use crate::core::{PageCache, HTTP};
+use crate::core::PageCache;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
@@ -27,7 +27,8 @@ pub fn parse_lrc(text: &str, artist: &str, title: &str) -> Lyrics {
     let offset: i64 = OFFSET_RE
         .captures(text)
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .clamp(-600_000, 600_000);
 
     let mut lines: Vec<SyncedLine> = Vec::new();
     for raw in text.lines() {
@@ -51,7 +52,11 @@ pub fn parse_lrc(text: &str, artist: &str, title: &str) -> Lyrics {
                 _ => frac.parse::<i64>().unwrap_or(0),
             };
             // По спецификации LRC положительный [offset:+N] сдвигает строки РАНЬШЕ (−N мс)
-            let at = (mm * 60_000 + ss * 1000 + ms - offset).max(0);
+            let base = mm
+                .saturating_mul(60_000)
+                .saturating_add(ss.saturating_mul(1000))
+                .saturating_add(ms);
+            let at = base.saturating_sub(offset).max(0);
             lines.push(SyncedLine {
                 start_ms: at,
                 text: words.clone(),
@@ -92,6 +97,9 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
         .trim()
         .to_string();
 
+    if crate::core::NetStatus::is_offline() {
+        return None;
+    }
     let mut found = fetch_lrclib(&[("track_name", title.as_str()), ("artist_name", artist.as_str())])
         .await
         .unwrap_or_default();
@@ -102,13 +110,14 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
         used_q_fallback = true;
     }
     if used_q_fallback {
-        // Для свободного q-поиска требуем совпадение хотя бы части названия или артиста
+        // Для свободного q-поиска требуем непустое совпадение названия и артиста
         let want_title = crate::search::norm(&title);
         let want_artist = crate::search::norm(&artist);
         found.retain(|o| {
             let ct = crate::search::norm(o.get("trackName").and_then(|v| v.as_str()).unwrap_or(""));
             let ca = crate::search::norm(o.get("artistName").and_then(|v| v.as_str()).unwrap_or(""));
             let title_ok = !want_title.is_empty()
+                && !ct.is_empty()
                 && (ct.contains(&want_title)
                     || want_title.contains(&ct)
                     || want_title
@@ -116,8 +125,7 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
                         .filter(|w| w.chars().count() >= 3)
                         .any(|w| ct.contains(w)));
             let artist_ok = want_artist.is_empty()
-                || ca.contains(&want_artist)
-                || want_artist.contains(&ca);
+                || (!ca.is_empty() && (ca.contains(&want_artist) || want_artist.contains(&ca)));
             title_ok && artist_ok
         });
     }
@@ -126,22 +134,24 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
         let d = if sec > 0 {
             o.get("duration")
                 .and_then(|v| v.as_f64())
+                .filter(|d| d.is_finite() && *d > 0.0)
                 .map(|d| (d.round() as i64 - sec).abs())
                 .unwrap_or(99)
         } else {
             0
         };
-        let pen = if o.get("syncedLyrics").and_then(|v| v.as_str()).is_none() {
-            30
-        } else {
-            0
-        };
+        let has_synced = o
+            .get("syncedLyrics")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let pen = if has_synced { 0 } else { 30 };
         d + pen
     });
     let best = found.into_iter().find(|o| {
-        sec == 0
+        sec <= 0
             || o.get("duration")
                 .and_then(|v| v.as_f64())
+                .filter(|d| d.is_finite() && *d > 0.0)
                 .map(|d| (d.round() as i64 - sec).abs() <= 4)
                 .unwrap_or(false)
     })?;
@@ -159,9 +169,10 @@ pub async fn search_lrclib(track: &Track) -> Option<Lyrics> {
 }
 
 async fn fetch_lrclib(params: &[(&str, &str)]) -> Option<Vec<serde_json::Map<String, Value>>> {
-    let resp = HTTP
+    let resp = crate::core::HTTP_STATELESS
         .get("https://lrclib.net/api/search")
         .header("User-Agent", "Melos/1.0 (https://github.com/melos)")
+        .timeout(std::time::Duration::from_secs(6))
         .query(params)
         .send()
         .await
@@ -292,5 +303,20 @@ mod tests {
         // [offset:-250] задерживает текст: 2500 - (-250) = 2750 мс
         assert_eq!(lines[0].start_ms, 2750);
         assert_eq!(lines[0].text, "Ascii line");
+    }
+
+    #[test]
+    fn parse_lrc_handles_extreme_offsets_without_overflow_panic() {
+        let extreme = "[offset:-9223372036854775808]\n[00:01.00]Start\n[999:59.999]End";
+        let l = parse_lrc(extreme, "Artist", "Song");
+        let lines = l.synced.expect("parsed");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].start_ms >= 0);
+
+        let extreme_pos = "[offset:9223372036854775807]\n[00:01.00]Start";
+        let l2 = parse_lrc(extreme_pos, "Artist", "Song");
+        let lines2 = l2.synced.expect("parsed");
+        assert_eq!(lines2.len(), 1);
+        assert_eq!(lines2[0].start_ms, 0);
     }
 }

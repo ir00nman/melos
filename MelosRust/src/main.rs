@@ -124,6 +124,8 @@ fn sync_windows_chrome(
 ) {
 }
 
+type WinChromeKey = (bool, [u8; 3], [u8; 3], [u8; 3]);
+
 struct MelosApp {
     look: Look,
     pal_anim: PaletteAnimator,
@@ -150,7 +152,8 @@ struct MelosApp {
     last_track_id: String,
     last_cover_url: String,
     last_window_dark: Option<bool>,
-    last_win_chrome: Option<(bool, [u8; 3], [u8; 3], [u8; 3])>,
+    last_win_chrome: Option<WinChromeKey>,
+    last_win_chrome_at: i64,
     last_style_key: Option<(bool, Color32, Color32, Color32, Color32)>,
     last_bg: Color32,
     last_compact: bool,
@@ -164,6 +167,7 @@ struct MelosApp {
 
 impl MelosApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::ui::state::set_ui_ctx(cc.egui_ctx.clone());
         setup_fonts(&cc.egui_ctx);
         let look = Look::load();
         let sidebar_collapsed = look.sidebar_collapsed;
@@ -248,6 +252,7 @@ impl MelosApp {
             last_cover_url: String::new(),
             last_window_dark: None,
             last_win_chrome: None,
+            last_win_chrome_at: 0,
             last_style_key: None,
             last_bg: initial_bg,
             last_compact: false,
@@ -413,6 +418,8 @@ impl MelosApp {
         if !compact && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             self.nav.palette_open = !self.nav.palette_open;
             if self.nav.palette_open {
+                self.nav.sheet = None;
+                self.nav.side_drawer = false;
                 self.palette_ui.open();
             }
             self.imm.wake(true);
@@ -443,19 +450,13 @@ impl MelosApp {
                         });
                     }
                 }
-                Screen::Home => {
+                Screen::Home
                     if show_side_inline
                         && self.nav.side_tab == SideTab::Queue
                         && PLAYER.queue().len() > 4
-                    {
+                    => {
                         self.nav.focus_filter_req = true;
-                    } else {
-                        self.nav.go(Screen::Search {
-                            query: String::new(),
-                            service: None,
-                        });
                     }
-                }
                 _ => {
                     self.nav.go(Screen::Search {
                         query: String::new(),
@@ -610,7 +611,7 @@ impl MelosApp {
             // Клик по реальным отрисованным строкам синхронных титров в иммерсивном режиме — перемотка, а не выход
             let in_lyrics_zone = self.imm.depth > 0.22
                 && self.lyrics.has_synced()
-                && pos.map_or(false, |pt| self.imm_fx.in_lyrics_hit(pt));
+                && pos.is_some_and(|pt| self.imm_fx.in_lyrics_hit(pt));
             if !in_lyrics_zone {
                 if hold_by_click {
                     if self.imm.wake(false) {
@@ -637,6 +638,7 @@ impl MelosApp {
         let track = PLAYER.current();
         let status = PLAYER.status();
         self.media_keys.sync(track.as_ref(), status);
+        crate::platform::set_keep_awake(status == DeckStatus::Playing);
         self.lyrics.update(ctx, track.as_ref());
 
         let tid = track.as_ref().map(|t| t.media_id.clone()).unwrap_or_default();
@@ -666,6 +668,10 @@ impl MelosApp {
                         self.look.cover_palette = pal.clone();
                         self.look.cover_color = pal.first().copied();
                     }
+                } else if self.images.is_palette_failed(url) && url != self.last_cover_url {
+                    self.last_cover_url = url.to_string();
+                    self.look.cover_color = None;
+                    self.look.cover_palette.clear();
                 }
             } else if !self.last_cover_url.is_empty() || !self.look.cover_palette.is_empty() {
                 // Трек без обложки — сбрасываем устаревшую палитру предыдущего трека
@@ -997,6 +1003,21 @@ impl eframe::App for MelosApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
+        // При свёрнутом окне пропускаем тяжёлый рендеринг, но поддерживаем медиаклавиши, keep-awake и фоновый логин
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            let track = PLAYER.current();
+            let status = PLAYER.status();
+            self.media_keys.sync(track.as_ref(), status);
+            crate::platform::set_keep_awake(status == DeckStatus::Playing);
+            let p_idle = self
+                .pal_anim
+                .update(&self.look, self.last_window_dark.unwrap_or(true), 0.0);
+            self.sheets.poll_login(ctx, &p_idle, &mut self.nav, &mut self.look);
+            self.process_ui_cmds(&p_idle);
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+
         // Автопроверка обновлений через 5 с после запуска
         if !self.update_checked && now - self.started_at > 5000 {
             self.update_checked = true;
@@ -1033,8 +1054,11 @@ impl eframe::App for MelosApp {
         let [dr, dg, db, _] = to_straight_srgba(p.bd);
         let [tr, tg, tb, _] = to_straight_srgba(p.txt);
         let chrome_key = (p.dark, [br, bg_c, bb], [dr, dg, db], [tr, tg, tb]);
-        if self.last_win_chrome != Some(chrome_key) {
+        if self.last_win_chrome != Some(chrome_key)
+            && (dark_changed || now - self.last_win_chrome_at >= 150)
+        {
             self.last_win_chrome = Some(chrome_key);
+            self.last_win_chrome_at = now;
             sync_windows_chrome(self.win_hwnd, p.dark, p.bg, p.bd, p.txt, dark_changed);
         }
 
@@ -1088,6 +1112,11 @@ impl eframe::App for MelosApp {
             let is_search = matches!(self.nav.current(), Screen::Search { .. });
             if was_search && !is_search {
                 self.search.on_leave();
+            }
+            let was_settings = self.last_screen_key == "Settings";
+            let is_settings = matches!(self.nav.current(), Screen::Settings);
+            if was_settings && !is_settings {
+                self.sheets.on_leave_settings();
             }
             crate::ui::rows::clear_selection();
             self.screens.close_open_sorts();
@@ -1738,6 +1767,7 @@ impl eframe::App for MelosApp {
     }
 
     fn on_exit(&mut self) {
+        crate::platform::set_keep_awake(false);
         self.nav.save_sync();
         let w = self.last_win_size.x.round() as i64;
         let h = self.last_win_size.y.round() as i64;
@@ -1766,7 +1796,6 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    #[cfg(not(feature = "github-release"))]
     {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {

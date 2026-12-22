@@ -90,9 +90,9 @@ impl BeatStructure {
 
     pub fn update(&mut self, dt: f32, rms: f32, bass: f32, high: f32) {
         let d = if dt.is_finite() { dt.clamp(1e-3, 0.1) } else { 0.016 };
-        let rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
-        let bass = if bass.is_finite() { bass.max(0.0) } else { 0.0 };
-        let high = if high.is_finite() { high.max(0.0) } else { 0.0 };
+        let rms = if rms.is_finite() { rms.clamp(0.0, 100.0) } else { 0.0 };
+        let bass = if bass.is_finite() { bass.clamp(0.0, 100.0) } else { 0.0 };
+        let high = if high.is_finite() { high.clamp(0.0, 100.0) } else { 0.0 };
         self.drop_event = false;
         let e = 0.6 * rms + 0.4 * bass;
         if e > 0.005 {
@@ -234,6 +234,9 @@ impl SpinGovernor {
     }
 
     pub fn kick(&mut self, amount: f32) {
+        if !amount.is_finite() {
+            return;
+        }
         self.kick_v = self.kick_cap.min(self.kick_v + amount.clamp(0.0, self.kick_cap));
     }
 
@@ -243,8 +246,8 @@ impl SpinGovernor {
         if !self.kick_v.is_finite() { self.kick_v = 0.0; }
         if !self.play.is_finite() { self.play = 0.0; }
         let b = if bass01.is_finite() { bass01.clamp(0.0, 1.0) } else { 0.0 };
-        let c = if calm.is_finite() { calm } else { 0.0 };
-        let t = if tension.is_finite() { tension } else { 0.0 };
+        let c = if calm.is_finite() { calm.clamp(0.0, 1.0) } else { 0.0 };
+        let t = if tension.is_finite() { tension.clamp(0.0, 1.0) } else { 0.0 };
 
         self.play += ((if playing { 1.0 } else { 0.0 }) - self.play) * (1.0 - (-d / 0.8).exp());
         let driven = self.base_play + self.bass_gain * b;

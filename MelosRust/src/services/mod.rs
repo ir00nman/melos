@@ -247,14 +247,20 @@ impl ServiceRegistry {
         crate::library::LIBRARY.load_cached_service_dislikes();
         let all = self.all();
         RUNTIME.spawn(async move {
-            let mut handles = Vec::new();
-            for s in all {
-                handles.push(tokio::spawn(async move {
-                    s.on_create().await;
-                }));
-            }
-            for h in handles {
-                let _ = h.await;
+            if !crate::core::NetStatus::is_offline() {
+                let mut handles = Vec::new();
+                for s in all {
+                    handles.push(tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            s.on_create(),
+                        )
+                        .await;
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
             }
             SERVICES.rev.fetch_add(1, Ordering::Relaxed);
             crate::library::SERVICE_LIKES.refresh();

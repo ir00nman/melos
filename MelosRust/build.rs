@@ -18,7 +18,7 @@ fn main() {
 }
 
 fn push_align4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -228,9 +228,33 @@ fn build_windows_res(ico_path: &Path) -> Vec<u8> {
     // RT_VERSION = 16, ID = 1
     append_res_entry(&mut out, 16, 1, 0x0409, &ver_data);
 
-    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let ver_parts: Vec<u16> = pkg_ver
+        .split('.')
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u16>()
+                .unwrap_or(0)
+        })
+        .collect();
+    let manifest_ver = format!(
+        "{}.{}.{}.{}",
+        ver_parts.first().copied().unwrap_or(1),
+        ver_parts.get(1).copied().unwrap_or(0),
+        ver_parts.get(2).copied().unwrap_or(0),
+        ver_parts.get(3).copied().unwrap_or(0),
+    );
+    let manifest_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "amd64",
+    };
+
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="app.melos" version="1.0.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="app.melos" version="{manifest_ver}" processorArchitecture="{manifest_arch}"/>
   <description>Melos Music Player</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -241,7 +265,7 @@ fn build_windows_res(ico_path: &Path) -> Vec<u8> {
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -252,7 +276,8 @@ fn build_windows_res(ico_path: &Path) -> Vec<u8> {
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    );
     // RT_MANIFEST = 24, ID = 1
     append_res_entry(&mut out, 24, 1, 0x0409, manifest.as_bytes());
     out

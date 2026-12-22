@@ -42,10 +42,7 @@ pub struct DownloadIndex {
 impl DownloadIndex {
     fn open() -> Self {
         let file = PATHS.file("download-index.json");
-        let mut map: HashMap<String, DownloadEntry> = fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut map: HashMap<String, DownloadEntry> = crate::core::read_json_or_backup(&file);
         let before = map.len();
         map.retain(|_, e| Path::new(&e.path).is_file());
         let pruned = map.len() != before;
@@ -55,28 +52,52 @@ impl DownloadIndex {
         };
         if pruned {
             let snapshot = idx.map.read().clone();
-            std::thread::spawn(move || {
-                let _guard = DOWNLOAD_INDEX_IO.lock();
-                if let Ok(text) = serde_json::to_string(&snapshot) {
-                    let _ = atomic_write_text(&file, &text);
-                }
+            RUNTIME.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = DOWNLOAD_INDEX_IO.lock();
+                    if let Ok(text) = serde_json::to_string(&snapshot) {
+                        if let Err(e) = atomic_write_text(&file, &text) {
+                            crate::core::log_error(&format!("Ошибка записи download-index: {e}"));
+                        }
+                    }
+                })
+                .await;
             });
         }
         idx
     }
 
     fn save_async() {
-        std::thread::spawn(|| {
-            let _guard = DOWNLOAD_INDEX_IO.lock();
-            let text = {
-                let m = DOWNLOAD_INDEX.map.read();
-                serde_json::to_string(&*m).unwrap_or_else(|_| "{}".into())
-            };
-            let _ = atomic_write_text(&DOWNLOAD_INDEX.file, &text);
+        if DOWNLOAD_INDEX_SAVE_SCHED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        RUNTIME.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            DOWNLOAD_INDEX_SAVE_SCHED.store(false, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(|| {
+                let _guard = DOWNLOAD_INDEX_IO.lock();
+                let text = {
+                    let m = DOWNLOAD_INDEX.map.read();
+                    serde_json::to_string(&*m).unwrap_or_else(|_| "{}".into())
+                };
+                if let Err(e) = atomic_write_text(&DOWNLOAD_INDEX.file, &text) {
+                    crate::core::log_error(&format!("Ошибка записи download-index: {e}"));
+                }
+            })
+            .await;
         });
     }
 
+    /// Быстрое чтение записи в памяти без `stat()` и без побочного удаления на UI-потоке.
     pub fn get(&self, media_id: &str) -> Option<DownloadEntry> {
+        self.map.read().get(media_id).cloned()
+    }
+
+    /// Фоновая проверка наличия файла на диске; удаляет запись, если файл пропал.
+    pub fn get_verified(&self, media_id: &str) -> Option<DownloadEntry> {
         let entry = self.map.read().get(media_id).cloned()?;
         if Path::new(&entry.path).is_file() {
             Some(entry)
@@ -84,6 +105,10 @@ impl DownloadIndex {
             self.remove(media_id);
             None
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.read().len()
     }
 
     /// Быстрая проверка в памяти без системных вызовов stat() на каждом кадре UI.
@@ -132,11 +157,15 @@ impl DownloadIndex {
             let m = self.map.read();
             serde_json::to_string(&*m).unwrap_or_else(|_| "{}".into())
         };
-        let _ = atomic_write_text(&self.file, &text);
+        if let Err(e) = atomic_write_text(&self.file, &text) {
+            crate::core::log_error(&format!("Ошибка записи download-index: {e}"));
+        }
     }
 }
 
 static DOWNLOAD_INDEX_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static DOWNLOAD_INDEX_SAVE_SCHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static DL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub static DOWNLOAD_INDEX: Lazy<DownloadIndex> = Lazy::new(DownloadIndex::open);
@@ -189,7 +218,7 @@ impl Downloads {
     }
 
     pub fn choose_folder_for_download() -> Option<PathBuf> {
-        let was_unset = SETTINGS.string("downloads.folder").map_or(true, |s| s.trim().is_empty());
+        let was_unset = SETTINGS.string("downloads.folder").is_none_or(|s| s.trim().is_empty());
         let dir = select_download_folder(&SETTINGS, &PATHS.default_downloads, crate::platform::pick_folder);
         if was_unset && dir.is_some() {
             crate::services::local::invalidate_local_index();
@@ -317,40 +346,51 @@ impl Downloads {
     }
 
     fn download_to_inner(&self, track: Track, dir: PathBuf, register_in_index: bool) {
-        if matches!(self.state_of(&track.media_id), Some(DownloadState::Running { .. })) {
-            return;
-        }
-        self.set_state(
-            &track.media_id,
-            DownloadState::Running {
+        // Атомарная проверка и установка состояния Running под одним write-локом (устраняет TOCTOU)
+        {
+            let mut st = self.states.write();
+            if st
+                .iter()
+                .any(|(id, s)| id == &track.media_id && matches!(s, DownloadState::Running { .. }))
+            {
+                return;
+            }
+            let running = DownloadState::Running {
                 progress: 0.0,
                 title: track.title.clone(),
-            },
-        );
+            };
+            if let Some((_, s)) = st.iter_mut().find(|(id, _)| id == &track.media_id) {
+                *s = running;
+            } else {
+                st.push((track.media_id.clone(), running));
+            }
+        }
         let gate = self.gate.clone();
         RUNTIME.spawn(async move {
             // Быстрая проверка уже скачанного валидного файла в фоновом потоке (не блокируем UI!)
             if register_in_index {
-                if let Some(e) = DOWNLOAD_INDEX.get(&track.media_id) {
+                let mid = track.media_id.clone();
+                let dir_chk = dir.clone();
+                let existing = tokio::task::spawn_blocking(move || {
+                    let e = DOWNLOAD_INDEX.get_verified(&mid)?;
                     let p = PathBuf::from(&e.path);
-                    if p.parent() == Some(dir.as_path()) {
-                        let p_chk = p.clone();
-                        let ok = tokio::task::spawn_blocking(move || verify_audio_playable(&p_chk))
-                            .await
-                            .unwrap_or(false);
-                        if ok {
-                            let name = p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| track.title.clone());
-                            DOWNLOADS.set_state(
-                                &track.media_id,
-                                DownloadState::Done { path: p, name },
-                            );
-                            toast_short(format!("«{}» уже скачан", track.title));
-                            return;
-                        }
+                    if p.parent() == Some(dir_chk.as_path()) && verify_audio_playable(&p) {
+                        Some(p)
+                    } else {
+                        None
                     }
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(p) = existing {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| track.title.clone());
+                    DOWNLOADS.set_state(&track.media_id, DownloadState::Done { path: p, name });
+                    toast_short(format!("«{}» уже скачан", track.title));
+                    return;
                 }
             }
             let Ok(_permit) = gate.acquire_owned().await else {
@@ -389,11 +429,7 @@ pub static DOWNLOADS: Lazy<Downloads> = Lazy::new(|| Downloads {
 
 fn clean_filename(s: &str) -> String {
     let mut base = String::new();
-    let mut chars = 0usize;
-    for ch in s.chars() {
-        if chars >= 120 {
-            break;
-        }
+    for ch in s.chars().take(120) {
         let safe = if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             || (ch as u32) < 0x20
         {
@@ -406,20 +442,38 @@ fn clean_filename(s: &str) -> String {
             break;
         }
         base.push(safe);
-        chars += 1;
     }
-    base = base.trim().trim_end_matches('.').to_string();
+    base = base.trim().trim_end_matches(['.', ' ']).to_string();
     if base.is_empty() {
         base = "_".into();
     }
-    let up = base.to_uppercase();
+    let stem_up = base
+        .split('.')
+        .next()
+        .unwrap_or(&base)
+        .trim()
+        .to_uppercase();
     let reserved = matches!(
-        up.as_str(),
+        stem_up.as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
             | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
             | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     );
     if reserved { format!("_{base}") } else { base }
+}
+
+struct InFlightGuard(String);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        DOWNLOADS.in_flight.lock().remove(&self.0);
+    }
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn target_file(folder: &Path, base: &str, ext: &str, media_id: &str) -> PathBuf {
@@ -439,8 +493,40 @@ fn target_file(folder: &Path, base: &str, ext: &str, media_id: &str) -> PathBuf 
     }
 }
 
-/// Проверяет, что аудиофайл реально открывается и декодирует хотя бы один пакет в Symphonia.
+/// Проверяет, что аудиофайл реально открывается и декодирует хотя бы один пакет в Symphonia
+/// (а для VLC-only контейнеров вроде `.opus`/`.webm`/`.wma` проверяет заголовки контейнера).
 pub fn verify_audio_playable(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "opus" | "webm" | "wma" | "mka" | "aiff" | "aif") {
+        let Ok(mut f) = fs::File::open(path) else {
+            return false;
+        };
+        let Ok(meta) = f.metadata() else {
+            return false;
+        };
+        if meta.len() < 64 {
+            return false;
+        }
+        let mut hdr = [0u8; 32];
+        let Ok(n) = f.read(&mut hdr) else {
+            return false;
+        };
+        if n < 12 {
+            return false;
+        }
+        let valid_magic = match ext.as_str() {
+            "opus" => &hdr[0..4] == b"OggS" || &hdr[0..4] == b"\x1a\x45\xdf\xa3",
+            "webm" | "mka" => &hdr[0..4] == b"\x1a\x45\xdf\xa3",
+            "wma" => &hdr[0..4] == b"\x30\x26\xb2\x75",
+            "aiff" | "aif" => &hdr[0..4] == b"FORM" && (&hdr[8..12] == b"AIFF" || &hdr[8..12] == b"AIFC"),
+            _ => false,
+        };
+        return valid_magic;
+    }
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
@@ -809,38 +895,38 @@ async fn fetch_track(
         format!("{} - {}", track.artists_str(), track.full_title())
     };
     let out = target_file(folder, &clean_filename(&base_name), &final_ext, &track.media_id);
-    let out_str = out.to_string_lossy().to_string();
+    let _in_flight_guard = InFlightGuard(out.to_string_lossy().to_string());
+    let _raw_guard = TempFileGuard(raw_tmp.clone());
+    let _unwrap_guard = TempFileGuard(unwrap_tmp.clone());
 
-    let finish_res: anyhow::Result<()> = async {
-        let wf = work_file.clone();
-        let playable = tokio::task::spawn_blocking(move || verify_audio_playable(&wf))
-            .await
-            .unwrap_or(false);
-        if !playable {
-            anyhow::bail!("Повреждённый аудиофайл");
-        }
-
-        if fs::rename(&work_file, &out).is_err() {
-            fs::copy(&work_file, &out)?;
-            let _ = fs::remove_file(&work_file);
-        }
-
-        // Безопасная запись тегов (во временную копию с сохранением реального расширения и проверкой воспроизводимости)
-        if let Err(e) = write_tags(track, &out).await {
-            crate::core::log_error(&format!("write_tags ({}): {e}", out.display()));
-        }
-        if register_in_index {
-            DOWNLOAD_INDEX.add(track.media_id.clone(), &out, track.to_snap());
-        }
-        crate::services::local::invalidate_local_index();
-        Ok(())
+    let wf = work_file.clone();
+    let playable = tokio::task::spawn_blocking(move || verify_audio_playable(&wf))
+        .await
+        .unwrap_or(false);
+    if !playable {
+        anyhow::bail!("Повреждённый аудиофайл");
     }
-    .await;
 
-    let _ = fs::remove_file(&raw_tmp);
-    let _ = fs::remove_file(&unwrap_tmp);
-    DOWNLOADS.in_flight.lock().remove(&out_str);
-    finish_res?;
+    let wf_mv = work_file.clone();
+    let out_mv = out.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if fs::rename(&wf_mv, &out_mv).is_err() {
+            fs::copy(&wf_mv, &out_mv)?;
+            let _ = fs::remove_file(&wf_mv);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("move join error: {e}"))??;
+
+    // Безопасная запись тегов (во временную копию с сохранением реального расширения и проверкой воспроизводимости)
+    if let Err(e) = write_tags(track, &out).await {
+        crate::core::log_error(&format!("write_tags ({}): {e}", out.display()));
+    }
+    if register_in_index {
+        DOWNLOAD_INDEX.add(track.media_id.clone(), &out, track.to_snap());
+    }
+    crate::services::local::invalidate_local_index();
     Ok(out)
 }
 
@@ -855,16 +941,20 @@ async fn write_tags(track: &Track, file: &Path) -> anyhow::Result<()> {
         None
     };
 
-    // Пишем .lrc рядом в папку lyrics/
+    // Пишем .lrc рядом в папку lyrics/ (в spawn_blocking, чтобы не блокировать Tokio)
     if let Some(ref l) = lyrics {
         if l.synced.is_some() {
             if let (Some(parent), Some(stem)) = (file.parent(), file.file_stem()) {
                 let lrc_dir = parent.join("lyrics");
-                if fs::create_dir_all(&lrc_dir).is_ok() {
-                    let mut lrc_name = stem.to_os_string();
-                    lrc_name.push(".lrc");
-                    let _ = fs::write(lrc_dir.join(lrc_name), l.build_lrc(true));
-                }
+                let mut lrc_name = stem.to_os_string();
+                lrc_name.push(".lrc");
+                let lrc_body = l.build_lrc(true);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if fs::create_dir_all(&lrc_dir).is_ok() {
+                        let _ = fs::write(lrc_dir.join(lrc_name), lrc_body);
+                    }
+                })
+                .await;
             }
         }
     }
@@ -947,13 +1037,37 @@ fn write_tags_blocking(
             }
             if let Some(bytes) = cover_data {
                 let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-                    MimeType::Png
+                    Some(MimeType::Png)
+                } else if bytes.starts_with(b"RIFF")
+                    && bytes.len() >= 12
+                    && &bytes[8..12] == b"WEBP"
+                {
+                    // Конвертируем WebP в JPEG, т.к. большинство плееров/ID3 не поддерживают WebP-обложки
+                    None
+                } else if bytes.starts_with(b"GIF8") {
+                    Some(MimeType::Gif)
+                } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    Some(MimeType::Jpeg)
                 } else {
-                    MimeType::Jpeg
+                    None
                 };
-                let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes);
-                tag.remove_picture_type(PictureType::CoverFront);
-                tag.push_picture(pic);
+                let final_pic = if let Some(m) = mime {
+                    Some((m, bytes))
+                } else if let Ok(img) = image::load_from_memory(&bytes) {
+                    let mut png_buf = std::io::Cursor::new(Vec::new());
+                    if img.write_to(&mut png_buf, image::ImageFormat::Png).is_ok() {
+                        Some((MimeType::Png, png_buf.into_inner()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((m, data)) = final_pic {
+                    let pic = Picture::new_unchecked(PictureType::CoverFront, Some(m), None, data);
+                    tag.remove_picture_type(PictureType::CoverFront);
+                    tag.push_picture(pic);
+                }
             }
             tagged.save_to_path(&tag_tmp, WriteOptions::default())?;
         }
@@ -1107,5 +1221,27 @@ mod tests {
         let cleaned_cjk = clean_filename(&cjk);
         assert!(cleaned_cjk.len() <= 180, "UTF-8 byte length {} exceeds 180", cleaned_cjk.len());
         assert!(!cleaned_cjk.is_empty());
+
+        // Windows reserved names with dots & trailing dots/spaces
+        assert_eq!(clean_filename("CON.mix"), "_CON.mix");
+        assert_eq!(clean_filename("NUL...  "), "_NUL");
+        assert_eq!(clean_filename("Song. "), "Song");
+    }
+
+    #[test]
+    fn verify_audio_playable_validates_opus_magic_and_rejects_garbage() {
+        let good = std::env::temp_dir().join(format!("melos-good-{}.opus", std::process::id()));
+        let mut data = b"OggS".to_vec();
+        data.resize(128, 0u8);
+        fs::write(&good, &data).unwrap();
+        assert!(verify_audio_playable(&good));
+        let _ = fs::remove_file(&good);
+
+        let bad = std::env::temp_dir().join(format!("melos-bad-{}.opus", std::process::id()));
+        let mut garbage = b"HTML<!DOCTYPE html>".to_vec();
+        garbage.resize(128, b' ');
+        fs::write(&bad, &garbage).unwrap();
+        assert!(!verify_audio_playable(&bad));
+        let _ = fs::remove_file(&bad);
     }
 }

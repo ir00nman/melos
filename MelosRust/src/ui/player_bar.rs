@@ -298,8 +298,8 @@ pub fn draw_player_bar(
                     pulse.fire_burst(burst_origin, p.acc, 1.0);
                 }
             }
-            if !tight {
-                if icon_btn(
+            if !tight
+                && icon_btn(
                     ui,
                     p,
                     atlas,
@@ -319,7 +319,6 @@ pub fn draw_player_bar(
                 {
                     PLAYER.toggle_dislike(t.clone());
                 }
-            }
         });
     } else {
         bar_ui.painter().text(
@@ -488,13 +487,19 @@ fn draw_transport(
         if round_filled_btn(
             &mut p_ui,
             atlas,
-            if playing { Ic::Pause } else { Ic::Play },
+            if playing || loading { Ic::Pause } else { Ic::Play },
             play_sz,
             22.0,
             p.acc,
             p.acc_ink,
             true,
-            Some(if playing { "Пауза" } else { "Играть" }),
+            Some(if playing {
+                "Пауза"
+            } else if loading {
+                "Отменить загрузку"
+            } else {
+                "Играть"
+            }),
         )
         .clicked()
         {
@@ -560,8 +565,10 @@ pub fn draw_seek(
 ) {
     let time = PLAYER.time_ms();
     let len = PLAYER.length_ms();
+    let status = PLAYER.status();
     let track = PLAYER.current();
-    let live = track.is_some() && len <= 0;
+    let loading = matches!(status, DeckStatus::Opening | DeckStatus::Buffering);
+    let live = track.is_some() && len <= 0 && !loading;
     let cy = rect.center().y;
 
     let time_w = 46.0;
@@ -582,11 +589,13 @@ pub fn draw_seek(
         }
     });
 
-    if !live && len > 0 {
+    if !live && len > 0 && bar_rect.width() > 1.0 {
         if resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                st.drag_frac =
-                    Some(((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0));
+                let f = (pos.x - bar_rect.left()) / bar_rect.width();
+                if f.is_finite() {
+                    st.drag_frac = Some(f.clamp(0.0, 1.0));
+                }
             }
         } else if resp.drag_stopped() {
             if let Some(f) = st.drag_frac.take() {
@@ -594,8 +603,10 @@ pub fn draw_seek(
             }
         } else if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let f = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
-                PLAYER.seek((f * len as f32) as i64);
+                let f = (pos.x - bar_rect.left()) / bar_rect.width();
+                if f.is_finite() {
+                    PLAYER.seek((f.clamp(0.0, 1.0) * len as f32) as i64);
+                }
             }
         } else if !ui.input(|i| i.pointer.primary_down()) {
             st.drag_frac = None;
@@ -629,6 +640,8 @@ pub fn draw_seek(
         Align2::LEFT_CENTER,
         if live {
             "LIVE".to_string()
+        } else if loading && len <= 0 {
+            "--:--".to_string()
         } else {
             fmt_ms(len)
         },

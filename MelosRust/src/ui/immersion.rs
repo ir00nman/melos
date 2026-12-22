@@ -294,7 +294,7 @@ impl ImmersionFxState {
             let rebuild_cache = self
                 .bd_dots_cache
                 .as_ref()
-                .map_or(true, |c| c.key != cache_key);
+                .is_none_or(|c| c.key != cache_key);
             if rebuild_cache {
                 let start_x = win_rect.left() + step * 0.5;
                 let start_y = win_rect.top() + step * 0.5;
@@ -945,15 +945,10 @@ impl ImmersionFxState {
             centers[i0] * (1.0 - f) + centers[i1] * f
         };
 
-        let font_sz = ui.ctx().fonts(|f| f.font_image_size());
-        let uv_norm = Vec2::new(
-            1.0 / font_sz[0].max(1) as f32,
-            1.0 / font_sz[1].max(1) as f32,
-        );
-        let mut text_mesh = Mesh::default();
         let mid_y = area.center().y;
         let edge_fade_px = 48.0_f32;
         let mut clicked_any = false;
+        let half_gap = gap * 0.5;
         for (k, &(idx, start_ms, base_alpha, base_h)) in items.iter().enumerate() {
             let galley = &self.lyrics_galleys[idx];
             let center_y = mid_y + (centers[k] - focal_y);
@@ -969,28 +964,19 @@ impl ImmersionFxState {
             }
 
             let col = with_alpha(p.txt, final_alpha);
-            for row in &galley.rows {
-                if row.visuals.mesh.is_empty() {
-                    continue;
-                }
-                let idx_off = text_mesh.vertices.len() as u32;
-                text_mesh
-                    .indices
-                    .extend(row.visuals.mesh.indices.iter().map(|i| i + idx_off));
-                text_mesh
-                    .vertices
-                    .extend(row.visuals.mesh.vertices.iter().map(|v| Vertex {
-                        pos: Pos2::new(text_left + v.pos.x, top_y + v.pos.y),
-                        uv: (v.uv.to_vec2() * uv_norm).to_pos2(),
-                        color: col,
-                    }));
-            }
-
-            let lrect = Rect::from_min_size(
+            // Используем Shape::Text (galley_with_override_text_color), чтобы смена размера атласа шрифтов в середине кадра не ломала UV
+            painter.galley_with_override_text_color(
                 Pos2::new(text_left, top_y),
-                Vec2::new(galley.size().x, base_h),
+                Arc::clone(galley),
+                col,
             );
-            let hit = lrect.expand2(Vec2::new(10.0, 4.0)).intersect(area);
+
+            // Смежные непересекающиеся хитбоксы по всей ширине колонки титров
+            let hit = Rect::from_min_max(
+                Pos2::new(text_left - 10.0, top_y - half_gap),
+                Pos2::new((text_left + galley.size().x + 10.0).min(area.right()), bot_y + half_gap),
+            )
+            .intersect(area);
             if hit.height() <= 4.0 || hit.width() <= 4.0 {
                 continue;
             }
@@ -1003,9 +989,6 @@ impl ImmersionFxState {
                 PLAYER.seek(start_ms);
                 clicked_any = true;
             }
-        }
-        if !text_mesh.indices.is_empty() {
-            painter.add(Shape::mesh(text_mesh));
         }
         clicked_any
     }

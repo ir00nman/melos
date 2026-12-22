@@ -45,7 +45,7 @@ pub fn text_trunc(
     let mut lo = 0usize;
     let mut hi = chars.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let cand: String = chars[..mid].iter().collect::<String>() + "…";
         let w = painter.layout_no_wrap(cand, font.clone(), color).size().x;
         if w <= max_width {
@@ -77,6 +77,7 @@ pub fn is_likes_node(node: &crate::core::model::NodeItem) -> bool {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_cover(
     ctx: &Context,
     painter: &Painter,
@@ -119,6 +120,7 @@ pub fn paint_cover(
 }
 
 /// Рисует бесшовную вкладку, втекающую вправо в Stage с вогнутыми ушками (верх/низ) — 100% без выпуклых артефактов.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_concave_tab_right(
     painter: &Painter,
     left_x: f32,
@@ -165,6 +167,7 @@ pub fn paint_concave_tab_right(
 }
 
 /// Рисует вогнутую вкладку-корешок (FolderTab), втекающую вниз в тело панели.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_concave_tab_bottom(
     painter: &Painter,
     rect: Rect,
@@ -234,6 +237,7 @@ pub fn paint_concave_corner_fan(painter: &Painter, corner: Pos2, p0: Pos2, p2: P
     painter.add(egui::Shape::mesh(mesh));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn icon_btn(
     ui: &mut Ui,
     p: &Palette,
@@ -280,6 +284,7 @@ pub fn icon_btn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn round_filled_btn(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
@@ -633,6 +638,7 @@ pub fn switch_row(ui: &mut Ui, p: &Palette, label: &str, subtitle: Option<&str>,
 }
 
 /// Подсвечивает слова поискового запроса (регистронезависимо + ё→е) жирным акцентом, с обрезкой в одну строку.
+#[allow(clippy::too_many_arguments)]
 pub fn text_trunc_highlighted(
     painter: &Painter,
     pos: Pos2,

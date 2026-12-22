@@ -225,7 +225,7 @@ fn draw_lyrics_tab(
         return;
     };
 
-    if let Some(ref lines) = l.synced {
+    if let Some(lines) = l.synced.as_ref().filter(|v| !v.is_empty()) {
         let now_ms_val = now_ms();
         let pos_ms = PLAYER.audible_time_ms() + 220;
         let cur: isize = lines
@@ -414,7 +414,7 @@ fn draw_lyrics_tab(
             wrap_w.round() as i32,
             (ppp * 100.0).round() as i32,
         );
-        if st.plain_cache_key != cache_key || st.plain_rows.is_empty() {
+        if st.plain_cache_key != cache_key {
             st.plain_cache_key = cache_key;
             let font = FontId::new(FS_BODY, font_medium());
             let mut rows = Vec::new();
@@ -545,7 +545,7 @@ fn draw_queue_tab(
 
     let q = st.queue_filter.trim().to_string();
     let draggable = q.is_empty() && queue.len() > 1;
-    if !draggable || st.dragging_idx.map_or(false, |i| i >= queue.len()) {
+    if !draggable || st.dragging_idx.is_some_and(|i| i >= queue.len()) {
         st.dragging_idx = None;
         st.drag_dy = 0.0;
     }
@@ -569,9 +569,16 @@ fn draw_queue_tab(
         .id_salt("side_queue_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let list_top_y = ui.cursor().top();
+            let ptr_y = ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())).map(|p| p.y);
             let target_slot: Option<usize> = st.dragging_idx.map(|from| {
-                let delta = (st.drag_dy / row_h).round() as isize;
-                (from as isize + delta).clamp(0, queue.len() as isize - 1) as usize
+                if let Some(py) = ptr_y {
+                    let idx = ((py - list_top_y) / row_h).floor() as isize;
+                    idx.clamp(0, queue.len() as isize - 1) as usize
+                } else {
+                    let delta = (st.drag_dy / row_h).round() as isize;
+                    (from as isize + delta).clamp(0, queue.len() as isize - 1) as usize
+                }
             });
 
             for &(orig_i, track) in &visible {

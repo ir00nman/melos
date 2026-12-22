@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::fs;
-#[cfg(not(feature = "github-release"))]
-use std::fs::OpenOptions;
-#[cfg(not(feature = "github-release"))]
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,17 +44,70 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         seq
     ));
-    fs::write(&tmp, bytes)?;
-    if fs::rename(&tmp, path).is_err() {
-        let copy_res = fs::copy(&tmp, path);
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
-        copy_res?;
+        return Err(e);
     }
-    Ok(())
+    // На Windows антивирус или индексатор могут на пару мс заблокировать целевой файл — повторяем rename
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let copy_res = fs::copy(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match copy_res {
+        Ok(_) => Ok(()),
+        Err(e) => Err(last_err.unwrap_or(e)),
+    }
 }
 
 pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
     atomic_write_bytes(path, text.as_bytes())
+}
+
+/// Читает JSON-файл; если файл повреждён (ошибка парсинга), сохраняет резервную копию `.corrupt` и пишет в лог.
+pub fn read_json_or_backup<T>(path: &Path) -> T
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<T>(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                backup_corrupt_file(path);
+                log_error(&format!(
+                    "Повреждён JSON {}: {e} (сохранена резервная копия)",
+                    path.display()
+                ));
+                T::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
+        Err(e) => {
+            log_error(&format!("Не удалось прочитать {}: {e}", path.display()));
+            T::default()
+        }
+    }
+}
+
+pub fn backup_corrupt_file(path: &Path) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("json");
+    let bak = path.with_extension(format!("{ext}.corrupt"));
+    let _ = fs::copy(path, &bak);
 }
 
 // ── Paths (1-to-1 compatible with Kotlin Melos ~/Library/Application Support/Melos & %APPDATA%\Melos) ──
@@ -65,7 +115,6 @@ pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
 pub struct Paths {
     pub home: PathBuf,
     pub cache: PathBuf,
-    #[cfg(not(feature = "github-release"))]
     pub logs: PathBuf,
     pub prefs: PathBuf,
     pub default_downloads: PathBuf,
@@ -119,28 +168,21 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
             .join("melos")
     };
     let _ = fs::create_dir_all(&home);
-    // На Linux следуем XDG Base Directory (кэш в ~/.cache/melos, данные в ~/.local/share/melos, логи в ~/.local/state/melos)
-    let (data, cache, logs) = if cfg!(target_os = "linux") && custom_home.is_none() {
-        let data = dirs::data_local_dir()
-            .unwrap_or_else(|| home.clone())
-            .join("melos");
+    // На Linux следуем XDG Base Directory (кэш в ~/.cache/melos, логи в ~/.local/state/melos)
+    let (cache, logs) = if cfg!(target_os = "linux") && custom_home.is_none() {
         let cache = dirs::cache_dir()
             .unwrap_or_else(|| home.join("cache"))
             .join("melos");
         let logs = dirs::state_dir()
             .map(|d| d.join("melos").join("logs"))
             .unwrap_or_else(|| cache.join("logs"));
-        (data, cache, logs)
+        (cache, logs)
     } else {
-        (home.clone(), home.join("cache"), home.join("logs"))
+        (home.join("cache"), home.join("logs"))
     };
     let prefs = home.join("prefs");
-    let _ = fs::create_dir_all(&data);
     let _ = fs::create_dir_all(&cache);
-    #[cfg(not(feature = "github-release"))]
     let _ = fs::create_dir_all(&logs);
-    #[cfg(feature = "github-release")]
-    let _ = &logs;
     let _ = fs::create_dir_all(&prefs);
     let user_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let music_dir = dirs::audio_dir().unwrap_or_else(|| user_home.join("Music"));
@@ -153,7 +195,6 @@ pub static PATHS: Lazy<Paths> = Lazy::new(|| {
     Paths {
         home,
         cache,
-        #[cfg(not(feature = "github-release"))]
         logs,
         prefs,
         default_downloads,
@@ -171,19 +212,23 @@ pub struct JsonStore {
 
 impl JsonStore {
     pub fn open(file: PathBuf) -> Arc<Self> {
-        let map = if file.is_file() {
-            match fs::read_to_string(&file)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            {
-                Some(Value::Object(m)) => m,
+        let map = match fs::read_to_string(&file) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(m)) => m,
                 _ => {
-                    let _ = fs::copy(&file, file.with_extension("json.corrupt"));
+                    backup_corrupt_file(&file);
+                    log_error(&format!(
+                        "Повреждён JSON {} (создана резервная копия)",
+                        file.display()
+                    ));
                     Map::new()
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(e) => {
+                log_error(&format!("Ошибка чтения {}: {e}", file.display()));
+                Map::new()
             }
-        } else {
-            Map::new()
         };
         Arc::new(Self {
             file,
@@ -263,7 +308,9 @@ impl JsonStore {
                         serde_json::to_string(&Value::Object(m.clone()))
                             .unwrap_or_else(|_| "{}".into())
                     };
-                    let _ = atomic_write_text(&file, &text);
+                    if let Err(e) = atomic_write_text(&file, &text) {
+                        log_error(&format!("Ошибка записи {}: {e}", file.display()));
+                    }
                 })
                 .await;
             });
@@ -298,7 +345,9 @@ impl JsonStore {
             let m = self.map.read();
             serde_json::to_string(&Value::Object(m.clone())).unwrap_or_else(|_| "{}".into())
         };
-        let _ = atomic_write_text(&self.file, &text);
+        if let Err(e) = atomic_write_text(&self.file, &text) {
+            log_error(&format!("Ошибка записи {}: {e}", self.file.display()));
+        }
     }
 }
 
@@ -348,11 +397,10 @@ impl PageCache {
         }
     }
 
-    fn cache_dirs() -> [PathBuf; 4] {
+    fn cache_dirs() -> [PathBuf; 3] {
         [
             PATHS.pages_dir(),
             PATHS.covers_dir(),
-            PATHS.local_covers_dir(),
             PATHS.analysis_dir(),
         ]
     }
@@ -467,23 +515,19 @@ pub fn toast_long(text: impl Into<String>) {
     push_toast(text.into(), false, 5200);
 }
 
-#[cfg(not(feature = "github-release"))]
 static LOG_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-#[cfg(not(feature = "github-release"))]
 static LOG_PRUNED: AtomicBool = AtomicBool::new(false);
 
 pub fn log_error(text: &str) {
-    #[cfg(not(feature = "github-release"))]
-    {
-        write_log_to_dir(&PATHS.logs, "ERROR", text);
-    }
-    #[cfg(feature = "github-release")]
-    {
+    // В юнит-тестах не загрязняем реальный домашний каталог пользователя (если MELOS_HOME не задан явно)
+    #[cfg(test)]
+    if std::env::var_os("MELOS_HOME").is_none() {
         let _ = text;
+        return;
     }
+    write_log_to_dir(&PATHS.logs, "ERROR", text);
 }
 
-#[cfg(not(feature = "github-release"))]
 fn write_log_to_dir(dir: &Path, level: &str, text: &str) {
     let _g = LOG_LOCK.lock();
     if fs::create_dir_all(dir).is_err() {
@@ -500,7 +544,6 @@ fn write_log_to_dir(dir: &Path, level: &str, text: &str) {
     }
 }
 
-#[cfg(not(feature = "github-release"))]
 fn prune_old_logs(dir: &Path, keep_days: u64) {
     let cutoff = SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(keep_days * 86_400))
@@ -605,7 +648,7 @@ impl NetStatus {
         }
         // На Windows за системным прокси прямой TCP к 443 может блокироваться — проверяем через reqwest
         if !ok {
-            ok = HTTP
+            ok = HTTP_STATELESS
                 .head("https://api.music.yandex.net/")
                 .timeout(std::time::Duration::from_secs(4))
                 .send()
@@ -675,7 +718,6 @@ mod tests {
         assert_eq!(list[0].text, "test visible error");
     }
 
-    #[cfg(not(feature = "github-release"))]
     #[test]
     fn write_log_to_dir_appends_timestamped_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -683,5 +725,15 @@ mod tests {
         let name = format!("melos-{}.log", chrono::Local::now().format("%Y-%m-%d"));
         let content = fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(content.contains("[ERROR] sample failure line2"));
+    }
+
+    #[test]
+    fn read_json_or_backup_preserves_corrupt_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("favorites.json");
+        fs::write(&file, "{broken json").unwrap();
+        let loaded: Vec<String> = read_json_or_backup(&file);
+        assert!(loaded.is_empty());
+        assert!(dir.path().join("favorites.json.corrupt").is_file());
     }
 }

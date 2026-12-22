@@ -1,5 +1,5 @@
 use crate::core::model::{QualityTier, Track};
-use crate::core::HTTP;
+use crate::core::HTTP_STATELESS;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use regex::Regex;
@@ -23,7 +23,7 @@ static REF_CACHE: Lazy<RwLock<HashMap<String, Vec<RefTrack>>>> =
 
 pub async fn reference_lookup(query: &str) -> Vec<RefTrack> {
     let q = query.trim().to_lowercase();
-    if q.len() < 2 {
+    if q.chars().count() < 2 {
         return Vec::new();
     }
     if let Some(hit) = REF_CACHE.read().get(&q) {
@@ -46,7 +46,7 @@ pub async fn reference_lookup(query: &str) -> Vec<RefTrack> {
 }
 
 async fn fetch_deezer(q: &str) -> Vec<RefTrack> {
-    let resp = match HTTP
+    let resp = match HTTP_STATELESS
         .get("https://api.deezer.com/search")
         .timeout(std::time::Duration::from_secs(4))
         .query(&[("q", q), ("limit", "15")])
@@ -92,7 +92,7 @@ async fn fetch_deezer(q: &str) -> Vec<RefTrack> {
 }
 
 async fn fetch_itunes(q: &str) -> Vec<RefTrack> {
-    let resp = match HTTP
+    let resp = match HTTP_STATELESS
         .get("https://itunes.apple.com/search")
         .timeout(std::time::Duration::from_secs(4))
         .query(&[("term", q), ("entity", "song"), ("limit", "15")])
@@ -164,11 +164,11 @@ fn norm_plain(s: &str) -> String {
 
 pub async fn lyric_search(query: &str, limit: usize) -> Vec<LyricHit> {
     let q = query.trim();
-    if q.len() < 3 {
+    if q.chars().count() < 3 {
         return Vec::new();
     }
     let key = norm_plain(q);
-    if key.len() < 3 {
+    if key.chars().count() < 3 {
         return Vec::new();
     }
     if let Some(hit) = LYRIC_SEARCH_CACHE.read().get(&key) {
@@ -177,7 +177,7 @@ pub async fn lyric_search(query: &str, limit: usize) -> Vec<LyricHit> {
     if crate::core::NetStatus::is_offline() {
         return Vec::new();
     }
-    let resp = match HTTP
+    let resp = match HTTP_STATELESS
         .get("https://lrclib.net/api/search")
         .timeout(std::time::Duration::from_secs(4))
         .header("User-Agent", "Melos/1.0 (https://github.com/melos)")
@@ -254,7 +254,7 @@ fn parse_lyric_hits(arr: &[Value], query: &str) -> Vec<LyricHit> {
             },
         ));
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
     scored.into_iter().map(|(_, h)| h).collect()
 }
 
@@ -265,12 +265,12 @@ fn extract_snippet(plain: &str, q_norm: &str, q_words: &[&str]) -> (String, i32,
     }
     for i in 0..lines.len() {
         let n1 = norm_plain(lines[i]);
-        if q_norm.len() >= 4 && n1.contains(q_norm) {
+        if q_norm.chars().count() >= 4 && n1.contains(q_norm) {
             return (lines[i].to_string(), 200, true);
         }
         if i + 1 < lines.len() {
             let pair = format!("{n1} {}", norm_plain(lines[i + 1]));
-            if q_norm.len() >= 5 && pair.contains(q_norm) {
+            if q_norm.chars().count() >= 5 && pair.contains(q_norm) {
                 return (format!("{} / {}", lines[i], lines[i + 1]), 180, true);
             }
         }
@@ -296,7 +296,7 @@ fn extract_snippet(plain: &str, q_norm: &str, q_words: &[&str]) -> (String, i32,
     let min_needed = if q_words.len() <= 2 {
         q_words.len()
     } else {
-        ((q_words.len() * 2 + 2) / 3).max(2)
+        (q_words.len() * 2).div_ceil(3).max(2)
     };
     let matched = best_score >= min_needed;
     let fallback = lines.first().copied().unwrap_or("").to_string();
@@ -367,7 +367,7 @@ static ALL_TAGS_RE: Lazy<Regex> = Lazy::new(|| {
         "sped up", "speed up", "speedup", "slowed", "reverb", "nightcore", "daycore", "8d", "bass boosted", "tiktok",
         "extended", "club mix", "dub mix",
     ];
-    words.sort_by(|a, b| b.len().cmp(&a.len()));
+    words.sort_by_key(|b| std::cmp::Reverse(b.len()));
     let pat = format!(
         r"\b({})\b",
         words.into_iter().map(regex::escape).collect::<Vec<_>>().join("|")
@@ -495,7 +495,7 @@ fn service_rank(service_id: &str) -> i32 {
     }
     match service_id {
         "ynd" => 0,
-        "ytm" | "spotify" => 1,
+        "ytm" => 1,
         "vk" => 2,
         "sc" => 4,
         _ => 3,
@@ -503,7 +503,7 @@ fn service_rank(service_id: &str) -> i32 {
 }
 
 fn is_official(v: &TrackVersion) -> bool {
-    matches!(v.service_id.as_str(), "ynd" | "ytm" | "spotify")
+    matches!(v.service_id.as_str(), "ynd" | "ytm")
         || (v.service_id == "vk" && v.track.album_id.is_some())
 }
 
@@ -518,9 +518,6 @@ pub fn track_quality(track: &Track, ynd_plus: bool, vk_measured: Option<u32>) ->
         } else {
             TrackVersion { track: track.clone(), service_id: sid, kbps: 192, label: "MP3 192".into() }
         });
-    }
-    if sid == "spotify" {
-        return Some(TrackVersion { track: track.clone(), service_id: sid, kbps: 160, label: "Spotify".into() });
     }
     if sid == "vk" {
         return Some(if let Some(k) = vk_measured {
@@ -585,7 +582,7 @@ impl MatchItem {
 
 pub fn authors_hint(query: &str, refs: &[RefTrack]) -> Vec<(String, Option<String>)> {
     let q = norm(query);
-    if q.len() < 2 {
+    if q.chars().count() < 2 {
         return Vec::new();
     }
     let q_tokens: HashSet<&str> = q.split(' ').collect();
@@ -594,7 +591,7 @@ pub fn authors_hint(query: &str, refs: &[RefTrack]) -> Vec<(String, Option<Strin
         .iter()
         .filter(|r| {
             let c = core_title(&r.title, &r.artists);
-            (c == q || (q.len() >= 3 && c.starts_with(&format!("{q} "))))
+            (c == q || (q.chars().count() >= 3 && c.starts_with(&format!("{q} "))))
                 && tags(&r.title).difference(&q_tags).next().is_none()
         })
         .collect();
@@ -743,11 +740,11 @@ pub fn group_tracks(
     let wanted: Vec<&RefTrack> = refs
         .iter()
         .filter(|r| {
-            tags(&r.title) == q_tags
-                && core_title(&r.title, &r.artists)
-                    .split(' ')
-                    .filter(|w| !w.is_empty())
-                    .all(|w| q_set.contains(w))
+            let ct = core_title(&r.title, &r.artists);
+            let c_words: Vec<&str> = ct.split(' ').filter(|w| !w.is_empty()).collect();
+            !c_words.is_empty()
+                && tags(&r.title) == q_tags
+                && c_words.iter().all(|w| q_set.contains(*w))
         })
         .collect();
     let named: Vec<&RefTrack> = wanted
@@ -928,11 +925,8 @@ pub fn group_tracks(
                 + if is_canonical(b) { 0.3 } else { 0.0 };
 
             let versions: Vec<TrackVersion> = b.iter().filter_map(|i| i.v.clone()).collect();
-            let best = versions
-                .iter()
-                .max_by_key(|v| (v.kbps, -service_rank(&v.service_id)))
-                .cloned()
-                .unwrap();
+            // `b` уже детерминированно отсортирован по (kbps DESC, service_rank ASC, service_id, media_id)
+            let best = versions[0].clone();
             MatchGroup {
                 versions,
                 best,

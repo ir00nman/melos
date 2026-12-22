@@ -70,11 +70,16 @@ static ARTIST_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"vk\.(?:com|ru)/artist/([^/?#\s]+)").unwrap());
 static HLS_BANDWIDTH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"BANDWIDTH=(\d+)").unwrap());
 static HLS_EXTINF_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"#EXTINF:([0-9.]+)").unwrap());
+static VK_CURL_COOKIE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)(?:(?:-H\s+'cookie:\s*|-b\s+')([^'\r\n]+)'|(?:-H\s+"cookie:\s*|-b\s+")([^"\r\n]+)"|cookie:\s*([^\r\n]+))"#).unwrap()
+});
 
 pub struct VkService {
     prefs: Arc<JsonStore>,
     cursors: RwLock<HashMap<String, (String, String)>>,
     measured: RwLock<HashMap<String, u32>>,
+    qr_cookies: RwLock<HashMap<String, String>>,
+    cookie_lock: parking_lot::Mutex<()>,
     refresh_lock: AsyncMutex<()>,
     audio_get_blocked: AtomicBool,
 }
@@ -85,6 +90,8 @@ impl VkService {
             prefs: prefs_for("vk"),
             cursors: RwLock::new(HashMap::new()),
             measured: RwLock::new(HashMap::new()),
+            qr_cookies: RwLock::new(HashMap::new()),
+            cookie_lock: parking_lot::Mutex::new(()),
             refresh_lock: AsyncMutex::new(()),
             audio_get_blocked: AtomicBool::new(false),
         }
@@ -195,14 +202,18 @@ impl VkService {
             .filter(|&t| track.duration_ms > 0 && t > id3_len)
             .map(|t| ((t - id3_len) * 8 / track.duration_ms as u64) as u32)
             .filter(|&k| (32..=400).contains(&k));
-        let kbps = frame_kbps(&bytes).or(avg)?;
+        // Для VBR MP3 средний битрейт по Content-Length точнее первого кадра тишины
+        let kbps = avg.or_else(|| frame_kbps(&bytes))?;
         self.cache_measured(&track.id, kbps);
         Some(kbps)
     }
 
     async fn measure_hls(&self, url: &str) -> Option<u32> {
         let mut req = HTTP_STATELESS.get(url);
-        if !self.is_web() {
+        if self.is_web() {
+            let d = self.domain();
+            req = req.header("Referer", format!("https://{d}/"));
+        } else {
             req = req.header("User-Agent", self.client_ua());
         }
         let text = req
@@ -234,26 +245,34 @@ impl VkService {
             }
         }
         let seg_u = seg_url?;
-        let head = HTTP_STATELESS
+        let mut head_req = HTTP_STATELESS
             .head(&seg_u)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-            .ok()?;
+            .timeout(std::time::Duration::from_secs(5));
+        if self.is_web() {
+            let d = self.domain();
+            head_req = head_req.header("Referer", format!("https://{d}/"));
+        } else {
+            head_req = head_req.header("User-Agent", self.client_ua());
+        }
+        let head = head_req.send().await.ok()?;
         let len = head.content_length()? as f64;
         // Учитываем ~5% накладных расходов MPEG-TS
         let kbps = ((len * 0.95 * 8.0) / (seg_dur * 1000.0)).round() as u32;
         (32..=400).contains(&kbps).then_some(kbps)
     }
 
-    async fn raw_with_ua(
+    async fn raw_with_opts(
         &self,
         url: &str,
         params: &[(&str, String)],
         post: bool,
         web: bool,
         ua_override: Option<&str>,
+        cookie_override: Option<(&str, &str)>, // Some((domain, cookie)) — явные без чтения/записи prefs
     ) -> anyhow::Result<Value> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             let mut req = if post {
@@ -262,11 +281,17 @@ impl VkService {
                 HTTP_STATELESS.get(url)
             };
             if web {
-                let d = self.domain();
+                let d = cookie_override
+                    .map(|(dom, _)| dom.to_string())
+                    .unwrap_or_else(|| self.domain());
                 req = req
                     .header("Origin", format!("https://{d}"))
                     .header("Referer", format!("https://{d}/"));
-                if let Some(cookie) = self.prefs.string("auth.cookie").filter(|s| !s.is_empty()) {
+                let cookie_opt = match cookie_override {
+                    Some((_, c)) => (!c.is_empty()).then(|| c.to_string()),
+                    None => self.prefs.string("auth.cookie").filter(|s| !s.is_empty()),
+                };
+                if let Some(cookie) = cookie_opt {
                     req = req.header("Cookie", cookie);
                 }
             } else {
@@ -283,16 +308,17 @@ impl VkService {
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if web {
-                        let cur = self.prefs.string("auth.cookie").unwrap_or_default();
-                        if !cur.is_empty() {
-                            let set_cookies: Vec<String> = resp
-                                .headers()
-                                .get_all(reqwest::header::SET_COOKIE)
-                                .iter()
-                                .filter_map(|h| h.to_str().ok().map(str::to_string))
-                                .collect();
-                            if !set_cookies.is_empty() {
+                    if web && cookie_override.is_none() {
+                        let set_cookies: Vec<String> = resp
+                            .headers()
+                            .get_all(reqwest::header::SET_COOKIE)
+                            .iter()
+                            .filter_map(|h| h.to_str().ok().map(str::to_string))
+                            .collect();
+                        if !set_cookies.is_empty() {
+                            let _cg = self.cookie_lock.lock();
+                            let cur = self.prefs.string("auth.cookie").unwrap_or_default();
+                            if !cur.is_empty() {
                                 let merged = merge_set_cookies(&cur, &set_cookies);
                                 if merged != cur && !merged.is_empty() {
                                     self.prefs.put_str("auth.cookie", merged);
@@ -329,6 +355,17 @@ impl VkService {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("VK: ошибка сети")))
     }
 
+    async fn raw_with_ua(
+        &self,
+        url: &str,
+        params: &[(&str, String)],
+        post: bool,
+        web: bool,
+        ua_override: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        self.raw_with_opts(url, params, post, web, ua_override, None).await
+    }
+
     async fn raw(
         &self,
         url: &str,
@@ -336,12 +373,45 @@ impl VkService {
         post: bool,
         web: bool,
     ) -> anyhow::Result<Value> {
-        self.raw_with_ua(url, params, post, web, None).await
+        self.raw_with_opts(url, params, post, web, None, None).await
+    }
+
+    /// Запрашивает веб-токен VK по переданным `(domain, cookie)` без побочного изменения `prefs`.
+    async fn fetch_web_token_for(
+        &self,
+        domain: &str,
+        cookie: &str,
+    ) -> anyhow::Result<(String, Option<i64>)> {
+        let r = self
+            .raw_with_opts(
+                &format!("https://login.{domain}/?act=web_token"),
+                &[("version", "1".into()), ("app_id", WEB_APP_ID.into())],
+                true,
+                true,
+                None,
+                Some((domain, cookie)),
+            )
+            .await?;
+        let data = &r["data"];
+        let Some(token) = j_str(data, "access_token").filter(|s| !s.is_empty()) else {
+            let info = j_str(&r, "error_info").unwrap_or("ошибка авторизации");
+            if info == "unauthorized" {
+                anyhow::bail!("VK: сессия сайта закончилась — войдите заново");
+            }
+            anyhow::bail!("VK не выдал веб-токен: {info}");
+        };
+        Ok((token.to_string(), j_i64(data, "expires")))
     }
 
     /// Обновляет краткоживущий веб-токен VK по сохранённым кукам сессии (с singleflight-блокировкой).
-    async fn refresh_web(&self, force: bool) -> anyhow::Result<()> {
+    async fn refresh_web(&self, force: bool, failed_token: Option<&str>) -> anyhow::Result<()> {
         let _guard = self.refresh_lock.lock().await;
+        // Если параллельный запрос уже успел обновить токен — не дёргаем act=web_token повторно
+        if let Some(ft) = failed_token {
+            if self.token().as_deref() != Some(ft) && self.token().is_some() && !self.expired() {
+                return Ok(());
+            }
+        }
         if !force && !self.expired() && self.token().is_some() {
             return Ok(());
         }
@@ -389,13 +459,13 @@ impl VkService {
         };
         for attempt in 0..2 {
             if web && self.has_cookie() && self.expired() {
-                self.refresh_web(false).await?;
+                self.refresh_web(false, None).await?;
             }
             let token = self
                 .token()
                 .ok_or_else(|| anyhow::anyhow!("Нужен вход в VK"))?;
             let mut full = params.to_vec();
-            full.push(("access_token", token));
+            full.push(("access_token", token.clone()));
             full.push(("v", if web { WEB_VERSION } else { VERSION }.into()));
             full.push(("lang", "ru".into()));
             full.push(("https", "1".into()));
@@ -408,12 +478,12 @@ impl VkService {
                     && attempt == 0
                     && web
                     && self.has_cookie()
-                    && self.refresh_web(true).await.is_ok()
+                    && self.refresh_web(true, Some(&token)).await.is_ok()
                 {
                     continue;
                 }
                 if code == 6 && attempt == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                     continue;
                 }
                 if code == 5 {
@@ -517,8 +587,7 @@ impl VkService {
         let year = j_i64(o, "date")
             .filter(|&ts| ts > 946_684_800)
             .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-            .map(|dt| dt.format("%Y").to_string().parse::<i32>().ok())
-            .flatten();
+            .and_then(|dt| dt.format("%Y").to_string().parse::<i32>().ok());
         Some(Track {
             id: id.clone(),
             service_id: "vk".into(),
@@ -668,7 +737,6 @@ impl VkService {
                     }
                 })
             })
-            .or_else(|| sections.first())
             .and_then(|s| j_str(s, "id"))
             .ok_or_else(|| anyhow::anyhow!("VK: нет раздела {kind}"))?;
         self.api("catalog.getSection", &[("section_id", sid.to_string())])
@@ -695,21 +763,25 @@ impl VkService {
             .filter(|b| j_str(b, "data_type") == Some("music_audios"))
             .collect();
         let next_key = format!("{key}:{}", page + 1);
-        if page == 0 {
-            let pref = format!("{key}:");
-            self.cursors.write().retain(|k, _| !k.starts_with(&pref));
-        }
-        if let Some(b) = lists
-            .iter()
-            .find(|b| j_str(b, "next_from").map(|s| !s.is_empty()).unwrap_or(false))
         {
-            if let (Some(bid), Some(nf)) = (j_str(b, "id"), j_str(b, "next_from")) {
-                self.cursors
-                    .write()
-                    .insert(next_key, (bid.to_string(), nf.to_string()));
+            let mut cur_map = self.cursors.write();
+            if page == 0 {
+                let pref = format!("{key}:");
+                cur_map.retain(|k, _| !k.starts_with(&pref));
             }
-        } else {
-            self.cursors.write().remove(&next_key);
+            if cur_map.len() > 64 {
+                cur_map.clear();
+            }
+            if let Some(b) = lists
+                .iter()
+                .find(|b| j_str(b, "next_from").map(|s| !s.is_empty()).unwrap_or(false))
+            {
+                if let (Some(bid), Some(nf)) = (j_str(b, "id"), j_str(b, "next_from")) {
+                    cur_map.insert(next_key, (bid.to_string(), nf.to_string()));
+                }
+            } else {
+                cur_map.remove(&next_key);
+            }
         }
         let raw_audios = j_objs(r.get("audios"));
         let mut by_id: HashMap<String, &Value> = HashMap::new();
@@ -744,7 +816,8 @@ impl VkService {
         }
     }
 
-    async fn my_tracks_page(&self, cursor_ns: &str, p: usize) -> anyhow::Result<Vec<Track>> {
+    /// Возвращает `(tracks, has_more)` — учитывает реальный курсор каталога, даже если блок вернул < 50 треков.
+    async fn my_tracks_page(&self, cursor_ns: &str, p: usize) -> anyhow::Result<(Vec<Track>, bool)> {
         let me = self
             .uid()
             .ok_or_else(|| anyhow::anyhow!("Нужен вход в VK"))?;
@@ -760,7 +833,12 @@ impl VkService {
             {
                 Ok(r) => {
                     let list = j_objs(r.get("items").or(Some(&r)));
-                    return Ok(list.into_iter().filter_map(|o| self.parse_track(o)).collect());
+                    let raw_len = list.len();
+                    let tracks: Vec<Track> = list
+                        .into_iter()
+                        .filter_map(|o| self.parse_track(o))
+                        .collect();
+                    return Ok((tracks, raw_len >= PAGE));
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -778,7 +856,7 @@ impl VkService {
         } else {
             let Some((bid, from)) = self.cursors.read().get(&format!("{cursor_ns}:{p}")).cloned()
             else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             };
             self.api(
                 "catalog.getBlockItems",
@@ -786,7 +864,12 @@ impl VkService {
             )
             .await?
         };
-        Ok(self.catalog_tracks_from(cursor_ns, p, r).await)
+        let tracks = self.catalog_tracks_from(cursor_ns, p, r).await;
+        let has_more = self
+            .cursors
+            .read()
+            .contains_key(&format!("{cursor_ns}:{}", p + 1));
+        Ok((tracks, has_more))
     }
 
     async fn probe_audio_access(
@@ -794,9 +877,13 @@ impl VkService {
         token: &str,
         web: bool,
         ua: Option<&str>,
+        cookie_override: Option<(&str, &str)>,
     ) -> Result<(), String> {
+        let dom = cookie_override
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_else(|| self.domain());
         let host = if web {
-            format!("https://web.api.{}/method/", self.domain())
+            format!("https://web.api.{dom}/method/")
         } else {
             API.to_string()
         };
@@ -805,7 +892,7 @@ impl VkService {
         let mut saw_unavailable = false;
 
         match self
-            .raw_with_ua(
+            .raw_with_opts(
                 &format!("{host}audio.get"),
                 &[
                     ("count", "5".into()),
@@ -817,6 +904,7 @@ impl VkService {
                 true,
                 web,
                 ua,
+                cookie_override,
             )
             .await
         {
@@ -828,40 +916,6 @@ impl VkService {
                             return Ok(());
                         }
                         saw_unavailable = true;
-                    } else {
-                        // У пользователя может не быть сохранённых треков — проверяем через каталог
-                        if let Ok(cat) = self
-                            .raw_with_ua(
-                                &format!("{host}catalog.getAudio"),
-                                &[
-                                    ("need_blocks", "1".into()),
-                                    ("access_token", token.to_string()),
-                                    ("v", v.into()),
-                                    ("lang", "ru".into()),
-                                    ("https", "1".into()),
-                                ],
-                                true,
-                                web,
-                                ua,
-                            )
-                            .await
-                        {
-                            if let Some(cresp) = cat.get("response") {
-                                let audios = j_objs(cresp.get("audios"));
-                                let sections =
-                                    j_objs(cresp.get("catalog").and_then(|c| c.get("sections")));
-                                if response_has_playable_audio(cresp)
-                                    || (audios.is_empty() && !sections.is_empty())
-                                {
-                                    return Ok(());
-                                }
-                                if !audios.is_empty() {
-                                    saw_unavailable = true;
-                                }
-                            }
-                        } else {
-                            return Ok(());
-                        }
                     }
                 } else if let Some(e) = r.get("error") {
                     last_err = j_str(e, "error_msg")
@@ -874,8 +928,9 @@ impl VkService {
             }
         }
 
+        // Один вызов catalog.getAudio (если audio.get пуст, заблокирован или скрыл ссылки)
         match self
-            .raw_with_ua(
+            .raw_with_opts(
                 &format!("{host}catalog.getAudio"),
                 &[
                     ("need_blocks", "1".into()),
@@ -887,6 +942,7 @@ impl VkService {
                 true,
                 web,
                 ua,
+                cookie_override,
             )
             .await
         {
@@ -927,16 +983,18 @@ impl VkService {
     async fn save_token(
         &self,
         token: &str,
-        web_cookie_session: bool,
+        web_session: Option<(&str, &str, Option<i64>)>, // Some((domain, cookie, expires))
         ua_hint: Option<&str>,
     ) -> anyhow::Result<LoginStep> {
-        let host = if web_cookie_session {
-            format!("https://api.{}/method/", self.domain())
+        let web_cookie_session = web_session.is_some();
+        let cookie_ov = web_session.map(|(d, c, _)| (d, c));
+        let host = if let Some((d, _, _)) = web_session {
+            format!("https://api.{d}/method/")
         } else {
             API.to_string()
         };
         let r = self
-            .raw_with_ua(
+            .raw_with_opts(
                 &format!("{host}users.get"),
                 &[
                     ("access_token", token.to_string()),
@@ -946,6 +1004,7 @@ impl VkService {
                 false,
                 web_cookie_session,
                 ua_hint,
+                cookie_ov,
             )
             .await?;
         if let Some(e) = r.get("error") {
@@ -969,12 +1028,12 @@ impl VkService {
         .trim()
         .to_string();
 
-        // Подбираем рабочий режим (web.api.vk.ru или мобильный User-Agent) и проверяем реальные аудиоссылки
+        // Подбираем рабочий режим (web.api.vk.ru или мобильный User-Agent) БЕЗ мутации prefs до успеха
         let mut final_web = web_cookie_session;
         let mut chosen_ua: Option<String> = None;
 
         if web_cookie_session {
-            if let Err(reason) = self.probe_audio_access(token, true, None).await {
+            if let Err(reason) = self.probe_audio_access(token, true, None, cookie_ov).await {
                 anyhow::bail!(
                     "Веб-сессия VK не получила доступ к разделу Музыки ({reason}). Попробуйте вход по QR-коду или через браузер"
                 );
@@ -984,7 +1043,7 @@ impl VkService {
             if let Some(h) = ua_hint {
                 probes.push((false, Some(h)));
             }
-            // Сначала проверяем веб-API (для токенов vk.com app_id=6287487 из браузера и web_token)
+            // При проверке standalone OAuth-токена передаём пустую куку, чтобы не подмешать старую сессию из prefs
             probes.push((true, None));
             for c in [ANDROID_UA, LEGACY_ANDROID_UA, KATE_UA] {
                 if ua_hint != Some(c) {
@@ -994,7 +1053,8 @@ impl VkService {
             let mut last_reason = String::new();
             let mut matched = false;
             for (as_web, ua) in probes {
-                match self.probe_audio_access(token, as_web, ua).await {
+                let ov = if as_web { Some(("vk.ru", "")) } else { None };
+                match self.probe_audio_access(token, as_web, ua, ov).await {
                     Ok(()) => {
                         final_web = as_web;
                         chosen_ua = ua.map(str::to_string);
@@ -1013,6 +1073,7 @@ impl VkService {
             }
         }
 
+        // Только после полной верификации записываем новую сессию в prefs
         self.audio_get_blocked.store(false, Ordering::Relaxed);
         self.prefs.put_str("auth.token", token);
         self.prefs.put_str("auth.uid", uid);
@@ -1020,8 +1081,15 @@ impl VkService {
         if final_web {
             self.prefs.put_str("auth.web", "1");
             self.prefs.remove("auth.ua");
-            if !web_cookie_session {
-                // Прямой OAuth-токен vk.com (6287487) без кук — не пытаемся обновлять его через пустой cookie
+            if let Some((dom, cookie, expires)) = web_session {
+                self.prefs.put_str("auth.domain", dom);
+                self.prefs.put_str("auth.cookie", cookie);
+                if let Some(exp) = expires {
+                    self.prefs.put_i64("auth.expires", exp);
+                } else {
+                    self.prefs.remove("auth.expires");
+                }
+            } else {
                 self.prefs.put_str("auth.domain", "vk.ru");
                 self.prefs.remove("auth.cookie");
                 self.prefs.remove("auth.expires");
@@ -1046,6 +1114,9 @@ impl VkService {
         cookies: &str,
         params: &[(&str, String)],
     ) -> anyhow::Result<(Value, String)> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let url = format!("https://{api_host}/method/{method}?v={ID_API_VERSION}&client_id={app_id}");
         let mut req = HTTP_STATELESS
             .post(&url)
@@ -1225,20 +1296,16 @@ impl VkService {
             }
         }
 
-        // Получаем полноценный веб-токен VK Музыки (app_id=6287487) по полученным кукам сессии
+        // Получаем полноценный веб-токен VK Музыки (app_id=6287487) по полученным кукам БЕЗ порчи текущей сессии до успеха
         let alt_domain = if domain == "vk.ru" { "vk.com" } else { "vk.ru" };
         let mut last_web_err: Option<anyhow::Error> = None;
         if !cookies.is_empty() {
             for d in [domain.as_str(), alt_domain] {
-                self.prefs.put_str("auth.domain", d);
-                self.prefs.put_str("auth.cookie", cookies.clone());
-                match self.refresh_web(true).await {
-                    Ok(()) => {
-                        if let Some(tok) = self.token() {
-                            match self.save_token(&tok, true, None).await {
-                                Ok(_) => return Ok(()),
-                                Err(e) => last_web_err = Some(e),
-                            }
+                match self.fetch_web_token_for(d, &cookies).await {
+                    Ok((tok, expires)) => {
+                        match self.save_token(&tok, Some((d, &cookies, expires)), None).await {
+                            Ok(_) => return Ok(()),
+                            Err(e) => last_web_err = Some(e),
                         }
                     }
                     Err(e) => last_web_err = Some(e),
@@ -1247,9 +1314,8 @@ impl VkService {
         }
 
         // Запасной путь, если connect_code_auth вернул access_token без веб-кук
-        self.logout();
         if let Some(tok) = direct_token {
-            if self.save_token(&tok, false, None).await.is_ok() {
+            if self.save_token(&tok, None, None).await.is_ok() {
                 return Ok(());
             }
         }
@@ -1459,9 +1525,9 @@ pub fn merge_set_cookies(existing: &str, set_cookies: &[String]) -> String {
 fn extract_cookie_input(raw: &str) -> String {
     let trimmed = raw.trim();
     // Поддерживаем вставку "Copy as cURL" или заголовка "Cookie: ..."
-    if let Some(re) = Regex::new(r#"(?i)(?:-H\s+['"]cookie:\s*|-b\s+['"]|cookie:\s*)([^'"\r\n]+)"#).ok() {
-        if let Some(c) = re.captures(trimmed) {
-            return c[1].trim().to_string();
+    if let Some(c) = VK_CURL_COOKIE_RE.captures(trimmed) {
+        if let Some(m) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) {
+            return m.as_str().trim().to_string();
         }
     }
     trimmed
@@ -1499,7 +1565,7 @@ impl MusicService for VkService {
     fn on_create(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
             if self.is_logged() && self.is_web() && self.has_cookie() && self.expired() {
-                let _ = self.refresh_web(false).await;
+                let _ = self.refresh_web(false, None).await;
             }
         })
     }
@@ -1555,6 +1621,9 @@ impl MusicService for VkService {
 
     fn start_device_login(&self) -> BoxFut<'_, anyhow::Result<DeviceAuthPrompt>> {
         Box::pin(async move {
+            if crate::core::NetStatus::manual_offline() {
+                anyhow::bail!("Включён офлайн-режим");
+            }
             let mut uuid = random_hex_16();
             let mut domain = "vk.ru".to_string();
             let mut api_host = "api.vk.ru".to_string();
@@ -1689,9 +1758,16 @@ impl MusicService for VkService {
             };
 
             let mut state = HashMap::new();
-            state.insert("auth_hash".into(), auth_hash);
+            state.insert("auth_hash".into(), auth_hash.clone());
             state.insert("anonym_token".into(), anonym_token);
-            state.insert("cookies".into(), cookies);
+            state.insert("cookies".into(), cookies.clone());
+            {
+                let mut qc = self.qr_cookies.write();
+                if qc.len() > 8 {
+                    qc.clear();
+                }
+                qc.insert(auth_hash, cookies);
+            }
             state.insert("uuid".into(), uuid);
             state.insert("domain".into(), domain);
             state.insert("api_host".into(), api_host);
@@ -1739,7 +1815,13 @@ impl MusicService for VkService {
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .unwrap_or_else(|| WEB_APP_ID.into());
-            let cookies = state.get("cookies").cloned().unwrap_or_default();
+            let cookies = self
+                .qr_cookies
+                .read()
+                .get(&auth_hash)
+                .cloned()
+                .or_else(|| state.get("cookies").cloned())
+                .unwrap_or_default();
 
             let (r, merged_cookies) = self
                 .vk_id_api_post(
@@ -1757,6 +1839,11 @@ impl MusicService for VkService {
                     ],
                 )
                 .await?;
+            if !merged_cookies.is_empty() {
+                self.qr_cookies
+                    .write()
+                    .insert(auth_hash.clone(), merged_cookies.clone());
+            }
             if let Some(e) = r.get("error") {
                 let code = j_i64(e, "error_code").unwrap_or(0);
                 if code == 5 || code == 1114 || code == 1116 {
@@ -1782,6 +1869,7 @@ impl MusicService for VkService {
                     prompt: "Введите код подтверждения из приложения VK".into(),
                 }),
                 2 => {
+                    self.qr_cookies.write().remove(&auth_hash);
                     let mut final_state = state;
                     final_state.insert("cookies".into(), merged_cookies);
                     self.complete_qr_web_login(resp, &final_state).await?;
@@ -1821,9 +1909,15 @@ impl MusicService for VkService {
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .unwrap_or_else(|| WEB_APP_ID.into());
-            let cookies = state.get("cookies").cloned().unwrap_or_default();
+            let cookies = self
+                .qr_cookies
+                .read()
+                .get(&auth_hash)
+                .cloned()
+                .or_else(|| state.get("cookies").cloned())
+                .unwrap_or_default();
 
-            let (r, _) = self
+            let (r, merged_cookies) = self
                 .vk_id_api_post(
                     &api_host,
                     &id_host,
@@ -1831,7 +1925,7 @@ impl MusicService for VkService {
                     &app_id,
                     &cookies,
                     &[
-                        ("auth_hash", auth_hash),
+                        ("auth_hash", auth_hash.clone()),
                         ("validation_code", clean),
                         ("anonymous_token", anonym_token),
                         ("v", ID_API_VERSION.into()),
@@ -1839,6 +1933,9 @@ impl MusicService for VkService {
                     ],
                 )
                 .await?;
+            if !merged_cookies.is_empty() {
+                self.qr_cookies.write().insert(auth_hash, merged_cookies);
+            }
             if let Some(e) = r.get("error") {
                 anyhow::bail!(
                     "VK QR: {}",
@@ -1869,7 +1966,7 @@ impl MusicService for VkService {
                 let raw = args.get("token").cloned().unwrap_or_default();
                 let tok = extract_token_input(&raw)
                     .ok_or_else(|| anyhow::anyhow!("Вставьте ссылку blank.html#access_token=… или токен"))?;
-                return self.save_token(&tok, false, None).await;
+                return self.save_token(&tok, None, None).await;
             }
             if variant == "cookie" {
                 let raw = args.get("cookie").cloned().unwrap_or_default();
@@ -1879,22 +1976,19 @@ impl MusicService for VkService {
                 }
                 let mut last_err = None;
                 for domain in ["vk.ru", "vk.com"] {
-                    self.prefs.put_str("auth.domain", domain);
-                    self.prefs.put_str("auth.cookie", cookie.clone());
-                    let res = async {
-                        self.refresh_web(true).await?;
-                        let tok = self
-                            .token()
-                            .ok_or_else(|| anyhow::anyhow!("VK не выдал токен"))?;
-                        self.save_token(&tok, true, None).await
-                    }
-                    .await;
-                    match res {
-                        Ok(step) => return Ok(step),
+                    match self.fetch_web_token_for(domain, &cookie).await {
+                        Ok((tok, expires)) => {
+                            match self
+                                .save_token(&tok, Some((domain, &cookie, expires)), None)
+                                .await
+                            {
+                                Ok(step) => return Ok(step),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
                         Err(e) => last_err = Some(e),
                     }
                 }
-                self.logout();
                 return Err(last_err
                     .unwrap_or_else(|| anyhow::anyhow!("Cookie VK не подошли — войдите по QR")));
             }
@@ -1957,7 +2051,7 @@ impl MusicService for VkService {
                 }
             };
             if let Some(tok) = j_str(&r, "access_token") {
-                return self.save_token(tok, false, Some(LEGACY_ANDROID_UA)).await;
+                return self.save_token(tok, None, Some(LEGACY_ANDROID_UA)).await;
             }
             let mut keep = HashMap::new();
             keep.insert("login".into(), login);
@@ -2023,6 +2117,8 @@ impl MusicService for VkService {
     fn logout(&self) {
         self.audio_get_blocked.store(false, Ordering::Relaxed);
         self.cursors.write().clear();
+        self.measured.write().clear();
+        self.qr_cookies.write().clear();
         for k in [
             "auth.token",
             "auth.uid",
@@ -2149,7 +2245,7 @@ impl MusicService for VkService {
             let count = PAGE.to_string();
 
             if rest == "myTracks" {
-                let tracks = self.my_tracks_page("my", p).await?;
+                let (tracks, _) = self.my_tracks_page("my", p).await?;
                 return Ok(tracks.into_iter().map(NodeItem::from_track).collect());
             }
             if rest == "recommendations" {
@@ -2203,7 +2299,7 @@ impl MusicService for VkService {
                     "searchTracks" => {
                         // Для мобильного токена audio.search надёжнее и всегда даёт прямые ссылки + честный offset
                         if !self.is_web() {
-                            if let Ok(r) = self
+                            match self
                                 .api(
                                     "audio.search",
                                     &[
@@ -2216,15 +2312,19 @@ impl MusicService for VkService {
                                 )
                                 .await
                             {
-                                let tracks: Vec<NodeItem> = j_objs(r.get("items").or(Some(&r)))
-                                    .into_iter()
-                                    .filter_map(|o| self.parse_track(o))
-                                    .filter(|t| !t.is_partial())
-                                    .map(NodeItem::from_track)
-                                    .collect();
-                                if !tracks.is_empty() || p > 0 {
-                                    return Ok(tracks);
+                                Ok(r) => {
+                                    let tracks: Vec<NodeItem> = j_objs(r.get("items").or(Some(&r)))
+                                        .into_iter()
+                                        .filter_map(|o| self.parse_track(o))
+                                        .filter(|t| !t.is_partial())
+                                        .map(NodeItem::from_track)
+                                        .collect();
+                                    if !tracks.is_empty() || p > 0 {
+                                        return Ok(tracks);
+                                    }
                                 }
+                                Err(e) if p > 0 => return Err(e),
+                                Err(_) => {}
                             }
                         }
                         let key = format!("search:{q}");
@@ -2284,7 +2384,11 @@ impl MusicService for VkService {
                             .await?;
                         Ok(j_objs(r.get("items").or(Some(&r)))
                             .into_iter()
-                            .filter_map(|o| self.parse_playlist_node(o))
+                            .filter_map(|o| {
+                                let mut n = self.parse_playlist_node(o)?;
+                                n.kind = NodeKind::Album;
+                                Some(n)
+                            })
                             .collect())
                     }
                     "searchPlaylists" => {
@@ -2296,7 +2400,11 @@ impl MusicService for VkService {
                             .await?;
                         Ok(j_objs(r.get("items").or(Some(&r)))
                             .into_iter()
-                            .filter_map(|o| self.parse_playlist_node(o))
+                            .filter_map(|o| {
+                                let mut n = self.parse_playlist_node(o)?;
+                                n.kind = NodeKind::Playlist;
+                                Some(n)
+                            })
                             .collect())
                     }
                     "searchArtists" => {
@@ -2512,12 +2620,15 @@ impl MusicService for VkService {
     fn get_liked_tracks(&self) -> BoxFut<'_, anyhow::Result<Vec<Track>>> {
         Box::pin(async move {
             let mut all = Vec::new();
-            // Отдельное пространство имён курсоров, чтобы фоновый refresh не ломал пагинацию vk/myTracks
+            // Отдельное пространство имён курсоров + пауза 350 мс между страницами против VK error 6 (rate limit)
             for p in 0..40 {
-                let batch = self.my_tracks_page("liked_my", p).await?;
-                let len = batch.len();
+                if p > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+                let (batch, has_more) = self.my_tracks_page("liked_my", p).await?;
+                let empty = batch.is_empty();
                 all.extend(batch);
-                if len < PAGE {
+                if empty || !has_more {
                     break;
                 }
             }
@@ -2558,7 +2669,7 @@ impl MusicService for VkService {
             // Обновляем ссылку через audio.getById (ссылки VK CDN протухают через несколько часов / при смене IP)
             if self.is_logged() {
                 match self
-                    .get_tracks_by_media_ids(&[track.media_id.clone()])
+                    .get_tracks_by_media_ids(std::slice::from_ref(&track.media_id))
                     .await
                 {
                     Ok(fresh) => {
@@ -2567,7 +2678,7 @@ impl MusicService for VkService {
                             .next()
                             .and_then(|t| t.sources.into_iter().next())
                         {
-                            if src.url.as_deref().map_or(false, |u| !u.is_empty()) {
+                            if src.url.as_deref().is_some_and(|u| !u.is_empty()) {
                                 return Ok(src);
                             }
                         }
@@ -2580,12 +2691,12 @@ impl MusicService for VkService {
             if let Some(src) = track
                 .sources
                 .first()
-                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
+                .filter(|s| s.url.as_deref().is_some_and(|u| !u.is_empty()))
                 .cloned()
             {
                 let auth_expired = api_err
                     .as_ref()
-                    .map_or(false, |e| e.to_string().contains("войдите заново"));
+                    .is_some_and(|e| e.to_string().contains("войдите заново"));
                 if !auth_expired {
                     return Ok(src);
                 }
@@ -2607,16 +2718,16 @@ impl MusicService for VkService {
                 return Ok(None);
             }
             if self.is_web() && self.has_cookie() && self.expired() {
-                let _ = self.refresh_web(true).await;
+                let _ = self.refresh_web(true, None).await;
             }
             let fresh = self
-                .get_tracks_by_media_ids(&[track.media_id.clone()])
+                .get_tracks_by_media_ids(std::slice::from_ref(&track.media_id))
                 .await?;
             Ok(fresh
                 .into_iter()
                 .next()
                 .and_then(|t| t.sources.into_iter().next())
-                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty())))
+                .filter(|s| s.url.as_deref().is_some_and(|u| !u.is_empty())))
         })
     }
 }

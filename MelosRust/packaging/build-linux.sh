@@ -145,7 +145,7 @@ mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 0755 "$DIR/melos" "$BIN_DIR/melos"
 install -m 0644 "$DIR/melos.png" "$ICON_DIR/melos.png"
 ESC_BIN_DIR="$(printf '%s\n' "$BIN_DIR" | sed 's/[&|\\]/\\&/g')"
-sed "s|^Exec=melos|Exec=${ESC_BIN_DIR}/melos|" "$DIR/melos.desktop" > "$APP_DIR/melos.desktop"
+sed "s|^Exec=melos.*|Exec=\"${ESC_BIN_DIR}/melos\"|" "$DIR/melos.desktop" > "$APP_DIR/melos.desktop"
 chmod 0644 "$APP_DIR/melos.desktop"
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -188,7 +188,6 @@ Melos для Linux — нативный музыкальный плеер (Wayla
 Данные и кэш (XDG Base Directory):
   Настройки: ~/.config/melos
   Кэш:       ~/.cache/melos
-  Данные:    ~/.local/share/melos
   Логи:      ~/.local/state/melos/logs
   Музыка:    ~/Музыка/Melos (или ~/Music/Melos)
 TXT
@@ -220,8 +219,8 @@ Section: sound
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libasound2t64 | libasound2
-Recommends: vlc | libvlc5, xdg-desktop-portal, libxkbcommon0
+Depends: libc6, libasound2t64 | libasound2, libxkbcommon0
+Recommends: vlc | libvlc5, xdg-desktop-portal
 Maintainer: Melos <noreply@github.com>
 Description: Native Rust music player
  Desktop music player for Yandex Music, VK Music, SoundCloud,

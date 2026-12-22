@@ -82,8 +82,8 @@ struct Inner {
 impl Inner {
     fn new() -> Self {
         let mut window = [0.0f32; FFT_N];
-        for i in 0..FFT_N {
-            window[i] = (0.5 - 0.5 * (2.0 * PI * i as f64 / (FFT_N - 1) as f64).cos()) as f32;
+        for (i, w) in window.iter_mut().enumerate() {
+            *w = (0.5 - 0.5 * (2.0 * PI * i as f64 / (FFT_N - 1) as f64).cos()) as f32;
         }
         let mut band_lo = [1usize; BANDS];
         let mut band_hi = [2usize; BANDS];
@@ -156,6 +156,7 @@ impl Inner {
         self.hops_since_hat = 1000;
         self.hops_since_drop = 100_000;
         self.peak_low = 0.2;
+        self.hop = 0;
         self.onsets.clear();
         self.period = 0;
         self.last_beat = 0;
@@ -202,9 +203,9 @@ impl Inner {
         }
         let mut best = 0usize;
         let mut best_v = 0.0f32;
-        for b in lo_q..=hi_q {
+        for (b, &h) in hist.iter().enumerate().take(hi_q + 1).skip(lo_q) {
             let prior = 1.0 - (b as f32 - mid_q).abs() / (60.0 * scale);
-            let v = hist[b] * prior;
+            let v = h * prior;
             if v > best_v {
                 best_v = v;
                 best = b;
@@ -260,10 +261,7 @@ impl Inner {
         for b in 0..BANDS {
             let lo = self.band_lo[b];
             let hi = self.band_hi[b];
-            let mut sum = 0.0f32;
-            for k in lo..hi {
-                sum += self.mag[k];
-            }
+            let sum: f32 = self.mag[lo..hi].iter().sum();
             bands[b] = ((1.0 + sum / (hi - lo) as f32 * 6.0).ln() / 3.2).clamp(0.0, 1.0);
         }
         let sr = self.sample_rate.max(8000) as usize;
@@ -309,7 +307,7 @@ impl Inner {
                 }
             }
         }
-        if self.hop % 16 == 0 {
+        if self.hop.is_multiple_of(16) {
             self.estimate_period();
         }
         let p = self.period;
@@ -393,6 +391,7 @@ pub struct Analyzer {
     inner: Mutex<Inner>,
     last_push_at: AtomicI64,
     tap_cons: Mutex<Option<HeapCons<f32>>>,
+    tap_buf: Mutex<Vec<f32>>,
     tap_cb_ms: AtomicI64,
     tap_flush: AtomicBool,
 }
@@ -412,18 +411,18 @@ impl Analyzer {
         self.tap_cb_ms.store(play_end_ms, Ordering::Relaxed);
     }
 
-    #[inline]
-    pub fn take_tap_flush(&self) -> bool {
-        self.tap_flush.swap(false, Ordering::AcqRel)
-    }
-
     /// Забирает свежие моно-сэмплы, только что отданные в CoreAudio/WASAPI, и прогоняет их через FFT.
     pub fn pump_tap(&self) {
         let mut scratch = [0.0f32; 4096];
-        let mut total_buf = Vec::new();
+        let mut total_buf = self.tap_buf.lock();
+        total_buf.clear();
         {
             let mut cons_g = self.tap_cons.lock();
             let Some(cons) = cons_g.as_mut() else { return };
+            if self.tap_flush.swap(false, Ordering::AcqRel) {
+                while cons.try_pop().is_some() {}
+                return;
+            }
             // Если UI долго спал (например, окно было свёрнуто), не перевариваем старую историю
             let occ = cons.occupied_len();
             if occ > 8192 {
@@ -476,7 +475,7 @@ impl Analyzer {
         let mask = (g.ring.len() - 1) as u64;
         for &s in mono {
             let idx = (g.written & mask) as usize;
-            g.ring[idx] = s;
+            g.ring[idx] = if s.is_finite() { s } else { 0.0 };
             g.written += 1;
             while g.written >= g.next_hop {
                 // Центр окна Ханна [next_hop - FFT_N, next_hop) находится на next_hop - FFT_N/2
@@ -542,6 +541,7 @@ pub static ANALYZER: Lazy<Analyzer> = Lazy::new(|| Analyzer {
     inner: Mutex::new(Inner::new()),
     last_push_at: AtomicI64::new(0),
     tap_cons: Mutex::new(None),
+    tap_buf: Mutex::new(Vec::with_capacity(8192)),
     tap_cb_ms: AtomicI64::new(0),
     tap_flush: AtomicBool::new(false),
 });
@@ -600,6 +600,7 @@ mod tests {
             inner: Mutex::new(Inner::new()),
             last_push_at: AtomicI64::new(0),
             tap_cons: Mutex::new(None),
+            tap_buf: Mutex::new(Vec::with_capacity(8192)),
             tap_cb_ms: AtomicI64::new(0),
             tap_flush: AtomicBool::new(false),
         };

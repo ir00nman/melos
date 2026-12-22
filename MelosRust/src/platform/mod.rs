@@ -1,7 +1,7 @@
 use crate::audio::engine::DeckStatus;
 use crate::audio::player::PLAYER;
 use crate::core::model::Track;
-use crate::core::{now_ms, toast_error, toast_short, HTTP, PATHS, RUNTIME, SETTINGS};
+use crate::core::{now_ms, toast_error, toast_short, NetStatus, HTTP_STATELESS, PATHS, RUNTIME, SETTINGS};
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
@@ -30,8 +30,132 @@ pub fn take_quit_app_req() -> bool {
 }
 
 pub fn open_url(url: &str) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
     // that_detached не блокирует UI-поток на Linux, если xdg-open держит процесс браузера
-    let _ = open::that_detached(url);
+    let _ = open::that_detached(parsed.as_str());
+}
+
+// ── Предотвращение засыпания системы во время воспроизведения ──
+
+static KEEP_AWAKE_STATE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+mod keep_awake_impl {
+    use parking_lot::Mutex;
+    use std::ffi::{c_char, c_void, CString};
+
+    type CFStringRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type IOPMAssertionID = u32;
+    type IOReturn = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: CFStringRef,
+            assertion_level: u32,
+            assertion_name: CFStringRef,
+            assertion_id: *mut IOPMAssertionID,
+        ) -> IOReturn;
+        fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
+    }
+
+    static ASSERTION_ID: Mutex<Option<IOPMAssertionID>> = Mutex::new(None);
+
+    pub fn apply(active: bool) {
+        let mut slot = ASSERTION_ID.lock();
+        if active {
+            if slot.is_some() {
+                return;
+            }
+            let Ok(kind) = CString::new("NoIdleSleepAssertion") else {
+                return;
+            };
+            let Ok(reason) = CString::new("Melos audio playback") else {
+                return;
+            };
+            unsafe {
+                let cf_kind =
+                    CFStringCreateWithCString(std::ptr::null(), kind.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+                let cf_reason =
+                    CFStringCreateWithCString(std::ptr::null(), reason.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+                if !cf_kind.is_null() && !cf_reason.is_null() {
+                    let mut id: IOPMAssertionID = 0;
+                    if IOPMAssertionCreateWithName(
+                        cf_kind,
+                        K_IOPM_ASSERTION_LEVEL_ON,
+                        cf_reason,
+                        &mut id,
+                    ) == 0
+                    {
+                        *slot = Some(id);
+                    }
+                }
+                if !cf_kind.is_null() {
+                    CFRelease(cf_kind);
+                }
+                if !cf_reason.is_null() {
+                    CFRelease(cf_reason);
+                }
+            }
+        } else if let Some(id) = slot.take() {
+            unsafe {
+                let _ = IOPMAssertionRelease(id);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod keep_awake_impl {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    pub fn apply(active: bool) {
+        unsafe {
+            let flags = if active {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            let _ = SetThreadExecutionState(flags);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod keep_awake_impl {
+    pub fn apply(_active: bool) {}
+}
+
+pub fn set_keep_awake(active: bool) {
+    let prev = KEEP_AWAKE_STATE.swap(active, Ordering::AcqRel);
+    if prev != active {
+        keep_awake_impl::apply(active);
+    }
 }
 
 pub fn open_dir(dir: &Path) {
@@ -66,10 +190,16 @@ fn copy_via_linux_cli(text: &str) -> bool {
         else {
             return false;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        child.wait().is_ok_and(|s| s.success())
+        let wrote = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).is_ok()
+        } else {
+            false
+        };
+        // Забираем статус в фоне, чтобы не вешать UI-поток если wl-copy/xclip держит селекцию
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        wrote
     };
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && run("wl-copy", &[]) {
@@ -82,7 +212,7 @@ fn copy_via_linux_cli(text: &str) -> bool {
     false
 }
 
-pub fn copy_to_clipboard(text: &str) {
+pub fn copy_to_clipboard(text: &str) -> bool {
     let mut slot = CLIPBOARD.lock();
     if slot.is_none() {
         *slot = arboard::Clipboard::new().ok();
@@ -100,12 +230,7 @@ pub fn copy_to_clipboard(text: &str) {
         false
     };
     drop(slot);
-    #[cfg(target_os = "linux")]
-    if !ok {
-        let _ = copy_via_linux_cli(text);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = ok;
+    ok
 }
 
 // ── GitHub Release Auto-Updater (скачивает и устанавливает обновление в 1 клик без браузера) ──
@@ -120,6 +245,7 @@ pub enum UpdateState {
         asset_name: Option<String>,
         asset_url: Option<String>,
         asset_size: u64,
+        checksum_url: Option<String>,
     },
     Downloading {
         version: String,
@@ -184,6 +310,7 @@ impl Updater {
                             asset_name: info.asset_name,
                             asset_url: info.asset_url,
                             asset_size: info.asset_size,
+                            checksum_url: info.checksum_url,
                         };
                     } else {
                         *UPDATER.state.write() = UpdateState::Idle;
@@ -207,51 +334,70 @@ impl Updater {
 
     /// Скачивает подходящий установщик/бинарник напрямую с GitHub и запускает установку с минимумом действий.
     pub fn apply_update(&self) {
-        let avail = match self.state() {
-            UpdateState::Available {
-                version,
-                release_url,
-                asset_name,
-                asset_url,
-                asset_size,
-            } => (version, release_url, asset_name, asset_url, asset_size),
-            UpdateState::Downloading { .. } | UpdateState::Installing { .. } => return,
-            _ => {
-                open_url(LATEST_RELEASE_PAGE);
-                return;
+        if NetStatus::manual_offline() {
+            toast_error("Обновление недоступно в офлайн-режиме");
+            return;
+        }
+        // Атомарная проверка и переход Available -> Downloading под одной блокировкой (без TOCTOU)
+        let transition = {
+            let mut st = self.state.write();
+            match st.clone() {
+                UpdateState::Available {
+                    version,
+                    release_url,
+                    asset_name,
+                    asset_url,
+                    asset_size,
+                    checksum_url,
+                } => {
+                    if let (Some(name), Some(dl_url)) = (asset_name.clone(), asset_url.clone()) {
+                        let restore_state = UpdateState::Available {
+                            version: version.clone(),
+                            release_url,
+                            asset_name,
+                            asset_url,
+                            asset_size,
+                            checksum_url: checksum_url.clone(),
+                        };
+                        *st = UpdateState::Downloading {
+                            version: version.clone(),
+                            progress: 0.0,
+                            downloaded: 0,
+                            total: asset_size,
+                        };
+                        Some(Ok((version, name, dl_url, asset_size, checksum_url, restore_state)))
+                    } else {
+                        let url = if release_url.is_empty() {
+                            LATEST_RELEASE_PAGE.to_string()
+                        } else {
+                            release_url
+                        };
+                        *self.dismissed.write() = Some(version);
+                        *st = UpdateState::Idle;
+                        Some(Err(url))
+                    }
+                }
+                UpdateState::Downloading { .. } | UpdateState::Installing { .. } => return,
+                _ => None,
             }
         };
-        let (version, release_url, asset_name, asset_url, asset_size) = avail;
-        let (Some(name), Some(dl_url)) = (asset_name.clone(), asset_url.clone()) else {
-            let url = if release_url.is_empty() {
-                LATEST_RELEASE_PAGE.to_string()
-            } else {
-                release_url
-            };
-            self.dismiss();
-            open_url(&url);
-            toast_short("Для этой платформы открыта страница релиза");
+
+        let Some(outcome) = transition else {
+            open_url(LATEST_RELEASE_PAGE);
             return;
         };
-
-        *self.state.write() = UpdateState::Downloading {
-            version: version.clone(),
-            progress: 0.0,
-            downloaded: 0,
-            total: asset_size,
-        };
-
-        let restore_state = UpdateState::Available {
-            version: version.clone(),
-            release_url,
-            asset_name,
-            asset_url,
-            asset_size,
+        let (version, name, dl_url, asset_size, checksum_url, restore_state) = match outcome {
+            Ok(v) => v,
+            Err(url) => {
+                open_url(&url);
+                toast_short("Для этой платформы открыта страница релиза");
+                return;
+            }
         };
 
         RUNTIME.spawn(async move {
             let updates_dir = PATHS.cache.join("updates");
-            if let Err(e) = std::fs::create_dir_all(&updates_dir) {
+            if let Err(e) = tokio::fs::create_dir_all(&updates_dir).await {
                 *UPDATER.state.write() = restore_state;
                 toast_error(format!("Обновление: {e}"));
                 return;
@@ -266,7 +412,16 @@ impl Updater {
                 safe_name
             });
 
-            if let Err(e) = download_release_asset(&dl_url, &dest, &version, asset_size).await {
+            if let Err(e) = download_release_asset(
+                &dl_url,
+                &dest,
+                &name,
+                &version,
+                asset_size,
+                checksum_url.as_deref(),
+            )
+            .await
+            {
                 *UPDATER.state.write() = restore_state;
                 toast_error(format!("Скачивание обновления: {e}"));
                 return;
@@ -314,6 +469,7 @@ struct ReleaseInfo {
     asset_name: Option<String>,
     asset_url: Option<String>,
     asset_size: u64,
+    checksum_url: Option<String>,
 }
 
 enum InstallOutcome {
@@ -373,10 +529,46 @@ fn is_trusted_update_url(raw: &str) -> bool {
         return false;
     };
     let h = host.to_ascii_lowercase();
-    h == "github.com"
-        || h.ends_with(".github.com")
-        || h == "githubusercontent.com"
-        || h.ends_with(".githubusercontent.com")
+    if h == "github.com" {
+        let p = u.path();
+        if p.contains("..") {
+            return false;
+        }
+        let expected_prefix = format!("/{REPO}/releases/download/").to_ascii_lowercase();
+        return p.to_ascii_lowercase().starts_with(&expected_prefix);
+    }
+    matches!(
+        h.as_str(),
+        "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
+fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.to_ascii_lowercase();
+    for line in sums_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(fname) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean_name = fname
+            .trim_start_matches('*')
+            .rsplit('/')
+            .next()
+            .unwrap_or(fname)
+            .to_ascii_lowercase();
+        if clean_name == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 fn asset_matches_arch(lower_name: &str, arch: &str) -> bool {
@@ -460,7 +652,10 @@ fn pick_asset_for_platform(
 }
 
 async fn check_github() -> anyhow::Result<Option<ReleaseInfo>> {
-    let resp = HTTP
+    if NetStatus::manual_offline() {
+        anyhow::bail!("Включён офлайн-режим");
+    }
+    let resp = HTTP_STATELESS
         .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -501,6 +696,17 @@ async fn check_github() -> anyhow::Result<Option<ReleaseInfo>> {
                 .collect()
         })
         .unwrap_or_default();
+    let checksum_url = raw_assets
+        .iter()
+        .find(|(n, u, _)| {
+            let l = n.to_ascii_lowercase();
+            is_trusted_update_url(u)
+                && matches!(
+                    l.as_str(),
+                    "sha256sums" | "sha256sums.txt" | "checksums.txt" | "checksums-sha256.txt"
+                )
+        })
+        .map(|(_, u, _)| u.clone());
     let picked = pick_asset_for_platform(
         &raw_assets,
         std::env::consts::OS,
@@ -518,22 +724,44 @@ async fn check_github() -> anyhow::Result<Option<ReleaseInfo>> {
         asset_name,
         asset_url,
         asset_size,
+        checksum_url,
     }))
 }
 
 async fn download_release_asset(
     url: &str,
     dest: &Path,
+    asset_name: &str,
     version: &str,
     expected_size: u64,
+    checksum_url: Option<&str>,
 ) -> anyhow::Result<()> {
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
     if !is_trusted_update_url(url) {
         anyhow::bail!("Недоверенный URL обновления");
     }
-    let resp = HTTP
+    let expected_sha256 = if let Some(cs_url) = checksum_url {
+        if !is_trusted_update_url(cs_url) {
+            anyhow::bail!("Недоверенный URL контрольных сумм");
+        }
+        let resp = HTTP_STATELESS
+            .get(cs_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if !resp.status().is_success() || !is_trusted_update_url(resp.url().as_str()) {
+            anyhow::bail!("Не удалось загрузить контрольные суммы SHA256");
+        }
+        let body = resp.text().await?;
+        parse_sha256_for_asset(&body, asset_name)
+    } else {
+        None
+    };
+
+    let resp = HTTP_STATELESS
         .get(url)
         .timeout(Duration::from_secs(600))
         .send()
@@ -551,12 +779,14 @@ async fn download_release_asset(
     ));
     let mut file = tokio::fs::File::create(&part).await?;
     let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_ui_ms: i64 = 0;
 
     let dl_res: anyhow::Result<()> = async {
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
+            hasher.update(&bytes);
             file.write_all(&bytes).await?;
             downloaded += bytes.len() as u64;
             let now = now_ms();
@@ -576,21 +806,29 @@ async fn download_release_asset(
             }
         }
         file.flush().await?;
+        file.sync_all().await?;
         Ok(())
     }
     .await;
     drop(file);
     if let Err(e) = dl_res {
-        let _ = std::fs::remove_file(&part);
+        let _ = tokio::fs::remove_file(&part).await;
         return Err(e);
     }
 
     if downloaded < 512 * 1024 || (total > 0 && downloaded != total) {
-        let _ = std::fs::remove_file(&part);
+        let _ = tokio::fs::remove_file(&part).await;
         anyhow::bail!("Файл обновления повреждён или недокачан ({downloaded}/{total} Б)");
     }
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&part, dest)?;
+    if let Some(exp) = expected_sha256 {
+        let got = hex::encode(hasher.finalize());
+        if got != exp {
+            let _ = tokio::fs::remove_file(&part).await;
+            anyhow::bail!("Контрольная сумма SHA-256 обновления не совпала");
+        }
+    }
+    let _ = tokio::fs::remove_file(dest).await;
+    tokio::fs::rename(&part, dest).await?;
     Ok(())
 }
 
@@ -629,7 +867,7 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
                 std::fs::create_dir_all(&stage)?;
 
                 let attach_ok = Command::new("hdiutil")
-                    .args(["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint"])
+                    .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
                     .arg(&mnt)
                     .arg(path)
                     .stdout(Stdio::null())
@@ -639,8 +877,7 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
                 if !attach_ok {
                     let _ = std::fs::remove_dir_all(&mnt);
                     let _ = std::fs::remove_dir_all(&stage);
-                    let _ = open::that_detached(path);
-                    return Ok(InstallOutcome::OpenedInstaller);
+                    anyhow::bail!("Не удалось проверить или смонтировать DMG-образ обновления");
                 }
 
                 let mounted_app = mnt.join("Melos.app");
@@ -665,8 +902,7 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
 
                 if !copied {
                     let _ = std::fs::remove_dir_all(&stage);
-                    let _ = open::that_detached(path);
-                    return Ok(InstallOutcome::OpenedInstaller);
+                    anyhow::bail!("В образе обновления не найден корректный Melos.app");
                 }
 
                 let _ = Command::new("xattr")
@@ -689,7 +925,7 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
                     anyhow::bail!("Проверка подписи нового Melos.app не пройдена");
                 }
 
-                // Атомарная замена через резервную копию с откатом при ошибке; не трогаем живой процесс
+                // Атомарная замена на одной ФС: сначала копируем рядом в .melos-new, затем мгновенный swap через mv с откатом
                 let script = r#"
 pid="$1"; src="$2"; dst="$3"; dmg="$4"; stg="$5"
 i=0
@@ -701,15 +937,20 @@ if kill -0 "$pid" 2>/dev/null; then
   rm -rf "$stg" "$dmg" 2>/dev/null || true
   exit 1
 fi
+new="${dst}.melos-new-${pid}"
 bak="${dst}.melos-bak-${pid}"
-rm -rf "$bak" 2>/dev/null || true
-if mv "$dst" "$bak"; then
-  if ditto "$src" "$dst"; then
-    xattr -cr "$dst" 2>/dev/null || true
-    rm -rf "$bak" 2>/dev/null || true
+rm -rf "$new" "$bak" 2>/dev/null || true
+if ditto "$src" "$new"; then
+  xattr -cr "$new" 2>/dev/null || true
+  if mv "$dst" "$bak"; then
+    if mv "$new" "$dst"; then
+      rm -rf "$bak" 2>/dev/null || true
+    else
+      mv "$bak" "$dst" 2>/dev/null || true
+      rm -rf "$new" 2>/dev/null || true
+    fi
   else
-    rm -rf "$dst" 2>/dev/null || true
-    mv "$bak" "$dst" 2>/dev/null || true
+    rm -rf "$new" 2>/dev/null || true
   fi
 fi
 rm -rf "$stg" "$dmg" 2>/dev/null || true
@@ -758,7 +999,7 @@ fn install_downloaded_asset(path: &Path, asset_name: &str, _version: &str) -> an
 
                     // Передаём пути строго через переменные окружения (без batch-инъекций и битого ping -n 1)
                     let bat = std::env::temp_dir().join(format!("melos-update-{pid}.cmd"));
-                    let script = "@echo off\r\nchcp 65001 >nul\r\nfor /L %%i in (1,1,30) do (\r\n  tasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul || goto :replace\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ntasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul && goto :abort\r\n:replace\r\nfor /L %%i in (1,1,20) do (\r\n  move /Y \"%MELOS_UPD_SRC%\" \"%MELOS_UPD_DST%\" >nul 2>nul && goto :launch\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ngoto :abort\r\n:launch\r\nstart \"\" \"%MELOS_UPD_DST%\"\r\n:abort\r\ndel \"%~f0\" >nul 2>nul\r\n";
+                    let script = "@echo off\r\nchcp 65001 >nul\r\nfor /L %%i in (1,1,30) do (\r\n  tasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul || goto :replace\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ntasklist /FI \"PID eq %MELOS_UPD_PID%\" 2>nul | find \"%MELOS_UPD_PID%\" >nul && goto :abort\r\n:replace\r\nset \"MELOS_UPD_BAK=%MELOS_UPD_DST%.bak\"\r\ndel /F /Q \"%MELOS_UPD_BAK%\" >nul 2>nul\r\nfor /L %%i in (1,1,20) do (\r\n  move /Y \"%MELOS_UPD_DST%\" \"%MELOS_UPD_BAK%\" >nul 2>nul && goto :swap\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ngoto :abort\r\n:swap\r\nmove /Y \"%MELOS_UPD_SRC%\" \"%MELOS_UPD_DST%\" >nul 2>nul && (\r\n  del /F /Q \"%MELOS_UPD_BAK%\" >nul 2>nul\r\n  goto :launch\r\n)\r\nmove /Y \"%MELOS_UPD_BAK%\" \"%MELOS_UPD_DST%\" >nul 2>nul\r\ngoto :abort\r\n:launch\r\nstart \"\" \"%MELOS_UPD_DST%\"\r\ngoto :cleanup\r\n:abort\r\ndel /F /Q \"%MELOS_UPD_SRC%\" >nul 2>nul\r\n:cleanup\r\ndel \"%~f0\" >nul 2>nul\r\n";
                     std::fs::write(&bat, script)?;
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     Command::new("cmd")
@@ -866,9 +1107,18 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   sleep 0.1
   i=$((i + 1))
 done
-pkexec install -m 0755 "$src" "$dst"
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf "$stg" "$arc" 2>/dev/null || true
+  exit 1
+fi
+ok=0
+if pkexec install -m 0755 "$src" "$dst"; then
+  ok=1
+fi
 rm -rf "$stg" "$arc" 2>/dev/null || true
-nohup "$dst" </dev/null >/dev/null 2>&1 &
+if [ "$ok" -eq 1 ]; then
+  nohup "$dst" </dev/null >/dev/null 2>&1 &
+fi
 "#;
                 Command::new("/bin/sh")
                     .args(["-c", script, "melos-updater"])
@@ -896,9 +1146,18 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   sleep 0.1
   i=$((i + 1))
 done
-pkexec dpkg -i "$deb"
+if kill -0 "$pid" 2>/dev/null; then
+  rm -f "$deb" 2>/dev/null || true
+  exit 1
+fi
+ok=0
+if pkexec dpkg -i "$deb"; then
+  ok=1
+fi
 rm -f "$deb" 2>/dev/null || true
-nohup melos </dev/null >/dev/null 2>&1 &
+if [ "$ok" -eq 1 ]; then
+  nohup melos </dev/null >/dev/null 2>&1 &
+fi
 "#;
         Command::new("/bin/sh")
             .args(["-c", script, "melos-updater"])
@@ -922,8 +1181,16 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
   sleep 0.1
   i=$((i + 1))
 done
-mv -f "$src" "$dst" && chmod +x "$dst"
-nohup "$dst" </dev/null >/dev/null 2>&1 &
+if kill -0 "$pid" 2>/dev/null; then
+  rm -f "$src" 2>/dev/null || true
+  exit 1
+fi
+if install -m 0755 "$src" "${dst}.new" && mv -f "${dst}.new" "$dst"; then
+  rm -f "$src" 2>/dev/null || true
+  nohup "$dst" </dev/null >/dev/null 2>&1 &
+else
+  rm -f "${dst}.new" "$src" 2>/dev/null || true
+fi
 "#;
                 Command::new("/bin/sh")
                     .args(["-c", script, "melos-updater"])
@@ -984,13 +1251,36 @@ fn is_newer(tag: &str, cur: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_session_dbus() -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
-        return true;
+    use std::os::unix::net::UnixStream;
+    let check_socket = |p: &Path| UnixStream::connect(p).is_ok();
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        let addr = addr.trim();
+        if !addr.is_empty() {
+            for part in addr.split(';') {
+                if let Some(rest) = part.strip_prefix("unix:") {
+                    for kv in rest.split(',') {
+                        if let Some(p) = kv.strip_prefix("path=") {
+                            let decoded = urlencoding::decode(p).unwrap_or(std::borrow::Cow::Borrowed(p));
+                            if check_socket(Path::new(decoded.as_ref())) {
+                                return true;
+                            }
+                        } else if kv == "runtime=yes" {
+                            if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+                                if check_socket(&PathBuf::from(d).join("bus")) {
+                                    return true;
+                                }
+                            }
+                        } else if kv.starts_with("abstract=") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
     }
     std::env::var_os("XDG_RUNTIME_DIR")
-        .and_then(|d| std::fs::metadata(PathBuf::from(d).join("bus")).ok())
-        .is_some_and(|m| m.file_type().is_socket())
+        .is_some_and(|d| check_socket(&PathBuf::from(d).join("bus")))
 }
 
 #[cfg(target_os = "linux")]
@@ -1019,7 +1309,12 @@ impl MediaKeyBridge {
         if !SETTINGS.bool("mediakeys.enabled").unwrap_or(true) {
             return empty();
         }
-        // На Linux без сессионного D-Bus zbus-поток souvlaki паникует (.unwrap() при panic="abort")
+        // На Windows souvlaki требует валидный HWND — без него MediaControls::new вернёт ошибку или паникует
+        #[cfg(target_os = "windows")]
+        if hwnd.is_none() {
+            return empty();
+        }
+        // На Linux без живого сессионного D-Bus zbus-поток souvlaki паникует (.unwrap() при panic="abort")
         #[cfg(target_os = "linux")]
         if !has_session_dbus() {
             return empty();
@@ -1148,20 +1443,30 @@ impl MediaKeyBridge {
 
 fn normalize_media_cover_url(raw: &str) -> String {
     #[cfg(windows)]
-    if raw.starts_with("file://") {
-        if let Ok(parsed) = url::Url::parse(raw) {
-            if let Ok(path) = parsed.to_file_path() {
-                return format!("file://{}", path.display());
+    {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            return raw.to_string();
+        }
+        if raw.starts_with("file://") {
+            if let Ok(parsed) = url::Url::parse(raw) {
+                if let Ok(path) = parsed.to_file_path() {
+                    return format!("file://{}", path.display());
+                }
+            }
+            return raw.to_string();
+        }
+        return format!("file://{raw}");
+    }
+    #[cfg(not(windows))]
+    {
+        // MPRIS2 на Linux требует валидный URI (file:///...), сырой локальный путь обложки игнорируется.
+        if !raw.starts_with("http://") && !raw.starts_with("https://") && !raw.starts_with("file://") {
+            if let Ok(uri) = url::Url::from_file_path(raw) {
+                return uri.into();
             }
         }
+        raw.to_string()
     }
-    // MPRIS2 на Linux требует валидный URI (file:///...), сырой локальный путь обложки игнорируется.
-    if !raw.starts_with("http://") && !raw.starts_with("https://") && !raw.starts_with("file://") {
-        if let Ok(uri) = url::Url::from_file_path(raw) {
-            return uri.into();
-        }
-    }
-    raw.to_string()
 }
 
 #[cfg(test)]
@@ -1238,8 +1543,23 @@ mod tests {
 
         assert!(is_trusted_update_url("https://github.com/ir00nman/melos/releases/download/v1.0.17/Melos.dmg"));
         assert!(is_trusted_update_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
-        assert!(!is_trusted_update_url("http://github.com/foo/bar"));
+        assert!(is_trusted_update_url("https://release-assets.githubusercontent.com/github-production-release-asset/123"));
+        assert!(!is_trusted_update_url("http://github.com/ir00nman/melos/releases/download/v1.0.17/Melos.dmg"));
+        assert!(!is_trusted_update_url("https://github.com/other/repo/releases/download/v1/Melos.dmg"));
+        assert!(!is_trusted_update_url("https://gist.github.com/evil/Melos.dmg"));
+        assert!(!is_trusted_update_url("https://raw.githubusercontent.com/evil/repo/main/Melos.dmg"));
         assert!(!is_trusted_update_url("https://evil-github.com/Melos.dmg"));
+
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Melos.dmg\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *dist/Melos-windows-x64.exe\n";
+        assert_eq!(
+            super::parse_sha256_for_asset(sums, "Melos.dmg").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            super::parse_sha256_for_asset(sums, "Melos-windows-x64.exe").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(super::parse_sha256_for_asset(sums, "missing.dmg"), None);
     }
 
     #[test]

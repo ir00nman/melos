@@ -85,7 +85,12 @@ impl PcmEqualizer {
         let rate = self.rate as f64;
         if enabled {
             for i in 0..10 {
-                let g = gains_db[i].clamp(-20.0, 20.0) as f64;
+                let raw = gains_db[i];
+                let g = if raw.is_finite() {
+                    raw.clamp(-20.0, 20.0) as f64
+                } else {
+                    0.0
+                };
                 if g.abs() < 0.05 {
                     self.z1[i] = [0.0; 2];
                     self.z2[i] = [0.0; 2];
@@ -107,7 +112,11 @@ impl PcmEqualizer {
                 any = true;
             }
         }
-        let preamp = preamp_db as f64;
+        let preamp = if preamp_db.is_finite() {
+            preamp_db as f64
+        } else {
+            0.0
+        };
         let gain = if enabled {
             10f64.powf(preamp.clamp(-32.0, 12.0) / 20.0)
         } else {
@@ -197,6 +206,20 @@ mod tests {
 
         let peak = PcmEqualizer::peak_db(&[6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 44100);
         assert!(peak > 6.5 && peak < 11.0, "peak={peak}");
+    }
+
+    #[test]
+    fn nan_and_inf_gains_never_silence_or_poison_audio() {
+        let mut eq = PcmEqualizer::new(44100, 2);
+        eq.set(
+            true,
+            f32::NAN,
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        let mut buf = [0.5f32, -0.5, 0.4, -0.4, 0.3, -0.3];
+        eq.process(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
+        assert!(buf.iter().any(|s| s.abs() > 0.05), "buf was silenced: {buf:?}");
     }
 
     #[test]

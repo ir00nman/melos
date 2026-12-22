@@ -84,7 +84,14 @@ impl SoundCloudService {
                 return Ok(c);
             }
         }
-        let resp = HTTP_STATELESS.get("https://soundcloud.com/").send().await?;
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
+        let resp = HTTP_STATELESS
+            .get("https://soundcloud.com/")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?;
         if !resp.status().is_success() {
             anyhow::bail!("SoundCloud HTTP {}", resp.status().as_u16());
         }
@@ -95,23 +102,31 @@ impl SoundCloudService {
             *self.cached_client.write() = Some(cid.clone());
             return Ok(cid);
         }
-        let scripts: Vec<String> = SCRIPT_RE
+        // Берём последние 10 JS-бандлов (обычно client_id в одном из последних) и сканируем параллельно батчами по 4 с таймаутом 6 с
+        let all_scripts: Vec<String> = SCRIPT_RE
             .captures_iter(&home)
             .map(|c| c[1].to_string())
             .collect();
-        for src in scripts.into_iter().rev() {
-            if let Ok(resp) = HTTP_STATELESS.get(&src).send().await {
+        let scripts: Vec<String> = all_scripts.into_iter().rev().take(10).collect();
+        for batch in scripts.chunks(4) {
+            let futs = batch.iter().map(|src| async move {
+                let resp = HTTP_STATELESS
+                    .get(src)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
-                    continue;
+                    return None;
                 }
-                if let Ok(js) = resp.text().await {
-                    if let Some(c) = JS_CID_RE.captures(&js) {
-                        let cid = c[1].to_string();
-                        self.prefs.put_str("client_id.v2", cid.clone());
-                        *self.cached_client.write() = Some(cid.clone());
-                        return Ok(cid);
-                    }
-                }
+                let js = resp.text().await.ok()?;
+                JS_CID_RE.captures(&js).map(|c| c[1].to_string())
+            });
+            let results = futures_util::future::join_all(futs).await;
+            if let Some(cid) = results.into_iter().flatten().next() {
+                self.prefs.put_str("client_id.v2", cid.clone());
+                *self.cached_client.write() = Some(cid.clone());
+                return Ok(cid);
             }
         }
         anyhow::bail!("Не удалось получить client_id SoundCloud")
@@ -216,13 +231,19 @@ impl SoundCloudService {
             else {
                 return false;
             };
-            if !resp.status().is_success() {
-                if attempt == 0 && resp.status().as_u16() == 403 {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                if status.as_u16() == 400 && text.contains("invalid_grant") {
+                    self.prefs.remove("auth.refresh");
+                    return false;
+                }
+                if attempt == 0 && status.as_u16() == 403 {
                     continue;
                 }
                 return false;
             }
-            let Ok(val) = resp.json::<Value>().await else {
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
                 return false;
             };
             if let Some(t) = j_str(&val, "access_token") {
@@ -236,27 +257,58 @@ impl SoundCloudService {
         false
     }
 
+    fn replace_client_id_param(raw_url: &str, cid: &str) -> String {
+        let Ok(mut parsed) = url::Url::parse(raw_url) else {
+            return raw_url.to_string();
+        };
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "client_id")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut q = parsed.query_pairs_mut();
+            q.clear();
+            for (k, v) in pairs {
+                q.append_pair(&k, &v);
+            }
+            q.append_pair("client_id", cid);
+        }
+        parsed.into()
+    }
+
     async fn api(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
-        let url = if path.starts_with("http") {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
+        let base_url = if path.starts_with("http") {
             path.to_string()
         } else {
             format!("{API}{path}")
         };
         let mut force_cid = false;
         let mut tried_refresh = false;
+        let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..3 {
             let cid = self.client_id(force_cid).await?;
             force_cid = false;
-            let mut full = params.to_vec();
-            if !url.contains("client_id=") {
-                full.push(("client_id", cid));
-            }
+            let req_url = Self::replace_client_id_param(&base_url, &cid);
             let tok = self.token();
-            let mut req = HTTP_STATELESS.get(&url).query(&full);
+            let mut req = HTTP_STATELESS.get(&req_url).query(params);
             if let Some(ref t) = tok {
                 req = req.header("Authorization", format!("OAuth {t}"));
             }
-            let resp = req.send().await?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
             let code = resp.status().as_u16();
             if resp.status().is_success() {
                 return Ok(resp.json().await?);
@@ -271,9 +323,15 @@ impl SoundCloudService {
                     if self.refresh_token(tok.as_deref()).await {
                         continue;
                     }
+                    // Если refresh не удался — возможно устарел client_id (или сама сессия)
+                    force_cid = true;
+                    continue;
                 }
-                force_cid = true;
-                continue;
+                if !self.is_logged() {
+                    force_cid = true;
+                    continue;
+                }
+                anyhow::bail!("SoundCloud: сессия устарела — войдите заново");
             }
             if attempt < 2 && code == 403 {
                 force_cid = true;
@@ -281,7 +339,7 @@ impl SoundCloudService {
             }
             anyhow::bail!("SoundCloud HTTP {code}");
         }
-        anyhow::bail!("SoundCloud request failed")
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SoundCloud request failed")))
     }
 
     async fn resolve_from_sources(
@@ -298,14 +356,14 @@ impl SoundCloudService {
         };
         let mut cands: Vec<AudioSource> = sources
             .iter()
-            .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
+            .filter(|s| s.url.as_deref().is_some_and(|u| !u.is_empty()))
             .filter(|s| allow_opus || s.ext != "opus")
             .cloned()
             .collect();
         if cands.is_empty() && !for_download {
             cands = sources
                 .iter()
-                .filter(|s| s.url.as_deref().map_or(false, |u| !u.is_empty()))
+                .filter(|s| s.url.as_deref().is_some_and(|u| !u.is_empty()))
                 .cloned()
                 .collect();
         }
@@ -360,14 +418,16 @@ impl SoundCloudService {
     }
 
     fn save_next_href(&self, ns: &str, page: usize, r: &Value) {
+        let mut map = self.next_hrefs.write();
         if page == 0 {
             let pref = format!("{ns}:");
-            self.next_hrefs.write().retain(|k, _| !k.starts_with(&pref));
+            map.retain(|k, _| !k.starts_with(&pref));
+        }
+        if map.len() > 64 {
+            map.clear();
         }
         if let Some(nh) = j_str(r, "next_href").filter(|s| !s.trim().is_empty()) {
-            self.next_hrefs
-                .write()
-                .insert(format!("{ns}:{}", page + 1), nh.to_string());
+            map.insert(format!("{ns}:{}", page + 1), nh.to_string());
         }
     }
 
@@ -449,10 +509,17 @@ impl SoundCloudService {
         } else {
             None
         };
-        let dur = j_i64(o, "duration")
-            .filter(|&d| d > 0)
-            .or_else(|| j_i64(o, "full_duration"))
-            .unwrap_or(0);
+        let dur = if snipped {
+            j_i64(o, "full_duration")
+                .filter(|&d| d > 0)
+                .or_else(|| j_i64(o, "duration").filter(|&d| d > 0))
+                .unwrap_or(0)
+        } else {
+            j_i64(o, "duration")
+                .filter(|&d| d > 0)
+                .or_else(|| j_i64(o, "full_duration"))
+                .unwrap_or(0)
+        };
         Some(Track {
             id: id.clone(),
             service_id: "sc".into(),
@@ -595,8 +662,6 @@ fn parse_transcoding(t: &Value, auth: Option<&str>) -> Option<AudioSource> {
         "m4a"
     } else if mime.contains("opus") || mime.contains("ogg") {
         "opus"
-    } else if mime.contains("audio/mpeg") {
-        "mp3"
     } else {
         "mp3"
     };
@@ -616,7 +681,10 @@ fn parse_transcoding(t: &Value, auth: Option<&str>) -> Option<AudioSource> {
         StreamContainer::Progressive
     };
     let full_url = match auth {
-        Some(a) => format!("{url}?track_authorization={a}"),
+        Some(a) => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}track_authorization={a}")
+        }
         None => url.to_string(),
     };
     let id = if is_abr_playlist {
@@ -822,7 +890,7 @@ impl MusicService for SoundCloudService {
                     small_cover_url: seed.small_cover_url,
                     big_cover_url: seed.big_cover_url,
                     service_url: seed.service_url,
-                    cursor: Some(seed.id),
+                    cursor: None,
                     track: None,
                 });
             }
@@ -985,9 +1053,15 @@ impl MusicService for SoundCloudService {
                             full
                         }
                     }
-                    "searchAlbums" | "searchPlaylists" => j_objs(r.get("collection"))
+                    "searchAlbums" => j_objs(r.get("collection"))
                         .into_iter()
                         .filter_map(|o| self.parse_playlist_node(o))
+                        .filter(|n| n.kind == NodeKind::Album)
+                        .collect(),
+                    "searchPlaylists" => j_objs(r.get("collection"))
+                        .into_iter()
+                        .filter_map(|o| self.parse_playlist_node(o))
+                        .filter(|n| n.kind == NodeKind::Playlist)
                         .collect(),
                     "searchArtists" => j_objs(r.get("collection"))
                         .into_iter()
@@ -1017,10 +1091,14 @@ impl MusicService for SoundCloudService {
                     }
                 }
                 if !missing.is_empty() {
-                    if let Ok(loaded) = self.get_tracks(&missing).await {
-                        for t in loaded {
-                            full.insert(t.id.clone(), t);
+                    match self.get_tracks(&missing).await {
+                        Ok(loaded) => {
+                            for t in loaded {
+                                full.insert(t.id.clone(), t);
+                            }
                         }
+                        Err(e) if full.is_empty() => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 return Ok(raw
@@ -1154,6 +1232,10 @@ impl MusicService for SoundCloudService {
                 h.insert(seed.clone());
                 h
             });
+            if seen.len() > 1000 {
+                seen.clear();
+                seen.insert(seed.clone());
+            }
             let next: Vec<Track> = tracks_raw
                 .into_iter()
                 .filter(|t| seen.insert(t.id.clone()))
@@ -1199,7 +1281,13 @@ impl MusicService for SoundCloudService {
     }
 
     fn can_handle_url(&self, url: &str) -> bool {
-        url.contains("soundcloud.com/")
+        url::Url::parse(url.trim()).ok().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some_and(|h| {
+                    let h = h.to_ascii_lowercase();
+                    h == "soundcloud.com" || h.ends_with(".soundcloud.com")
+                })
+        })
     }
 
     fn get_node_from_url(&self, url: &str) -> BoxFut<'_, anyhow::Result<NodeItem>> {
@@ -1296,12 +1384,16 @@ impl MusicService for SoundCloudService {
     fn set_like(&self, track: &Track, like: bool) -> BoxFut<'_, anyhow::Result<()>> {
         let tid = track.id.clone();
         Box::pin(async move {
+            if crate::core::NetStatus::manual_offline() {
+                anyhow::bail!("Включён офлайн-режим");
+            }
             let uid = self
                 .uid()
                 .ok_or_else(|| anyhow::anyhow!("Нужен вход в SoundCloud"))?;
             let url = format!("{API}/users/{uid}/track_likes/{tid}");
             let mut force_cid = false;
             let mut tried_refresh = false;
+            let mut last_err: Option<anyhow::Error> = None;
             for attempt in 0..3 {
                 let cid = self.client_id(force_cid).await?;
                 force_cid = false;
@@ -1315,10 +1407,24 @@ impl MusicService for SoundCloudService {
                 if let Some(ref t) = tok {
                     req = req.header("Authorization", format!("OAuth {t}"));
                 }
-                let resp = req.send().await?;
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e.into());
+                        if attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
                 let code = resp.status().as_u16();
                 if resp.status().is_success() {
                     return Ok(());
+                }
+                if attempt < 2 && (code == 429 || code >= 500) {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    continue;
                 }
                 if attempt < 2 && code == 401 {
                     if self.is_logged() && !tried_refresh {
@@ -1336,7 +1442,7 @@ impl MusicService for SoundCloudService {
                 }
                 anyhow::bail!("SoundCloud HTTP {code}");
             }
-            anyhow::bail!("SoundCloud request failed")
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SoundCloud request failed")))
         })
     }
 

@@ -41,8 +41,8 @@ const VOC_HI: usize = 19;
 
 static DB_LUT: Lazy<[f64; 256]> = Lazy::new(|| {
     let mut a = [0.0; 256];
-    for i in 0..256 {
-        a[i] = i as f64 / 255.0 * DB_RANGE;
+    for (i, slot) in a.iter_mut().enumerate() {
+        *slot = i as f64 / 255.0 * DB_RANGE;
     }
     a
 });
@@ -121,8 +121,8 @@ impl Feat {
             }
             let mut wide = 0usize;
             if mx > 10.0 {
-                for b in 0..SPEC_BANDS {
-                    if cur[b] > 10.0 && cur[b] > mx - 25.0 {
+                for &v in &cur {
+                    if v > 10.0 && v > mx - 25.0 {
                         wide += 1;
                     }
                 }
@@ -202,7 +202,7 @@ pub fn lyric_prior(bars: &[i64], lines: &[LyricTiming]) -> Vec<f64> {
         let mut bi = 0usize;
         let mut bd = i64::MAX;
         for (j, &b) in bars.iter().enumerate() {
-            let d = (b - ms).abs();
+            let d = b.saturating_sub(ms).saturating_abs();
             if d < bd {
                 bd = d;
                 bi = j;
@@ -366,8 +366,8 @@ pub fn detect(
             let jump = f.mean(&f.all, a0, a1) - before_all;
             let start = 0.35 + 0.65 * clip01((before_all - (p90_all - SILENCE_DB)) / 6.0);
             let mut min_bar = f64::MAX;
-            for j in i..(i + 4).min(nb - 1) {
-                min_bar = min_bar.min(bar_e[j]);
+            for &val in &bar_e[i..(i + 4).min(nb - 1)] {
+                min_bar = min_bar.min(val);
             }
             let sustain = 0.6 + 0.4 * clip01((min_bar - (p90_all - 9.0)) / 5.0);
             let rep = rep_at[i];
@@ -444,7 +444,7 @@ pub fn detect(
     peaks.sort_by(|&a, &b| sc[b].partial_cmp(&sc[a]).unwrap_or(std::cmp::Ordering::Equal));
     let mut accepted: Vec<usize> = Vec::new();
     for i in peaks {
-        if accepted.iter().all(|&j| (bars[i] - bars[j]).abs() >= MIN_GAP_MS) {
+        if accepted.iter().all(|&j| bars[i].saturating_sub(bars[j]).saturating_abs() >= MIN_GAP_MS) {
             accepted.push(i);
         }
     }

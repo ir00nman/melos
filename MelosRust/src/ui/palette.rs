@@ -72,10 +72,8 @@ impl PaletteState {
             self.cached_cmds = build_palette_cmds();
         }
 
-        let words: Vec<String> = self
-            .query
-            .trim()
-            .to_lowercase()
+        let fold = |s: &str| s.to_lowercase().replace('ё', "е");
+        let words: Vec<String> = fold(self.query.trim())
             .split_whitespace()
             .map(|s| s.to_string())
             .collect();
@@ -85,13 +83,14 @@ impl PaletteState {
             self.cached_cmds
                 .iter()
                 .filter(|c| {
-                    let hay = format!("{} {}", c.label, c.kind).to_lowercase();
+                    let hay = fold(&format!("{} {}", c.label, c.kind));
                     words.iter().all(|w| hay.contains(w))
                 })
                 .take(12)
                 .collect()
         };
 
+        let mut kb_moved = false;
         if shown.is_empty() {
             self.selected = 0;
         } else {
@@ -100,6 +99,7 @@ impl PaletteState {
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
                 self.selected = (self.selected + 1) % shown.len();
+                kb_moved = true;
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
                 self.selected = if self.selected == 0 {
@@ -107,10 +107,11 @@ impl PaletteState {
                 } else {
                     self.selected - 1
                 };
+                kb_moved = true;
             }
         }
 
-        let box_w = (win_rect.width() - 32.0).min(560.0).max(280.0);
+        let box_w = (win_rect.width() - 32.0).clamp(280.0, 560.0);
         let list_h = if shown.is_empty() {
             42.0
         } else {
@@ -241,6 +242,9 @@ impl PaletteState {
                                     FontId::new(FS_SM, FontFamily::Proportional),
                                     p.muted,
                                 );
+                            }
+                            if kb_moved && idx == self.selected {
+                                r_resp.scroll_to_me(Some(egui::Align::Center));
                             }
                             if r_resp.clicked() {
                                 run_idx = Some(idx);

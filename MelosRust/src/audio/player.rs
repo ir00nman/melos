@@ -90,6 +90,7 @@ pub struct RadioState {
     pub path: String,
     pub title: String,
     pub cursor: Option<String>,
+    pub radio_gen: u64,
 }
 
 struct PlayerInner {
@@ -123,6 +124,7 @@ pub struct Player {
     engine: Lazy<Arc<AudioEngine>>,
     inner: RwLock<PlayerInner>,
     play_gen: AtomicU64,
+    radio_gen_seq: AtomicU64,
     fading_gen: AtomicU64,
     xf_attempted_gen: AtomicU64,
     extending_radio: AtomicBool,
@@ -132,6 +134,8 @@ pub struct Player {
     last_end_handled: AtomicU64,
     fallback_tried_gen: AtomicU64,
     last_play_tick: parking_lot::Mutex<Option<std::time::Instant>>,
+    like_gens: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+    murglar_eq_cache: parking_lot::Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 struct ExtendingGuard;
@@ -158,7 +162,11 @@ impl Player {
         let eq_amps = SETTINGS
             .string("eq.amps")
             .and_then(|s| {
-                let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                let v: Vec<f32> = s
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<f32>().ok())
+                    .map(|x| if x.is_finite() { x.clamp(-20.0, 20.0) } else { 0.0 })
+                    .collect();
                 if v.len() == 10 {
                     let mut a = [0.0; 10];
                     a.copy_from_slice(&v);
@@ -168,10 +176,25 @@ impl Player {
                 }
             })
             .unwrap_or([0.0; 10]);
-        let eq_preamp = SETTINGS.f64("eq.preamp").map(|v| v as f32).unwrap_or(VLC_UNITY_PREAMP);
+        let eq_preamp = SETTINGS
+            .f64("eq.preamp")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-20.0, 20.0))
+            .unwrap_or(VLC_UNITY_PREAMP);
         let xf_on = SETTINGS.bool("xf.on").unwrap_or(false);
-        let xf_out_sec = SETTINGS.f64("xf.out").map(|v| v as f32).unwrap_or(4.0);
-        let xf_in_sec = SETTINGS.f64("xf.in").map(|v| v as f32).unwrap_or(4.0);
+        let xf_out_sec = SETTINGS
+            .f64("xf.out")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 15.0))
+            .unwrap_or(4.0);
+        let xf_in_sec = SETTINGS
+            .f64("xf.in")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 15.0))
+            .unwrap_or(4.0);
         let xf_no_same_album = SETTINGS.bool("xf.sameAlbum").unwrap_or(true);
 
         Self {
@@ -203,6 +226,7 @@ impl Player {
                 consec_errors: 0,
             }),
             play_gen: AtomicU64::new(0),
+            radio_gen_seq: AtomicU64::new(0),
             fading_gen: AtomicU64::new(0),
             xf_attempted_gen: AtomicU64::new(0),
             extending_radio: AtomicBool::new(false),
@@ -212,6 +236,8 @@ impl Player {
             last_end_handled: AtomicU64::new(0),
             fallback_tried_gen: AtomicU64::new(0),
             last_play_tick: parking_lot::Mutex::new(None),
+            like_gens: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            murglar_eq_cache: parking_lot::Mutex::new(None),
         }
     }
 
@@ -255,7 +281,14 @@ impl Player {
         };
         if errs >= 3 {
             toast_error(format!("Остановлено после 3 ошибок подряд ({msg})"));
+            Lazy::force(&self.engine);
             let mut g = self.inner.write();
+            if let Some(d) = g.deck.take() {
+                self.engine.remove_deck(&d);
+            }
+            if let Some(d) = g.xf_deck.take() {
+                self.engine.remove_deck(&d);
+            }
             g.consec_errors = 0;
             g.status_override = Some(DeckStatus::Error);
         } else {
@@ -271,6 +304,10 @@ impl Player {
     }
 
     pub fn start_background_watcher(&self) {
+        // Прогреваем AudioEngine в фоновом потоке, чтобы первый Play не блокировал UI и не держал inner.write()
+        RUNTIME.spawn_blocking(|| {
+            Lazy::force(&PLAYER.engine);
+        });
         RUNTIME.spawn(async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -342,7 +379,7 @@ impl Player {
             )
         };
 
-        if is_playing {
+        if is_playing && self.engine.is_output_connected() {
             let now = std::time::Instant::now();
             let dt_ms = {
                 let mut prev = self.last_play_tick.lock();
@@ -521,6 +558,15 @@ impl Player {
         if self.play_gen.load(Ordering::SeqCst) != start_gen {
             return;
         }
+        // Если пользователь поставил паузу пока резолвился следующий трек — не запускаем его самопроизвольно
+        {
+            let g = self.inner.read();
+            if g.status_override == Some(DeckStatus::Paused)
+                || g.deck.as_ref().is_some_and(|d| d.status() == DeckStatus::Paused)
+            {
+                return;
+            }
+        }
 
         let is_hls = src.container == crate::core::model::StreamContainer::Hls;
         let ua = src.user_agent.clone();
@@ -556,7 +602,7 @@ impl Player {
             if self.play_gen.load(Ordering::SeqCst) != start_gen || new_deck.is_errored() {
                 self.engine.remove_deck(&new_deck);
                 let mut g = self.inner.write();
-                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
                 }
                 drop(g);
@@ -578,7 +624,7 @@ impl Player {
             let failed_new = new_deck.is_errored() || new_deck.status() == DeckStatus::Opening;
             self.engine.remove_deck(&new_deck);
             let mut g = self.inner.write();
-            if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+            if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                 g.xf_deck = None;
             }
             drop(g);
@@ -597,7 +643,7 @@ impl Player {
             if self.play_gen.load(Ordering::SeqCst) != start_gen {
                 self.engine.remove_deck(&new_deck);
                 let mut g = self.inner.write();
-                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
                 }
                 return;
@@ -608,7 +654,7 @@ impl Player {
                     od.set_fade_gain(1.0);
                 }
                 let mut g = self.inner.write();
-                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
                 }
                 drop(g);
@@ -618,7 +664,7 @@ impl Player {
                 return;
             }
             // На паузе фейд ждёт, не убегая вперёд (проверяем обе деки)
-            if old_deck.as_ref().map_or(false, |d| d.status() == DeckStatus::Paused)
+            if old_deck.as_ref().is_some_and(|d| d.status() == DeckStatus::Paused)
                 || new_deck.status() == DeckStatus::Paused
             {
                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -652,7 +698,7 @@ impl Player {
                 if let Some(ref od) = g.deck {
                     od.set_fade_gain(1.0);
                 }
-                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
                 }
                 return;
@@ -668,7 +714,7 @@ impl Player {
                 .is_err()
             {
                 self.engine.remove_deck(&new_deck);
-                if g.xf_deck.as_ref().map_or(false, |d| Arc::ptr_eq(d, &new_deck)) {
+                if g.xf_deck.as_ref().is_some_and(|d| Arc::ptr_eq(d, &new_deck)) {
                     g.xf_deck = None;
                 }
                 return;
@@ -850,7 +896,7 @@ impl Player {
     pub fn eq_amps(&self) -> [f32; 10] { self.inner.read().eq_amps }
     pub fn eq_preamp(&self) -> f32 { self.inner.read().eq_preamp }
     pub fn set_eq_preamp(&self, v: f32) {
-        let v = v.clamp(-20.0, 20.0);
+        let v = if v.is_finite() { v.clamp(-20.0, 20.0) } else { VLC_UNITY_PREAMP };
         {
             let mut g = self.inner.write();
             g.eq_preamp = v;
@@ -860,9 +906,10 @@ impl Player {
     }
     pub fn set_eq_band(&self, band: usize, v: f32) {
         if band >= 10 { return; }
+        let safe = if v.is_finite() { v.clamp(-20.0, 20.0) } else { 0.0 };
         {
             let mut g = self.inner.write();
-            g.eq_amps[band] = v.clamp(-20.0, 20.0);
+            g.eq_amps[band] = safe;
             g.eq_preset = "custom".into();
         }
         self.save_and_apply_eq();
@@ -896,7 +943,15 @@ impl Player {
     }
 
     pub fn has_murglar_eq(&self) -> bool {
-        Self::murglar_prefs_path().is_some()
+        let mut cache = self.murglar_eq_cache.lock();
+        if let Some((at, val)) = *cache {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return val;
+            }
+        }
+        let val = Self::murglar_prefs_path().is_some();
+        *cache = Some((std::time::Instant::now(), val));
+        val
     }
 
     pub fn import_murglar_eq(&self) -> bool {
@@ -925,9 +980,9 @@ impl Player {
                 }
             }
         } else {
-            for i in 0..10 {
+            for (i, amp) in amps.iter_mut().enumerate() {
                 if let Some(f) = v.get(format!("equalizer_band_{i}")).and_then(|x| x.as_f64()) {
-                    amps[i] = (f as f32).clamp(-20.0, 20.0);
+                    *amp = (f as f32).clamp(-20.0, 20.0);
                     found_any = true;
                 }
             }
@@ -978,13 +1033,13 @@ impl Player {
     }
     pub fn xf_out_sec(&self) -> f32 { self.inner.read().xf_out_sec }
     pub fn set_xf_out_sec(&self, v: f32) {
-        let v = v.clamp(0.5, 15.0);
+        let v = if v.is_finite() { v.clamp(0.5, 15.0) } else { 4.0 };
         self.inner.write().xf_out_sec = v;
         SETTINGS.put_f64("xf.out", v as f64);
     }
     pub fn xf_in_sec(&self) -> f32 { self.inner.read().xf_in_sec }
     pub fn set_xf_in_sec(&self, v: f32) {
-        let v = v.clamp(0.5, 15.0);
+        let v = if v.is_finite() { v.clamp(0.5, 15.0) } else { 4.0 };
         self.inner.write().xf_in_sec = v;
         SETTINGS.put_f64("xf.in", v as f64);
     }
@@ -1001,12 +1056,16 @@ impl Player {
         if g.normalize {
             track
                 .and_then(|t| t.gain_db)
+                .filter(|db| db.is_finite())
                 .map(|db| {
-                    let mut f = 10f32.powf(db / 20.0);
-                    if let Some(pk) = track.and_then(|t| t.peak).filter(|&p| p > 0.0) {
+                    let mut f = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+                    if let Some(pk) = track
+                        .and_then(|t| t.peak)
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                    {
                         f = f.min(1.0 / pk);
                     }
-                    f.clamp(0.25, 2.0)
+                    if f.is_finite() { f.clamp(0.25, 2.0) } else { 1.0 }
                 })
                 .unwrap_or(1.0)
         } else {
@@ -1072,7 +1131,9 @@ impl Player {
     }
 
     pub fn play_radio(&self, node: &NodeItem) {
+        Lazy::force(&self.engine);
         let req_gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let rgen = self.radio_gen_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.want_play_after_extend.store(false, Ordering::SeqCst);
         let sid = node.service_id.clone();
         let path = node.path.clone();
@@ -1094,6 +1155,7 @@ impl Player {
                 path: path.clone(),
                 title: title.clone(),
                 cursor: cursor.clone(),
+                radio_gen: rgen,
             });
         }
         ANALYZER.flush();
@@ -1156,6 +1218,7 @@ impl Player {
                         path,
                         title: title.clone(),
                         cursor: cur_cursor,
+                        radio_gen: rgen,
                     });
                     g.queue = picked_tracks;
                     g.index = 0;
@@ -1177,16 +1240,8 @@ impl Player {
         let (radio, left) = {
             let g = self.inner.read();
             let left = if g.index >= 0 {
-                if g.shuffle && g.order.len() == g.queue.len() {
-                    let pos = g
-                        .order
-                        .iter()
-                        .position(|&i| i as isize == g.index)
-                        .unwrap_or(0);
-                    g.order.len().saturating_sub(pos + 1)
-                } else {
-                    g.queue.len().saturating_sub(g.index as usize + 1)
-                }
+                // В режиме волны shuffle не применяется — считаем остаток линейно
+                g.queue.len().saturating_sub(g.index as usize + 1)
             } else {
                 0
             };
@@ -1209,7 +1264,7 @@ impl Player {
                     let mut added = 0usize;
                     {
                         let mut g = PLAYER.inner.write();
-                        if g.radio.as_ref().map(|x| &x.path) != Some(&r.path) {
+                        if g.radio.as_ref().map(|x| x.radio_gen) != Some(r.radio_gen) {
                             break;
                         }
                         if let Some(rad) = g.radio.as_mut() {
@@ -1507,11 +1562,23 @@ impl Player {
     }
 
     pub fn seek(&self, ms: i64) {
-        let ms = ms.max(0);
         let mut g = self.inner.write();
-        g.saved_pos_ms = ms;
+        let d_len = g.deck.as_ref().map(|d| d.length_ms()).unwrap_or(0);
+        let t_len = if g.index >= 0 {
+            g.queue.get(g.index as usize).map(|t| t.duration_ms).unwrap_or(0)
+        } else {
+            0
+        };
+        let len = if d_len > 0 { d_len } else { t_len };
+        // На живых потоках без известной длительности не перематываем
+        if len <= 0 && g.deck.is_some() {
+            return;
+        }
+        self.cancel_crossfade_locked(&mut g);
+        let clamped = if len > 0 { ms.clamp(0, len) } else { ms.max(0) };
+        g.saved_pos_ms = clamped;
         if let Some(ref d) = g.deck {
-            d.seek(ms);
+            d.seek(clamped);
         }
     }
 
@@ -1560,7 +1627,7 @@ impl Player {
             let g = self.inner.read();
             if g.queue.is_empty() {
                 None
-            } else if g.shuffle && g.order.len() == g.queue.len() {
+            } else if g.radio.is_none() && g.shuffle && g.order.len() == g.queue.len() {
                 let pos = g.order.iter().position(|&i| i as isize == g.index).unwrap_or(0);
                 g.order[..pos]
                     .iter()
@@ -1596,7 +1663,7 @@ impl Player {
         }
         let n = g.queue.len();
         let cur = g.index.max(0) as usize;
-        let candidates: Vec<usize> = if g.shuffle && g.order.len() == n {
+        let candidates: Vec<usize> = if g.radio.is_none() && g.shuffle && g.order.len() == n {
             let pos = g.order.iter().position(|&i| i == cur).unwrap_or(0);
             let mut v: Vec<usize> = g.order[pos + 1..].to_vec();
             if g.repeat == RepeatMode::All {
@@ -1670,7 +1737,7 @@ impl Player {
                     cur_cursor = upd.cursor.clone();
                     {
                         let mut g = PLAYER.inner.write();
-                        if g.radio.as_ref().map(|x| &x.path) != Some(&r.path) {
+                        if g.radio.as_ref().map(|x| x.radio_gen) != Some(r.radio_gen) {
                             break;
                         }
                         if let Some(rad) = g.radio.as_mut() {
@@ -1738,6 +1805,7 @@ impl Player {
     }
 
     fn play_index(&self, idx: usize, start_ms: i64) {
+        Lazy::force(&self.engine);
         let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.want_play_after_extend.store(false, Ordering::SeqCst);
         let (track, eq) = {
@@ -1776,12 +1844,14 @@ impl Player {
                     };
                     let is_hls = src.container == crate::core::model::StreamContainer::Hls;
                     let ua = src.user_agent.clone();
+                    // Учитываем позицию, если пользователь успел перемотать пока трек открывался
+                    let effective_start = PLAYER.inner.read().saved_pos_ms.max(0);
                     let deck = PLAYER.engine.spawn_deck(
                         url.clone(),
                         src.ext,
                         is_hls,
                         ua.clone(),
-                        start_ms,
+                        effective_start,
                         gain,
                         1.0,
                         eq,
@@ -1820,46 +1890,36 @@ impl Player {
     }
 
     async fn resolve_track_url(track: &Track) -> anyhow::Result<crate::core::model::AudioSource> {
-        // Offline downloaded file takes instant zero-latency priority (with integrity check & online fallback)
-        if let Some(dl) = crate::download::DOWNLOAD_INDEX.get(&track.media_id) {
+        // Offline downloaded file takes instant zero-latency priority (with integrity check off Tokio worker)
+        let mid_chk = track.media_id.clone();
+        let verified_local = tokio::task::spawn_blocking(move || {
+            let dl = crate::download::DOWNLOAD_INDEX.get_verified(&mid_chk)?;
             let p = std::path::PathBuf::from(&dl.path);
-            if p.is_file() {
-                let ext = p
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("mp3")
-                    .to_lowercase();
-                let vlc_only_ext = matches!(
-                    ext.as_str(),
-                    "opus" | "wma" | "webm" | "mka" | "aiff" | "aif"
-                );
-                let p_chk = p.clone();
-                let ok = if PLAYER.engine.is_vlc() && vlc_only_ext {
-                    std::fs::metadata(&p_chk)
-                        .map(|m| m.len() >= 512)
-                        .unwrap_or(false)
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        crate::download::verify_audio_playable(&p_chk)
-                    })
-                    .await
-                    .unwrap_or(false)
-                };
-                if ok {
-                    if let Ok(u) = url::Url::from_file_path(&p) {
-                        let kbps = if ext == "flac" { 1411 } else { 320 };
-                        return Ok(crate::core::model::AudioSource::new(
-                            "downloaded",
-                            Some(u.to_string()),
-                            ext,
-                            kbps,
-                            crate::core::model::StreamContainer::Progressive,
-                        ));
-                    }
-                } else if track.service_id != "local" {
-                    // Битый локальный файл не должен ломать воспроизведение и «Мою волну» — убираем из индекса и стримим
-                    crate::download::DOWNLOAD_INDEX.remove(&track.media_id);
+            let ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("mp3")
+                .to_lowercase();
+            let ok = crate::download::verify_audio_playable(&p);
+            Some((p, ext, ok))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((p, ext, ok)) = verified_local {
+            if ok {
+                if let Ok(u) = url::Url::from_file_path(&p) {
+                    let kbps = if ext == "flac" { 1411 } else { 320 };
+                    return Ok(crate::core::model::AudioSource::new(
+                        "downloaded",
+                        Some(u.to_string()),
+                        ext,
+                        kbps,
+                        crate::core::model::StreamContainer::Progressive,
+                    ));
                 }
+            } else if track.service_id != "local" {
+                crate::download::DOWNLOAD_INDEX.remove(&track.media_id);
             }
         }
         if crate::core::NetStatus::manual_offline() && track.service_id != "local" {
@@ -1915,11 +1975,26 @@ impl Player {
                 if !target {
                     LIBRARY.favorites.remove(&track.media_id);
                 }
+                let lgen = {
+                    let mut map = self.like_gens.lock();
+                    let e = map.entry(track.media_id.clone()).or_insert(0);
+                    *e = e.wrapping_add(1);
+                    *e
+                };
                 RUNTIME.spawn(async move {
                     if let Err(e) = svc.set_like(&track, target).await {
-                        SERVICE_LIKES.mark(&track, was_service);
-                        if !target && was_fav {
-                            LIBRARY.favorites.add_first(track.to_snap());
+                        // Не откатываем, если пользователь уже успел кликнуть ещё раз по этому треку
+                        let is_latest = PLAYER
+                            .like_gens
+                            .lock()
+                            .get(&track.media_id)
+                            .copied()
+                            == Some(lgen);
+                        if is_latest {
+                            SERVICE_LIKES.mark(&track, was_service);
+                            if !target && was_fav {
+                                LIBRARY.favorites.add_first(track.to_snap());
+                            }
                         }
                         PLAYER.inner.write().like_failed_at = now_ms();
                         toast_error(format!("Лайк: {e}"));
@@ -2065,20 +2140,35 @@ impl Player {
             if let Some(svc) = SERVICES.by_id(&sid) {
                 // Для YouTube Music `like/dislike` атомарно заменяет лайк; для остальных сервисов сначала снимаем лайк.
                 if was_service_liked && sid != "ytm" {
-                    let _ = svc.set_like(&track, false).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        svc.set_like(&track, false),
+                    )
+                    .await;
                 }
-                if let Err(e) = svc.set_dislike(&track, on, played_ms).await {
-                    crate::core::log_error(&format!("set_dislike ({sid}): {e}"));
-                    if svc.is_logged() {
-                        toast_error(format!("Дизлайк ({}): {e}", svc.name()));
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    svc.set_dislike(&track, on, played_ms),
+                )
+                .await
+                {
+                    Ok(Err(e)) => {
+                        crate::core::log_error(&format!("set_dislike ({sid}): {e}"));
+                        if svc.is_logged() {
+                            toast_error(format!("Дизлайк ({}): {e}", svc.name()));
+                        }
                     }
+                    Err(_) => {
+                        crate::core::log_error(&format!("set_dislike ({sid}): timeout"));
+                    }
+                    Ok(Ok(())) => {}
                 }
             }
             // Подгружаем следующую порцию рекомендаций ПОСЛЕ того, как сервис получил сигнал дизлайка,
             // но только если пользователь не успел вручную включить другой трек.
             if need_radio_extend {
                 if dislike_wait_gen
-                    .map_or(true, |eg| PLAYER.play_gen.load(Ordering::SeqCst) == eg)
+                    .is_none_or(|eg| PLAYER.play_gen.load(Ordering::SeqCst) == eg)
                 {
                     PLAYER.extend_radio_and_play_next();
                 }

@@ -62,7 +62,7 @@ anyhow = "1"
 thiserror = "2"
 
 # Desktop integration
-rfd = "0.15"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 open = "5"
 arboard = "3"
 souvlaki = { version = "0.8", default-features = false, features = ["use_zbus"] }

@@ -64,6 +64,8 @@ impl Default for EqParams {
     }
 }
 
+const MAX_STREAM_MEM_BYTES: usize = 96 * 1024 * 1024;
+
 /// Progressive HTTP + Seekable Reader backed by a background download buffer so seeking works smoothly.
 struct StreamingBuffer {
     data: Arc<Mutex<Vec<u8>>>,
@@ -72,8 +74,16 @@ struct StreamingBuffer {
     allow_seek: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     total_len: Arc<AtomicU64>,
+    abort_handle: tokio::task::AbortHandle,
     defer_seek: bool,
     pos: u64,
+}
+
+impl Drop for StreamingBuffer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.abort_handle.abort();
+    }
 }
 
 impl StreamingBuffer {
@@ -101,7 +111,7 @@ impl StreamingBuffer {
         let tl2 = total_len.clone();
         let c2 = cancel.clone();
 
-        RUNTIME.spawn(async move {
+        let join = RUNTIME.spawn(async move {
             use futures_util::StreamExt;
             let mut resp_opt = None;
             for attempt in 0..2 {
@@ -144,20 +154,41 @@ impl StreamingBuffer {
                 return;
             };
             if let Some(len) = resp.content_length() {
+                if len as usize > MAX_STREAM_MEM_BYTES {
+                    *em2.lock() = Some("Поток слишком велик для встроенного буфера".to_string());
+                    fl2.store(true, Ordering::Release);
+                    dn2.store(true, Ordering::Release);
+                    return;
+                }
                 tl2.store(len, Ordering::Release);
             }
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            loop {
                 if c2.load(Ordering::Relaxed) {
                     *d2.lock() = Vec::new();
                     break;
                 }
-                match chunk {
-                    Ok(bytes) => {
-                        d2.lock().extend_from_slice(&bytes);
+                let next_chunk =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), stream.next()).await;
+                match next_chunk {
+                    Ok(Some(Ok(bytes))) => {
+                        let mut g = d2.lock();
+                        if g.len().saturating_add(bytes.len()) > MAX_STREAM_MEM_BYTES {
+                            *em2.lock() =
+                                Some("Превышен лимит буфера потока (96 МБ)".to_string());
+                            fl2.store(true, Ordering::Release);
+                            break;
+                        }
+                        g.extend_from_slice(&bytes);
                     }
-                    Err(e) => {
+                    Ok(Some(Err(e))) => {
                         *em2.lock() = Some(format!("Обрыв потока: {e}"));
+                        fl2.store(true, Ordering::Release);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        *em2.lock() = Some("Таймаут ожидания данных потока".to_string());
                         fl2.store(true, Ordering::Release);
                         break;
                     }
@@ -170,20 +201,24 @@ impl StreamingBuffer {
             tl2.store(final_len, Ordering::Release);
             dn2.store(true, Ordering::Release);
         });
+        let abort_handle = join.abort_handle();
 
         // Wait for initial header bytes (~16 KB or done) so symphonia probe succeeds immediately
         let start = now_ms();
         while !done.load(Ordering::Acquire) && data.lock().len() < 16384 {
             if cancel.load(Ordering::Relaxed) {
+                abort_handle.abort();
                 anyhow::bail!("cancelled");
             }
             if now_ms() - start > 15_000 {
                 cancel.store(true, Ordering::Release);
+                abort_handle.abort();
                 anyhow::bail!("Таймаут загрузки потока");
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         if failed.load(Ordering::Acquire) && data.lock().is_empty() {
+            abort_handle.abort();
             let reason = err_msg
                 .lock()
                 .clone()
@@ -197,6 +232,7 @@ impl StreamingBuffer {
             allow_seek,
             cancel,
             total_len,
+            abort_handle,
             defer_seek,
             pos: 0,
         })
@@ -220,8 +256,16 @@ impl StreamingBuffer {
         let tl2 = total_len.clone();
         let c2 = cancel.clone();
 
-        RUNTIME.spawn(async move {
-            if let Err(e) = download_hls_segments(&url, user_agent.as_deref(), &d2, &c2).await {
+        let join = RUNTIME.spawn(async move {
+            if let Err(e) = download_hls_segments(
+                &url,
+                user_agent.as_deref(),
+                &d2,
+                &c2,
+                Some(MAX_STREAM_MEM_BYTES),
+            )
+            .await
+            {
                 *em2.lock() = Some(e.to_string());
                 fl2.store(true, Ordering::Release);
             }
@@ -232,19 +276,23 @@ impl StreamingBuffer {
             tl2.store(len, Ordering::Release);
             dn2.store(true, Ordering::Release);
         });
+        let abort_handle = join.abort_handle();
 
         let start = now_ms();
         while !done.load(Ordering::Acquire) && data.lock().len() < 16384 {
             if cancel.load(Ordering::Relaxed) {
+                abort_handle.abort();
                 anyhow::bail!("cancelled");
             }
             if now_ms() - start > 15_000 {
                 cancel.store(true, Ordering::Release);
+                abort_handle.abort();
                 anyhow::bail!("Таймаут HLS-потока");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         if failed.load(Ordering::Acquire) && data.lock().is_empty() {
+            abort_handle.abort();
             let reason = err_msg
                 .lock()
                 .clone()
@@ -258,6 +306,7 @@ impl StreamingBuffer {
             allow_seek: Arc::new(AtomicBool::new(false)),
             cancel,
             total_len,
+            abort_handle,
             defer_seek: true,
             pos: 0,
         })
@@ -304,14 +353,17 @@ impl Seek for StreamingBuffer {
             if tl > 0 { tl } else { self.data.lock().len() as u64 }
         };
         let next = match pos {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
-            SeekFrom::End(d) => len as i64 + d,
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => len.checked_add_signed(d),
         };
-        if next < 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "neg seek"));
-        }
-        self.pos = next as u64;
+        let Some(target) = next else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek",
+            ));
+        };
+        self.pos = target;
         Ok(self.pos)
     }
 }
@@ -330,14 +382,24 @@ impl MediaSource for StreamingBuffer {
     }
 }
 
-/// Скачивает и распаковывает HLS (.m3u8) в буфер аудио (для скачивания и анализа треков).
+/// Скачивает и распаковывает HLS (.m3u8) в буфер аудио (для скачивания).
 pub async fn fetch_hls_audio(
     m3u8_url: &str,
     user_agent: Option<&str>,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<Vec<u8>> {
+    fetch_hls_audio_capped(m3u8_url, user_agent, cancel, None).await
+}
+
+/// Скачивает HLS (.m3u8) с опциональным лимитом размера (для фонового анализа треков).
+pub async fn fetch_hls_audio_capped(
+    m3u8_url: &str,
+    user_agent: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    max_bytes: Option<usize>,
+) -> anyhow::Result<Vec<u8>> {
     let buf = Arc::new(Mutex::new(Vec::with_capacity(256 * 1024)));
-    download_hls_segments(m3u8_url, user_agent, &buf, cancel).await?;
+    download_hls_segments(m3u8_url, user_agent, &buf, cancel, max_bytes).await?;
     let out = std::mem::take(&mut *buf.lock());
     Ok(out)
 }
@@ -376,8 +438,10 @@ async fn hls_get_retry(
             req = req.header("User-Agent", ua);
         }
         if let Some((off, len)) = range {
-            if len > 0 {
-                req = req.header("Range", format!("bytes={off}-{}", off + len - 1));
+            if let Some(end) = off.checked_add(len).and_then(|v| v.checked_sub(1)) {
+                if len > 0 {
+                    req = req.header("Range", format!("bytes={off}-{end}"));
+                }
             }
         }
         match req.send().await {
@@ -479,13 +543,11 @@ fn pick_hls_master_uri(playlist_text: &str) -> Option<String> {
         let mut i = 0;
         while i < lines.len() {
             if lines[i].starts_with("#EXT-X-STREAM-INF:") {
-                let bw = lines[i]
-                    .find("BANDWIDTH=")
-                    .and_then(|pos| {
-                        let s = &lines[i][pos + 10..];
-                        let end = s.find(',').unwrap_or(s.len());
-                        s[..end].trim().parse::<u64>().ok()
-                    })
+                let attrs = &lines[i]["#EXT-X-STREAM-INF:".len()..];
+                let bw = attrs
+                    .split(',')
+                    .find_map(|kv| kv.trim().strip_prefix("BANDWIDTH="))
+                    .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(0);
                 let audio_grp = hls_quoted_attr(lines[i], "AUDIO").map(str::to_string);
                 let mut j = i + 1;
@@ -534,6 +596,7 @@ async fn download_hls_segments(
     user_agent: Option<&str>,
     out: &Arc<Mutex<Vec<u8>>>,
     cancel: &Arc<AtomicBool>,
+    max_bytes: Option<usize>,
 ) -> anyhow::Result<()> {
     let base = url::Url::parse(m3u8_url)?;
     let resp = hls_get_retry(m3u8_url, user_agent, None, "HLS playlist").await?;
@@ -589,6 +652,8 @@ async fn download_hls_segments(
             if line.contains("METHOD=NONE") {
                 key_bytes = None;
                 explicit_iv = None;
+            } else if line.contains("METHOD=SAMPLE-AES") {
+                anyhow::bail!("HLS SAMPLE-AES DRM не поддерживается встроенным декодером");
             } else if line.contains("METHOD=AES-128") {
                 if let Some(uri) = hls_quoted_attr(line, "URI") {
                     let key_url = base_url.join(uri)?;
@@ -630,7 +695,13 @@ async fn download_hls_segments(
             };
             seg_idx += 1;
             if !audio.is_empty() {
-                out.lock().extend_from_slice(&audio);
+                let mut g = out.lock();
+                if let Some(lim) = max_bytes {
+                    if g.len().saturating_add(audio.len()) > lim {
+                        anyhow::bail!("HLS превысил лимит буфера");
+                    }
+                }
+                g.extend_from_slice(&audio);
             }
         }
     }
@@ -711,6 +782,7 @@ pub struct AudioOutputDevice {
 struct DeckShared {
     status: Mutex<DeckStatus>,
     clock_seq: AtomicU64,
+    vlc_clock_seq: AtomicU64,
     vlc_time_ms: AtomicI64,
     vlc_time_at_us: AtomicI64,
     seek_base_ms: AtomicI64,
@@ -723,7 +795,8 @@ struct DeckShared {
     paused: AtomicBool,
     cancel: Arc<AtomicBool>,
     seek_req_ms: AtomicI64, // -1 = none
-    flush_rb: AtomicBool,
+    flush_req: AtomicU64,
+    flush_ack: AtomicU64,
     replay_gain_bits: AtomicU32, // linear replaygain 0.25..2.0 (до Limiter в Symphonia)
     fade_gain_bits: AtomicU32,   // linear crossfade 0.0..1.0 (в cpal callback)
     smooth_gain_bits: AtomicU32, // callback-only smoothed fade gain
@@ -742,6 +815,7 @@ impl DeckShared {
         Arc::new(Self {
             status: Mutex::new(DeckStatus::Idle),
             clock_seq: AtomicU64::new(0),
+            vlc_clock_seq: AtomicU64::new(0),
             vlc_time_ms: AtomicI64::new(-1),
             vlc_time_at_us: AtomicI64::new(0),
             seek_base_ms: AtomicI64::new(start_ms.max(0)),
@@ -754,7 +828,8 @@ impl DeckShared {
             paused: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
             seek_req_ms: AtomicI64::new(-1),
-            flush_rb: AtomicBool::new(false),
+            flush_req: AtomicU64::new(0),
+            flush_ack: AtomicU64::new(0),
             replay_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             fade_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             smooth_gain_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -770,32 +845,99 @@ impl DeckShared {
     }
 
     #[inline]
+    fn seqlock_try_enter(seq: &AtomicU64) -> bool {
+        let mut s = seq.load(Ordering::Relaxed);
+        loop {
+            if s & 1 != 0 {
+                return false;
+            }
+            match seq.compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(cur) => s = cur,
+            }
+        }
+    }
+
+    #[inline]
+    fn seqlock_enter(seq: &AtomicU64) {
+        while !Self::seqlock_try_enter(seq) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Атомарно обновляет `(vlc_time_ms, vlc_time_at_us)` через seqlock без разрыва пары.
+    #[inline]
+    pub(super) fn set_vlc_time(&self, time_ms: i64, at_us: i64) {
+        Self::seqlock_enter(&self.vlc_clock_seq);
+        self.vlc_time_ms.store(time_ms, Ordering::Relaxed);
+        self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn touch_vlc_time_at(&self, at_us: i64) {
+        Self::seqlock_enter(&self.vlc_clock_seq);
+        self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn read_vlc_time(&self) -> (i64, i64) {
+        for _ in 0..8 {
+            let s1 = self.vlc_clock_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let t = self.vlc_time_ms.load(Ordering::Relaxed);
+            let at = self.vlc_time_at_us.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.vlc_clock_seq.load(Ordering::Relaxed) == s1 {
+                return (t, at);
+            }
+        }
+        (
+            self.vlc_time_ms.load(Ordering::Relaxed),
+            self.vlc_time_at_us.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Wait-free в RT-колбэке: если другой поток прямо сейчас сбрасывает часы, пропускаем запись этого тика.
+    #[inline]
     fn clock_commit(&self, buf_start_us: i64, cb_us: i64, hw_lat_us: i64) {
-        self.clock_seq.fetch_add(1, Ordering::Release);
+        if !Self::seqlock_try_enter(&self.clock_seq) {
+            return;
+        }
         self.buf_start_us.store(buf_start_us, Ordering::Relaxed);
         self.last_cb_us.store(cb_us, Ordering::Relaxed);
         self.hw_lat_us.store(hw_lat_us, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         self.clock_seq.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
     fn clock_resume(&self, now_us: i64) {
-        self.clock_seq.fetch_add(1, Ordering::Release);
+        Self::seqlock_enter(&self.clock_seq);
         if self.last_cb_us.load(Ordering::Relaxed) > 0 {
-            self.buf_start_us.store(self.pushed_us.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.buf_start_us
+                .store(self.pushed_us.load(Ordering::Relaxed), Ordering::Relaxed);
             self.last_cb_us.store(now_us, Ordering::Relaxed);
         }
+        std::sync::atomic::fence(Ordering::Release);
         self.clock_seq.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
     fn clock_reset(&self, base_ms: i64, _cb_ms: i64) {
-        self.clock_seq.fetch_add(1, Ordering::Release);
+        Self::seqlock_enter(&self.clock_seq);
         self.seek_base_ms.store(base_ms, Ordering::Relaxed);
         self.buf_start_us.store(0, Ordering::Relaxed);
         self.last_cb_us.store(0, Ordering::Relaxed);
         self.hw_lat_us.store(0, Ordering::Relaxed);
         self.pushed_us.store(0, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         self.clock_seq.fetch_add(1, Ordering::Release);
     }
 
@@ -842,22 +984,27 @@ impl DeckShared {
     }
 
     fn set_replay_gain(&self, g: f32) {
-        self.replay_gain_bits
-            .store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        let safe = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
+        self.replay_gain_bits.store(safe.to_bits(), Ordering::Relaxed);
     }
     fn replay_gain(&self) -> f32 {
         f32::from_bits(self.replay_gain_bits.load(Ordering::Relaxed))
     }
     fn set_fade_gain(&self, g: f32) {
-        self.fade_gain_bits
-            .store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        let safe = if g.is_finite() { g.clamp(0.0, 1.0) } else { 1.0 };
+        self.fade_gain_bits.store(safe.to_bits(), Ordering::Relaxed);
     }
     fn fade_gain(&self) -> f32 {
         f32::from_bits(self.fade_gain_bits.load(Ordering::Relaxed))
     }
     fn set_initial_gains(&self, rg: f32, fade: f32) {
         self.set_replay_gain(rg);
-        let bits = fade.clamp(0.0, 1.0).to_bits();
+        let safe_fade = if fade.is_finite() {
+            fade.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let bits = safe_fade.to_bits();
         self.fade_gain_bits.store(bits, Ordering::Relaxed);
         self.smooth_gain_bits.store(bits, Ordering::Relaxed);
     }
@@ -879,18 +1026,15 @@ impl DeckHandle {
         self.audible_time_ms()
     }
     pub fn audible_time_ms(&self) -> i64 {
-        let vlc_time = self.shared.vlc_time_ms.load(Ordering::Relaxed);
+        let (vlc_time, at_us) = self.shared.read_vlc_time();
         if vlc_time >= 0 {
             let playing = !self.shared.paused.load(Ordering::Relaxed)
                 && self.status() == DeckStatus::Playing;
-            if playing {
-                let at_us = self.shared.vlc_time_at_us.load(Ordering::Relaxed);
-                if at_us > 0 {
-                    let delta_us = (mono_us() - at_us).clamp(0, 350_000);
-                    let interp = vlc_time + (delta_us + 500) / 1000;
-                    let len = self.shared.length_ms.load(Ordering::Relaxed);
-                    return if len > 0 { interp.min(len) } else { interp };
-                }
+            if playing && at_us > 0 {
+                let delta_us = (mono_us() - at_us).clamp(0, 350_000);
+                let interp = vlc_time + (delta_us + 500) / 1000;
+                let len = self.shared.length_ms.load(Ordering::Relaxed);
+                return if len > 0 { interp.min(len) } else { interp };
             }
             return vlc_time;
         }
@@ -917,7 +1061,7 @@ impl DeckHandle {
                 *st = DeckStatus::Playing;
                 let now_u = mono_us();
                 self.shared.clock_resume(now_u);
-                self.shared.vlc_time_at_us.store(now_u, Ordering::Relaxed);
+                self.shared.touch_vlc_time_at(now_u);
             }
             drop(st);
             self.shared.paused.store(false, Ordering::Release);
@@ -964,6 +1108,9 @@ pub struct AudioEngine {
     out_rate: Arc<AtomicU32>,
     active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>>,
     deck_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    cpal_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
+    cpal_connected: Arc<AtomicBool>,
     selected_device: Arc<Mutex<Option<String>>>,
     device_epoch: Arc<AtomicU64>,
 }
@@ -976,8 +1123,9 @@ fn build_cpal_stream(
     stream_lost: Arc<AtomicBool>,
     silent: bool,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
-    let rate = base_cfg.sample_rate().0;
-    let channels = base_cfg.channels() as usize;
+    once_cell::sync::Lazy::force(&MONO_EPOCH);
+    let rate = base_cfg.sample_rate().0.max(8000);
+    let channels = (base_cfg.channels() as usize).max(1);
     let sample_fmt = base_cfg.sample_format();
     let config = cpal::StreamConfig {
         channels: base_cfg.channels(),
@@ -985,30 +1133,33 @@ fn build_cpal_stream(
         buffer_size,
     };
     let mut tap_prod = ANALYZER.attach_tap();
-    let mut tap_mono: Vec<f32> = Vec::with_capacity(2048);
+    // Фиксированный стек/замыкание без аллокаций в real-time аудиопотоке
+    let mut tap_mono = [0.0f32; 2048];
     let mix_frames = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
         out.fill(0.0);
-        let frames = out.len() / channels.max(1);
+        let frames = out.len() / channels;
         let cb_now = now_ms();
         let cb_us = mono_us();
         let ts = info.timestamp();
-        let fallback_us = (frames as i64 * 1_000_000) / rate.max(8000) as i64;
+        let fallback_us = (frames as i64 * 1_000_000) / rate as i64;
         let hw_lat_us = ts
             .playback
             .duration_since(&ts.callback)
             .map(|d| d.as_micros() as i64)
             .filter(|&u| u > 0 && u < 500_000)
             .unwrap_or(fallback_us);
-        let _ = ANALYZER.take_tap_flush();
-        tap_mono.clear();
+        let mut tap_len = 0usize;
+        let mut total_tapped = 0usize;
         if let Some(decks) = decks_cb.try_lock() {
             for d in decks.iter() {
                 if d.shared.cancel.load(Ordering::Relaxed) {
                     continue;
                 }
                 if let Some(mut cons) = d.consumer.try_lock() {
-                    if d.shared.flush_rb.swap(false, Ordering::AcqRel) {
+                    let req = d.shared.flush_req.load(Ordering::Acquire);
+                    if d.shared.flush_ack.load(Ordering::Relaxed) != req {
                         while cons.try_pop().is_some() {}
+                        d.shared.flush_ack.store(req, Ordering::Release);
                     }
                     if d.shared.paused.load(Ordering::Acquire) {
                         if !silent {
@@ -1023,7 +1174,7 @@ fn build_cpal_stream(
                                     if channels >= 2 {
                                         out[f * channels] += ll * cur_gain;
                                         out[f * channels + 1] += lr * cur_gain;
-                                    } else if channels == 1 {
+                                    } else {
                                         out[f] += (ll + lr) * 0.5 * cur_gain;
                                     }
                                 }
@@ -1032,7 +1183,6 @@ fn build_cpal_stream(
                                 d.shared.last_l_bits.store(ll.to_bits(), Ordering::Relaxed);
                                 d.shared.last_r_bits.store(lr.to_bits(), Ordering::Relaxed);
                             }
-                            // После затухания на паузе обнуляем smooth_gain для плавного входа без щелчка при снятии с паузы
                             if ll == 0.0 && lr == 0.0 {
                                 d.shared.smooth_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                             } else {
@@ -1057,7 +1207,6 @@ fn build_cpal_stream(
                             last_r = r;
                             (l, r, true)
                         } else {
-                            // Гладкое затухание при редком опустошении буфера вместо щелчка в 0.0
                             last_l *= 0.96;
                             last_r *= 0.96;
                             if last_l.abs() < 1e-6 { last_l = 0.0; }
@@ -1065,13 +1214,19 @@ fn build_cpal_stream(
                             (last_l, last_r, false)
                         };
                         if feed && got_sample {
-                            tap_mono.push((l + r) * 0.5);
+                            tap_mono[tap_len] = (l + r) * 0.5;
+                            tap_len += 1;
+                            total_tapped += 1;
+                            if tap_len == tap_mono.len() {
+                                let _ = tap_prod.push_slice(&tap_mono[..tap_len]);
+                                tap_len = 0;
+                            }
                         }
                         if !silent {
                             if channels >= 2 {
                                 out[f * channels] += l * cur_gain;
                                 out[f * channels + 1] += r * cur_gain;
-                            } else if channels == 1 {
+                            } else {
                                 out[f] += (l + r) * 0.5 * cur_gain;
                             }
                         }
@@ -1088,10 +1243,12 @@ fn build_cpal_stream(
                 }
             }
         }
-        if !tap_mono.is_empty() {
-            let chunk_ms = (tap_mono.len() as i64 * 1000) / rate as i64;
+        if tap_len > 0 {
+            let _ = tap_prod.push_slice(&tap_mono[..tap_len]);
+        }
+        if total_tapped > 0 {
+            let chunk_ms = (total_tapped as i64 * 1000) / rate as i64;
             let hw_lat_ms = (hw_lat_us + 500) / 1000;
-            let _ = tap_prod.push_slice(&tap_mono);
             ANALYZER.notify_tap_play_end(cb_now + hw_lat_ms + chunk_ms);
         }
         for s in out.iter_mut() {
@@ -1105,11 +1262,12 @@ fn build_cpal_stream(
         }
     };
 
+    let chunk_samples = (2048 / channels).max(1) * channels;
     let err_flag_f32 = stream_lost.clone();
+    let err_flag_f64 = stream_lost.clone();
     let err_flag_i16 = stream_lost.clone();
     let err_flag_i32 = stream_lost.clone();
-    let err_flag_u16 = stream_lost.clone();
-    let err_flag_def = stream_lost;
+    let err_flag_u16 = stream_lost;
 
     match sample_fmt {
         cpal::SampleFormat::F32 => {
@@ -1121,16 +1279,36 @@ fn build_cpal_stream(
                 None,
             )
         }
+        cpal::SampleFormat::F64 => {
+            let mut m = mix_frames;
+            let mut scratch = [0.0f32; 2048];
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f64], info| {
+                    for chunk in data.chunks_mut(chunk_samples) {
+                        let s = &mut scratch[..chunk.len()];
+                        m(s, info);
+                        for (o, &v) in chunk.iter_mut().zip(s.iter()) {
+                            *o = v as f64;
+                        }
+                    }
+                },
+                move |_| err_flag_f64.store(true, Ordering::Release),
+                None,
+            )
+        }
         cpal::SampleFormat::I16 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::with_capacity(4096);
+            let mut scratch = [0.0f32; 2048];
             device.build_output_stream(
                 &config,
                 move |data: &mut [i16], info| {
-                    scratch.resize(data.len(), 0.0);
-                    m(&mut scratch, info);
-                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
-                        *o = (s * 32767.0).round() as i16;
+                    for chunk in data.chunks_mut(chunk_samples) {
+                        let s = &mut scratch[..chunk.len()];
+                        m(s, info);
+                        for (o, &v) in chunk.iter_mut().zip(s.iter()) {
+                            *o = (v * 32767.0).round() as i16;
+                        }
                     }
                 },
                 move |_| err_flag_i16.store(true, Ordering::Release),
@@ -1139,14 +1317,16 @@ fn build_cpal_stream(
         }
         cpal::SampleFormat::I32 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::with_capacity(4096);
+            let mut scratch = [0.0f32; 2048];
             device.build_output_stream(
                 &config,
                 move |data: &mut [i32], info| {
-                    scratch.resize(data.len(), 0.0);
-                    m(&mut scratch, info);
-                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
-                        *o = (s as f64 * 2_147_483_647.0).round() as i32;
+                    for chunk in data.chunks_mut(chunk_samples) {
+                        let s = &mut scratch[..chunk.len()];
+                        m(s, info);
+                        for (o, &v) in chunk.iter_mut().zip(s.iter()) {
+                            *o = (v as f64 * 2_147_483_647.0).round() as i32;
+                        }
                     }
                 },
                 move |_| err_flag_i32.store(true, Ordering::Release),
@@ -1155,29 +1335,23 @@ fn build_cpal_stream(
         }
         cpal::SampleFormat::U16 => {
             let mut m = mix_frames;
-            let mut scratch = Vec::<f32>::with_capacity(4096);
+            let mut scratch = [0.0f32; 2048];
             device.build_output_stream(
                 &config,
                 move |data: &mut [u16], info| {
-                    scratch.resize(data.len(), 0.0);
-                    m(&mut scratch, info);
-                    for (o, &s) in data.iter_mut().zip(scratch.iter()) {
-                        *o = ((s * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    for chunk in data.chunks_mut(chunk_samples) {
+                        let s = &mut scratch[..chunk.len()];
+                        m(s, info);
+                        for (o, &v) in chunk.iter_mut().zip(s.iter()) {
+                            *o = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                        }
                     }
                 },
                 move |_| err_flag_u16.store(true, Ordering::Release),
                 None,
             )
         }
-        _ => {
-            let mut m = mix_frames;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [f32], info| m(data, info),
-                move |_| err_flag_def.store(true, Ordering::Release),
-                None,
-            )
-        }
+        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
     }
 }
 
@@ -1280,6 +1454,7 @@ fn open_cpal_output(
 
 impl AudioEngine {
     pub fn new() -> Arc<Self> {
+        once_cell::sync::Lazy::force(&MONO_EPOCH);
         let active_decks: Arc<Mutex<Vec<Arc<DeckHandle>>>> = Arc::new(Mutex::new(Vec::new()));
         let out_rate = Arc::new(AtomicU32::new(44100));
         let silent = std::env::var("MELOS_SILENT").ok().as_deref() == Some("1");
@@ -1289,6 +1464,8 @@ impl AudioEngine {
             .filter(|s| !s.is_empty());
         let selected_device = Arc::new(Mutex::new(saved_dev));
         let device_epoch = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cpal_connected = Arc::new(AtomicBool::new(false));
         if vlc::available() {
             return Arc::new(Self {
                 use_vlc: true,
@@ -1296,6 +1473,9 @@ impl AudioEngine {
                 out_rate,
                 active_decks,
                 deck_threads: Mutex::new(Vec::new()),
+                cpal_thread: Mutex::new(None),
+                shutdown,
+                cpal_connected,
                 selected_device,
                 device_epoch,
             });
@@ -1307,14 +1487,16 @@ impl AudioEngine {
         let rate_cb = out_rate.clone();
         let sel_dev_cb = selected_device.clone();
         let dev_epoch_cb = device_epoch.clone();
+        let shutdown_cb = shutdown.clone();
+        let connected_cb = cpal_connected.clone();
 
-        std::thread::Builder::new()
+        let cpal_jh = match std::thread::Builder::new()
             .name("melos-cpal".into())
             .spawn(move || {
                 let mut init_tx = Some(tx);
                 let host = cpal::default_host();
 
-                loop {
+                while !shutdown_cb.load(Ordering::Acquire) {
                     let cur_epoch = dev_epoch_cb.load(Ordering::Acquire);
                     let pinned_name: Option<String> = sel_dev_cb
                         .lock()
@@ -1402,28 +1584,30 @@ impl AudioEngine {
                             rate_cb.store(rate, Ordering::Release);
                             ANALYZER.set_sample_rate(rate);
                             let playing = stream.play().is_ok();
+                            connected_cb.store(playing, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
                                 let _ = ch.send(playing.then_some(rate));
                             }
                             if playing {
                                 #[cfg(not(target_os = "windows"))]
                                 let opened_dev_name = _device.name().ok();
-                                #[cfg(not(target_os = "windows"))]
                                 let mut poll_ticks: u32 = 0;
-                                while !stream_lost.load(Ordering::Acquire) {
+                                while !stream_lost.load(Ordering::Acquire)
+                                    && !shutdown_cb.load(Ordering::Acquire)
+                                {
                                     if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
                                         break;
                                     }
                                     std::thread::sleep(std::time::Duration::from_millis(120));
-                                    if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch {
+                                    if dev_epoch_cb.load(Ordering::Acquire) != cur_epoch
+                                        || shutdown_cb.load(Ordering::Acquire)
+                                    {
                                         break;
                                     }
-                                    #[cfg(not(target_os = "windows"))]
-                                    {
-                                        poll_ticks = poll_ticks.wrapping_add(1);
+                                    poll_ticks = poll_ticks.wrapping_add(1);
+                                    if !poll_ticks.is_multiple_of(10) {
+                                        continue;
                                     }
-                                    // WASAPI can keep playing through the old endpoint (or stale format)
-                                    // after Windows switches to/from Bluetooth headphones or changes profile.
                                     #[cfg(target_os = "windows")]
                                     if pinned_name.is_none() {
                                         use cpal::platform::DeviceInner::Wasapi;
@@ -1433,8 +1617,6 @@ impl AudioEngine {
                                             (_device.as_inner(), default.as_ref().map(cpal::Device::as_inner)),
                                             (Wasapi(current), Some(Wasapi(next))) if next == current
                                         );
-                                        // Сравниваем текущий mix-формат устройства с тем, что был при открытии,
-                                        // а не с fallback-конфигом (иначе fallback на Bluetooth/surround перезапускался бы каждые 250 мс).
                                         let format_changed = match (
                                             _def_fmt,
                                             default
@@ -1449,9 +1631,8 @@ impl AudioEngine {
                                             break;
                                         }
                                     }
-                                    // На macOS / Linux переоткрываем поток при переключении системного устройства (например AirPods/USB-ЦАП)
                                     #[cfg(not(target_os = "windows"))]
-                                    if pinned_name.is_none() && poll_ticks % 10 == 0 {
+                                    if pinned_name.is_none() {
                                         let cur_def = host
                                             .default_output_device()
                                             .and_then(|d| d.name().ok());
@@ -1461,7 +1642,11 @@ impl AudioEngine {
                                     }
                                 }
                             }
+                            connected_cb.store(false, Ordering::Release);
                             drop(stream);
+                            if shutdown_cb.load(Ordering::Acquire) {
+                                break;
+                            }
                             let switched = dev_epoch_cb.load(Ordering::Acquire) != cur_epoch;
                             std::thread::sleep(std::time::Duration::from_millis(if switched {
                                 40
@@ -1470,26 +1655,47 @@ impl AudioEngine {
                             }));
                         }
                         None => {
+                            connected_cb.store(false, Ordering::Release);
                             if let Some(ch) = init_tx.take() {
                                 let _ = ch.send(None);
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            for _ in 0..6 {
+                                if shutdown_cb.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
                         }
                     }
                 }
-            })
-            .expect("cpal thread");
+                connected_cb.store(false, Ordering::Release);
+            }) {
+            Ok(jh) => Some(jh),
+            Err(e) => {
+                crate::core::log_error(&format!("Не удалось запустить аудиопоток cpal: {e}"));
+                None
+            }
+        };
 
-        let _ = rx.recv().ok().flatten();
+        if cpal_jh.is_some() {
+            let _ = rx.recv().ok().flatten();
+        }
         Arc::new(Self {
             use_vlc: false,
             silent,
             out_rate,
             active_decks,
             deck_threads: Mutex::new(Vec::new()),
+            cpal_thread: Mutex::new(cpal_jh),
+            shutdown,
+            cpal_connected,
             selected_device,
             device_epoch,
         })
+    }
+
+    pub fn is_output_connected(&self) -> bool {
+        self.use_vlc || self.cpal_connected.load(Ordering::Acquire)
     }
 
     pub fn output_devices(&self) -> Vec<AudioOutputDevice> {
@@ -1661,7 +1867,7 @@ impl AudioEngine {
             .name("melos-decode".into())
             .spawn(move || {
                 let res = if use_vlc {
-                    shared.vlc_time_ms.store(start_ms.max(0), Ordering::Relaxed);
+                    shared.set_vlc_time(start_ms.max(0), mono_us());
                     vlc::play(
                         &url,
                         start_ms,
@@ -1721,10 +1927,20 @@ impl AudioEngine {
     }
 
     pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
         self.stop_all_decks();
         let threads: Vec<_> = std::mem::take(&mut *self.deck_threads.lock());
-        let deadline = Instant::now() + std::time::Duration::from_millis(400);
+        let cpal_jh = self.cpal_thread.lock().take();
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
         for jh in threads {
+            while !jh.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if jh.is_finished() {
+                let _ = jh.join();
+            }
+        }
+        if let Some(jh) = cpal_jh {
             while !jh.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -1761,10 +1977,10 @@ impl AudioEngine {
         });
     }
 
-    /// Ставит на паузу или снимает с паузы все активные деки в микшере.
+    /// Ставит на паузу или снимает с паузы все активные деки в микшере (не держим active_decks во время ANALYZER.flush).
     pub fn set_all_paused(&self, paused: bool) {
-        let decks = self.active_decks.lock();
-        for d in decks.iter() {
+        let decks: Vec<Arc<DeckHandle>> = self.active_decks.lock().clone();
+        for d in decks {
             d.set_paused(paused);
         }
     }
@@ -1812,7 +2028,7 @@ impl StereoResampler {
             let row = &mut self.table[p * RESAMP_TAPS..(p + 1) * RESAMP_TAPS];
             let mut sum = 0.0f64;
             let mut wtmp = [0.0f64; RESAMP_TAPS];
-            for k in 0..RESAMP_TAPS {
+            for (k, wslot) in wtmp.iter_mut().enumerate() {
                 let dx = (k as f64 - (RESAMP_HALF_TAPS as f64 - 1.0)) - frac;
                 let sinc = if dx.abs() < 1e-8 {
                     cutoff
@@ -1825,7 +2041,7 @@ impl StereoResampler {
                     + 0.14128 * (4.0 * pi * u).cos()
                     - 0.01168 * (6.0 * pi * u).cos();
                 let w = sinc * win;
-                wtmp[k] = w;
+                *wslot = w;
                 sum += w;
             }
             let inv = if sum.abs() > 1e-9 { 1.0 / sum } else { 1.0 };
@@ -1845,10 +2061,13 @@ impl StereoResampler {
     ) {
         out.clear();
         let frames = interleaved.len() / chs.max(1);
-        if frames == 0 {
+        if frames == 0 || in_rate == 0 {
             return;
         }
         let step = in_rate as f64 / out_rate.max(1) as f64;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
         if in_rate == out_rate && self.fifo_l.is_empty() {
             out.reserve(frames * 2);
             if chs >= 2 {
@@ -1934,8 +2153,8 @@ fn run_decoder(
 ) -> anyhow::Result<()> {
     let use_hls = is_hls || url.contains(".m3u8");
     let allow_seek = Arc::new(AtomicBool::new(false));
-    let mut http_buf_handles: Option<(Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, Arc<AtomicBool>)> =
-        None;
+    type HttpBufHandles = (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, Arc<AtomicBool>);
+    let mut http_buf_handles: Option<HttpBufHandles> = None;
     let source: Box<dyn MediaSource> = if let Ok(u) = url::Url::parse(url) {
         if u.scheme() == "file" {
             let p = u.to_file_path().map_err(|_| anyhow::anyhow!("bad file path"))?;
@@ -1983,6 +2202,7 @@ fn run_decoder(
             if let Some((buf_data, buf_done, buf_failed)) = http_buf_handles.filter(|_| is_mp4) {
                 let wait_start = now_ms();
                 while !buf_done.load(Ordering::Acquire)
+                    && !buf_failed.load(Ordering::Acquire)
                     && !shared.cancel.load(Ordering::Relaxed)
                     && now_ms() - wait_start < 15_000
                 {
@@ -1991,21 +2211,22 @@ fn run_decoder(
                 if shared.cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let raw = std::mem::take(&mut *buf_data.lock());
-                if buf_done.load(Ordering::Acquire)
-                    && !buf_failed.load(Ordering::Acquire)
-                    && !raw.is_empty()
-                {
-                    let mss2 = MediaSourceStream::new(
-                        Box::new(std::io::Cursor::new(raw)),
-                        Default::default(),
-                    );
-                    symphonia::default::get_probe().format(
-                        &hint,
-                        mss2,
-                        &fmt_opts,
-                        &MetadataOptions::default(),
-                    )?
+                if buf_done.load(Ordering::Acquire) && !buf_failed.load(Ordering::Acquire) {
+                    let raw = std::mem::take(&mut *buf_data.lock());
+                    if !raw.is_empty() {
+                        let mss2 = MediaSourceStream::new(
+                            Box::new(std::io::Cursor::new(raw)),
+                            Default::default(),
+                        );
+                        symphonia::default::get_probe().format(
+                            &hint,
+                            mss2,
+                            &fmt_opts,
+                            &MetadataOptions::default(),
+                        )?
+                    } else {
+                        return Err(first_err.into());
+                    }
                 } else {
                     return Err(first_err.into());
                 }
@@ -2081,34 +2302,40 @@ fn run_decoder(
         if req_seek >= 0 {
             let secs = (req_seek / 1000) as u64;
             let frac = (req_seek % 1000) as f64 / 1000.0;
-            if format
-                .seek(
-                    SeekMode::Accurate,
-                    SeekTo::Time {
-                        time: Time::new(secs, frac),
-                        track_id: Some(track_id),
-                    },
-                )
-                .is_ok()
-            {
-                decoder.reset();
-                eq.reset();
-                limiter.reset();
-                resampler.reset();
-                shared.flush_rb.store(true, Ordering::Release);
-                // Дожидаемся сброса ring-buffer в cpal callback, чтобы не отбросить новые кадры после перемотки
-                let flush_start = now_ms();
-                while shared.flush_rb.load(Ordering::Acquire)
-                    && !shared.cancel.load(Ordering::Relaxed)
-                    && now_ms() - flush_start < 150
+            match format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(secs, frac),
+                    track_id: Some(track_id),
+                },
+            ) {
+                Ok(_) => {
+                    decoder.reset();
+                    eq.reset();
+                    limiter.reset();
+                    resampler.reset();
+                    let next_gen = shared.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
+                    // Ждём подтверждения сброса ring-buffer в cpal callback (до 40 мс)
+                    let flush_start = now_ms();
+                    while shared.flush_ack.load(Ordering::Acquire) != next_gen
+                        && !shared.cancel.load(Ordering::Relaxed)
+                        && now_ms() - flush_start < 40
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    shared.clock_reset(req_seek, now_ms());
+                    sync_base_on_next_pkt = true;
+                    if shared.feed_analyzer.load(Ordering::Relaxed) {
+                        ANALYZER.flush();
+                    }
+                }
+                Err(symphonia::core::errors::Error::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    // Перемотка за конец трека — корректно завершаем воспроизведение
+                    break;
                 }
-                shared.clock_reset(req_seek, now_ms());
-                sync_base_on_next_pkt = true;
-                if shared.feed_analyzer.load(Ordering::Relaxed) {
-                    ANALYZER.flush();
-                }
+                Err(_) => {}
             }
         }
 
@@ -2142,7 +2369,9 @@ fn run_decoder(
             sync_base_on_next_pkt = false;
             if let Some(tb) = time_base {
                 let ts = tb.calc_time(packet.ts());
-                let ms = (ts.seconds as i64) * 1000 + (ts.frac * 1000.0) as i64;
+                let ms = (ts.seconds as i64)
+                    .saturating_mul(1000)
+                    .saturating_add((ts.frac * 1000.0) as i64);
                 if ms >= 0 {
                     shared.clock_reset(ms, now_ms());
                 }
@@ -2163,7 +2392,7 @@ fn run_decoder(
         let chs = spec.channels.count().max(1);
         let in_rate = spec.rate;
         let frames = decoded.frames();
-        if frames == 0 {
+        if frames == 0 || in_rate == 0 {
             continue;
         }
         let needed_samples = frames * chs;
@@ -2212,6 +2441,9 @@ fn run_decoder(
         while pushed < resampled.len() {
             if shared.cancel.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if shared.seek_req_ms.load(Ordering::Acquire) >= 0 {
+                break;
             }
             let avail = prod.vacant_len() & !1;
             let rem = resampled.len() - pushed;

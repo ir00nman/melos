@@ -2,7 +2,7 @@ use crate::core::model::{
     build_media_id, parse_media_id, AudioSource, Lyrics, NamedPath, NodeItem, NodeKind,
     StreamContainer, Track,
 };
-use crate::core::{now_sec, JsonStore, HTTP, HTTP_STATELESS};
+use crate::core::{now_sec, JsonStore, HTTP_STATELESS};
 use crate::services::{
     j_bool, j_i64, j_objs, j_str, j_str_any, prefs_for, BoxFut, CredentialField,
     CredentialVariant, DeviceAuthPoll, DeviceAuthPrompt, LoginDescriptor, LoginStep, MusicService,
@@ -25,15 +25,8 @@ const DOWNLOAD_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
 const LYRICS_KEY: &str = "p93jhgh689SBReK6ghtw62";
 const FILE_INFO_KEY: &str = "kzqU4XhfCaY6B6JTHODeq5";
 const FILE_INFO_CLIENT: &str = "YandexMusicDesktopAppWindows/5.95.0";
-// Только кодеки, которые Symphonia декодирует нативно (без HE-AAC SBR/PS).
-// flac-mp4 на скачивании разворачивается без потерь в настоящий .flac;
-// для треков без lossless сервер отдаёт чистый mp3 320 / aac без обёртки aac-mp4.
-const FILE_INFO_CODECS: &[&str] = &[
-    "flac",
-    "flac-mp4",
-    "aac",
-    "mp3",
-];
+const FILE_INFO_CODECS: &[&str] = &["flac", "flac-mp4", "aac", "mp3"];
+const FILE_INFO_CODECS_VLC: &[&str] = &["flac", "flac-mp4", "aac-mp4", "aac", "mp3"];
 const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
 const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 
@@ -111,11 +104,14 @@ impl YandexService {
     }
 
     async fn api_get(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let tok = self.token();
         let url = format!("{API}{path}");
         let mut last_err = None;
         for attempt in 0..2 {
-            let res = HTTP
+            let res = HTTP_STATELESS
                 .get(&url)
                 .headers(self.req_headers(tok.as_deref()))
                 .query(params)
@@ -156,11 +152,14 @@ impl YandexService {
     }
 
     async fn api_post_form(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let tok = self.token();
         let url = format!("{API}{path}");
         let mut last_err = None;
         for attempt in 0..2 {
-            match HTTP
+            match HTTP_STATELESS
                 .post(&url)
                 .headers(self.req_headers(tok.as_deref()))
                 .form(params)
@@ -200,11 +199,14 @@ impl YandexService {
     }
 
     async fn api_post_json(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let tok = self.token();
         let url = format!("{API}{path}");
         let mut last_err = None;
         for attempt in 0..2 {
-            match HTTP
+            match HTTP_STATELESS
                 .post(&url)
                 .headers(self.req_headers(tok.as_deref()))
                 .json(body)
@@ -249,11 +251,14 @@ impl YandexService {
         query: &[(&str, &str)],
         body: &Value,
     ) -> anyhow::Result<()> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let tok = self.token();
         let url = format!("{API}{path}");
         let mut last_err = None;
         for attempt in 0..2 {
-            let mut req = HTTP
+            let mut req = HTTP_STATELESS
                 .post(&url)
                 .headers(self.req_headers(tok.as_deref()))
                 .json(body);
@@ -319,6 +324,10 @@ impl YandexService {
                 extra.insert("lyrics".into(), "sync".into());
             } else if j_bool(li, "hasAvailableTextLyrics") {
                 extra.insert("lyrics".into(), "text".into());
+            } else if li.get("hasAvailableSyncLyrics").is_some()
+                && li.get("hasAvailableTextLyrics").is_some()
+            {
+                extra.insert("lyrics".into(), "none".into());
             }
         }
         let (gain_db, peak) = if let Some(r128) = o.get("r128") {
@@ -510,11 +519,19 @@ impl YandexService {
         Ok(out)
     }
 
-    async fn file_info(&self, track: &Track) -> Option<AudioSource> {
+    async fn file_info(&self, track: &Track, allow_aac_mp4: bool) -> Option<AudioSource> {
+        if crate::core::NetStatus::manual_offline() {
+            return None;
+        }
         let tok = self.token()?;
         let ts = now_sec().to_string();
         let quality = "lossless";
-        let codecs_join: String = FILE_INFO_CODECS.join("");
+        let codecs = if allow_aac_mp4 {
+            FILE_INFO_CODECS_VLC
+        } else {
+            FILE_INFO_CODECS
+        };
+        let codecs_join: String = codecs.join("");
         let msg = format!("{ts}{}{quality}{codecs_join}raw", track.id);
         let mut mac = Hmac::<Sha256>::new_from_slice(FILE_INFO_KEY.as_bytes()).ok()?;
         mac.update(msg.as_bytes());
@@ -524,14 +541,14 @@ impl YandexService {
         let mut hdrs = self.req_headers(Some(&tok));
         hdrs.insert("X-Yandex-Music-Client", FILE_INFO_CLIENT.parse().unwrap());
 
-        let resp = HTTP
+        let resp = HTTP_STATELESS
             .get(format!("{API}/get-file-info"))
             .headers(hdrs)
             .query(&[
                 ("ts", ts.as_str()),
                 ("trackId", track.id.as_str()),
                 ("quality", quality),
-                ("codecs", &FILE_INFO_CODECS.join(",")),
+                ("codecs", &codecs.join(",")),
                 ("transports", "raw"),
                 ("sign", sign.as_str()),
             ])
@@ -581,17 +598,26 @@ impl YandexService {
             .api_get(&format!("/tracks/{}/download-info", track.id), &[])
             .await?;
         let all = j_objs(Some(&r));
+        if all.is_empty() {
+            anyhow::bail!("Яндекс: трек недоступен для воспроизведения");
+        }
         let non_preview: Vec<&Value> = all
             .iter()
             .copied()
             .filter(|o| !j_bool(o, "preview"))
             .collect();
-        if non_preview.is_empty() && self.is_logged() {
-            anyhow::bail!(
-                "Яндекс отдал только отрывок — проверьте подписку Плюс или войдите заново"
-            );
+        if non_preview.is_empty() {
+            if self.is_logged() {
+                anyhow::bail!(
+                    "Яндекс отдал только 30-секундный отрывок — проверьте подписку Плюс или войдите заново"
+                );
+            } else {
+                anyhow::bail!(
+                    "Нужен вход в Яндекс Музыку с подпиской Плюс — без входа доступны только 30-секундные отрывки"
+                );
+            }
         }
-        let pool = if non_preview.is_empty() { all } else { non_preview };
+        let pool = non_preview;
         let mp3s: Vec<&Value> = pool
             .iter()
             .copied()
@@ -849,7 +875,15 @@ impl YandexService {
                     }
                 }
                 Err(e) => {
-                    if e.to_string().contains("токен устарел") {
+                    let msg = e.to_string();
+                    if msg.contains("токен устарел") || msg.contains("офлайн-режим") {
+                        return Err(e);
+                    }
+                    // Падаем в legacy-ротор только при отказе нового session API (400/404/410)
+                    let is_not_supported = msg.contains("HTTP 400")
+                        || msg.contains("HTTP 404")
+                        || msg.contains("HTTP 410");
+                    if !is_not_supported {
                         return Err(e);
                     }
                 }
@@ -908,7 +942,10 @@ impl YandexService {
         if tok.is_empty() {
             anyhow::bail!("Пустой токен");
         }
-        let resp = HTTP
+        if reqwest::header::HeaderValue::from_str(&format!("OAuth {tok}")).is_err() {
+            anyhow::bail!("Токен содержит недопустимые символы");
+        }
+        let resp = HTTP_STATELESS
             .get(format!("{API}/account/status"))
             .headers(self.req_headers(Some(&tok)))
             .send()
@@ -928,6 +965,10 @@ impl YandexService {
             .or_else(|| j_str(acc, "login"))
             .unwrap_or("")
             .to_string();
+        self.wave_queues.write().clear();
+        self.wave_of_track.write().clear();
+        *self.active_wave.write() = None;
+        *self.liked_url.write() = None;
         self.prefs.put_str("auth.token", tok);
         self.prefs.put_str("auth.uid", uid);
         self.prefs.put_str("auth.name", name);
@@ -1037,7 +1078,16 @@ impl MusicService for YandexService {
                 ])
                 .send()
                 .await?;
-            let val: Value = resp.json().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                if status.is_server_error() || status.as_u16() == 429 {
+                    return Ok(DeviceAuthPoll::Pending {
+                        status: Some("Ожидаю ответа Яндекса…".into()),
+                    });
+                }
+                anyhow::bail!("Яндекс OAuth HTTP {}", status.as_u16());
+            };
             if let Some(tok) = j_str(&val, "access_token").filter(|s| !s.is_empty()) {
                 self.validate_and_save_token(tok).await?;
                 return Ok(DeviceAuthPoll::Success);
@@ -1217,16 +1267,27 @@ impl MusicService for YandexService {
                     return Ok(Vec::new());
                 }
                 let mut albums = Vec::new();
+                let mut last_err = None;
                 for chunk in ids.chunks(100) {
-                    if let Ok(al) = self
+                    match self
                         .api_get("/albums", &[("album-ids", chunk.join(","))])
                         .await
                     {
-                        albums.extend(
-                            j_objs(Some(&al))
-                                .into_iter()
-                                .filter_map(|o| self.parse_album(o)),
-                        );
+                        Ok(al) => {
+                            albums.extend(
+                                j_objs(Some(&al))
+                                    .into_iter()
+                                    .filter_map(|o| self.parse_album(o)),
+                            );
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                if albums.is_empty() {
+                    if let Some(e) = last_err {
+                        return Err(e);
                     }
                 }
                 return Ok(albums);
@@ -1313,7 +1374,8 @@ impl MusicService for YandexService {
                     .iter()
                     .filter_map(|o| o.get("track").and_then(|t| self.parse_track(t)))
                     .collect();
-                if full.len() * 10 >= items.len() * 9 {
+                let embedded_count = items.iter().filter(|o| o.get("track").is_some()).count();
+                if embedded_count == items.len() {
                     return Ok(full.into_iter().map(NodeItem::from_track).collect());
                 }
                 let ids: Vec<String> = items
@@ -1613,8 +1675,9 @@ impl MusicService for YandexService {
             } else {
                 crate::audio::player::PLAYER.quality().max_kbps()
             };
-            if max_kbps >= 1000 && self.has_plus() {
-                if let Some(src) = self.file_info(&track).await {
+            if max_kbps >= 1000 && self.is_logged() {
+                let allow_aac_mp4 = for_download || crate::audio::engine::vlc_available();
+                if let Some(src) = self.file_info(&track, allow_aac_mp4).await {
                     return Ok(src);
                 }
             }
@@ -1625,8 +1688,9 @@ impl MusicService for YandexService {
     fn resolve_fallback_source(&self, track: &Track) -> BoxFut<'_, anyhow::Result<Option<AudioSource>>> {
         let track = track.clone();
         Box::pin(async move {
-            // При ошибке lossless/flac-mp4 в VLC/Symphonia переключаемся на надёжный MP3
-            Ok(Some(self.mp3_download_url(&track, 320).await?))
+            // При ошибке lossless/flac-mp4 в VLC/Symphonia переключаемся на надёжный MP3 с учётом выбранного качества
+            let max_kbps = crate::audio::player::PLAYER.quality().max_kbps().min(320);
+            Ok(Some(self.mp3_download_url(&track, max_kbps).await?))
         })
     }
 
@@ -1634,6 +1698,7 @@ impl MusicService for YandexService {
         let track = track.clone();
         Box::pin(async move {
             let formats: &[bool] = match track.extra.get("lyrics").map(|s| s.as_str()) {
+                Some("none") => return Ok(None),
                 Some("sync") => &[true],
                 Some("text") => &[false],
                 _ => &[true, false],

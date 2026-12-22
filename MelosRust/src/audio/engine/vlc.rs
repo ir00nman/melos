@@ -38,7 +38,9 @@ macro_rules! vlc_api {
         impl Api {
             unsafe fn load(library: Library, core: Option<Library>) -> Result<Self> {
                 let get_version = library.get::<unsafe extern "C" fn() -> *const c_char>(b"libvlc_get_version")?;
-                let version_c = CStr::from_ptr(get_version());
+                let ver_ptr = get_version();
+                ensure!(!ver_ptr.is_null(), "libvlc_get_version вернул NULL");
+                let version_c = CStr::from_ptr(ver_ptr);
                 let version = version_c.to_string_lossy().into_owned();
                 ensure!(version.starts_with("3."), "Melos требует VLC 3 (найден {version})");
                 Ok(Self {
@@ -115,6 +117,7 @@ pub(super) enum VlcStatus {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ProbeResult {
     Ready(VlcRuntime),
     Unavailable(String),
@@ -517,7 +520,6 @@ fn instance_args(silent: bool) -> (Vec<*const c_char>, &'static str) {
         c"--no-stats".as_ptr(),
         c"--no-audio-time-stretch".as_ptr(),
         c"--quiet".as_ptr(),
-        c"--http-reconnect".as_ptr(),
         c"--network-caching=1500".as_ptr(),
     ];
     let aout_label = if silent {
@@ -586,12 +588,6 @@ fn probe_runtime() -> ProbeResult {
 
     let mut last_err = String::new();
     for path in candidates {
-        let had_plugin_env = std::env::var_os("VLC_PLUGIN_PATH").is_some();
-        if !had_plugin_env && path.is_absolute() {
-            if let Some(plugins) = plugins_dir_for(&path) {
-                std::env::set_var("VLC_PLUGIN_PATH", &plugins);
-            }
-        }
         match unsafe { load_api(&path) } {
             Ok(api) => match create_vlc_instance(&api, silent) {
                 Ok((handle, aout_label)) => {
@@ -604,17 +600,11 @@ fn probe_runtime() -> ProbeResult {
                 }
                 Err(e) => {
                     last_err = format!("Не удалось инициализировать VLC ({}): {e}", path.display());
-                    if !had_plugin_env {
-                        std::env::remove_var("VLC_PLUGIN_PATH");
-                    }
                 }
             },
             Err(e) => {
                 if path.is_absolute() || last_err.is_empty() {
                     last_err = format!("Не удалось загрузить {}: {e}", path.display());
-                }
-                if !had_plugin_env {
-                    std::env::remove_var("VLC_PLUGIN_PATH");
                 }
             }
         }
@@ -666,6 +656,17 @@ pub(crate) fn configure_vlc_plugins() {
         ] {
             if std::env::var_os(k).is_none() {
                 std::env::set_var(k, v);
+            }
+        }
+    }
+    // Выставляем VLC_PLUGIN_PATH строго однопоточно ДО любого dlopen и старта Tokio
+    if std::env::var_os("VLC_PLUGIN_PATH").is_none() {
+        for cand in library_paths() {
+            if cand.is_absolute() && cand.is_file() {
+                if let Some(plugins) = plugins_dir_for(&cand) {
+                    std::env::set_var("VLC_PLUGIN_PATH", &plugins);
+                    break;
+                }
             }
         }
     }
@@ -925,13 +926,7 @@ pub(super) fn list_devices() -> Vec<AudioOutputDevice> {
 
 fn apply_vlc_device_to_player(api: &Api, player: Handle, device_spec: Option<&str>, set_module: bool) {
     let Some(spec) = device_spec else {
-        if set_module {
-            // None = оставить автовыбор модуля VLC
-        } else {
-            unsafe {
-                (api.audio_output_device_set)(player, ptr::null(), ptr::null());
-            }
-        }
+        // None = системное устройство по умолчанию (смена на автовыбор выполняется мягким перезапуском деки)
         return;
     };
     let Some((module, dev_id)) = parse_device_id(spec) else {
@@ -1122,7 +1117,12 @@ impl Player<'_> {
                 // (`VLC_UNITY_PREAMP`). Значение `params.vlc_preamp` уже хранится в шкале VLC — передаём как есть!
                 (api.audio_equalizer_set_preamp)(eq, vlc_eq_preamp(params.vlc_preamp));
                 for (band, amp) in params.amps.into_iter().enumerate() {
-                    (api.audio_equalizer_set_amp_at_index)(eq, amp.clamp(-20.0, 20.0), band as c_uint);
+                    let safe_amp = if amp.is_finite() {
+                        amp.clamp(-20.0, 20.0)
+                    } else {
+                        0.0
+                    };
+                    (api.audio_equalizer_set_amp_at_index)(eq, safe_amp, band as c_uint);
                 }
                 (api.media_player_set_equalizer)(player, eq);
                 (api.audio_equalizer_release)(eq);
@@ -1197,12 +1197,12 @@ pub(super) fn play(
     let mut started = false;
     let mut ever_buffered = false;
     let opened_at = Instant::now();
+    let mut buffering_since: Option<Instant> = None;
     let mut last_vol_retry = opened_at;
-    let mut last_seek_at: Option<Instant> = None;
+    let mut last_seek_at: Option<(Instant, i64)> = None;
     let mut last_resume_at: Option<Instant> = None;
     let mut last_vlc_time: i64 = start_ms.max(0);
-    shared.vlc_time_ms.store(last_vlc_time, Ordering::Relaxed);
-    shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+    shared.set_vlc_time(last_vlc_time, mono_us());
 
     while !shared.cancel.load(Ordering::Acquire) {
         let state = unsafe { (api.media_player_get_state)(player) };
@@ -1236,14 +1236,21 @@ pub(super) fn play(
             }
             _ => DeckStatus::Opening,
         };
+        let pause_requested = shared.paused.load(Ordering::Acquire);
         if !started {
             let timeout_s = if ever_buffered { 25 } else { 18 };
             if opened_at.elapsed() > Duration::from_secs(timeout_s) {
                 bail!("Таймаут открытия потока VLC");
             }
+        } else if status == DeckStatus::Buffering && !pause_requested {
+            let since = *buffering_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(20) {
+                bail!("Зависла буферизация потока VLC");
+            }
+        } else {
+            buffering_since = None;
         }
-        let pause_requested = shared.paused.load(Ordering::Acquire);
-        if matches!(status, DeckStatus::Playing | DeckStatus::Paused) {
+        if matches!(status, DeckStatus::Playing | DeckStatus::Paused | DeckStatus::Buffering) {
             let next_vol = linear_gain_to_vlc_vol(shared.vlc_gain());
             unsafe {
                 let actual_vol = (api.audio_get_volume)(player);
@@ -1259,7 +1266,6 @@ pub(super) fn play(
                         vol_retries = 0;
                         vol_changed = true;
                     } else if !dev_confirmed_on_aout && actual_vol >= 0 {
-                        // После открытия aout повторно подтверждаем выбранное устройство (нужно для MMDevice/PulseAudio/CoreAudio)
                         apply_vlc_device_to_player(api, player, desired_dev.as_deref(), false);
                         dev_confirmed_on_aout = true;
                         vol_confirmed = false;
@@ -1271,9 +1277,6 @@ pub(super) fn play(
                     vol_confirmed = false;
                     vol_retries = 0;
                 }
-                // На Windows MMDevice/WASAPI audio_get_volume возвращает уровень микшера Windows:
-                // подтверждаем целевую громкость один раз при старте / смене gain / смене устройства,
-                // и после подтверждения не перетираем ручные изменения в системном микшере громкости.
                 if !vol_confirmed {
                     if next_vol > 0 && !unmuted_once {
                         let muted = (api.audio_get_mute)(player);
@@ -1283,11 +1286,9 @@ pub(super) fn play(
                             unmuted_once = true;
                         }
                     }
-                    if !vol_changed && actual_vol >= 0 && (actual_vol - next_vol).abs() <= 1 {
-                        vol = next_vol;
-                        vol_confirmed = true;
-                    } else if vol_retries >= 5 {
-                        // Не долбим драйвер вечно (например при ReplayGain > 100 на ограниченном aout)
+                    if (!vol_changed && actual_vol >= 0 && (actual_vol - next_vol).abs() <= 1)
+                        || vol_retries >= 5
+                    {
                         vol = next_vol;
                         vol_confirmed = true;
                     } else if !started
@@ -1309,18 +1310,18 @@ pub(super) fn play(
                     if !paused {
                         last_resume_at = Some(Instant::now());
                     }
-                    shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+                    shared.touch_vlc_time_at(mono_us());
                 }
                 let seek = shared.seek_req_ms.swap(-1, Ordering::AcqRel);
                 if seek >= 0 {
+                    let prev_time = last_vlc_time;
                     (api.media_player_set_time)(player, seek);
                     last_vlc_time = seek;
-                    last_seek_at = Some(Instant::now());
-                    shared.vlc_time_ms.store(seek, Ordering::Relaxed);
-                    shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+                    last_seek_at = Some((Instant::now(), prev_time));
+                    shared.set_vlc_time(seek, mono_us());
                 }
             }
-            if !started {
+            if !started && matches!(status, DeckStatus::Playing | DeckStatus::Paused) {
                 started = true;
                 shared.ever_played.store(true, Ordering::Release);
             }
@@ -1334,15 +1335,18 @@ pub(super) fn play(
         let time_ms = unsafe { (api.media_player_get_time)(player) };
         let length_ms = unsafe { (api.media_player_get_length)(player) };
         if time_ms >= 0 && time_ms != last_vlc_time {
-            // Защита от «отскока» ползунка: сразу после set_time libVLC ~100-300 мс ещё отдаёт старую позицию
-            let ignore_stale_seek = last_seek_at.is_some_and(|t| {
-                t.elapsed() < Duration::from_millis(350) && (time_ms - last_vlc_time).abs() > 1500
+            // Защита от «отскока» ползунка при короткой и длинной перемотке и при старте с start_ms > 0
+            let ignore_stale_seek = last_seek_at.is_some_and(|(t, prev)| {
+                t.elapsed() < Duration::from_millis(350)
+                    && (time_ms - prev).abs() < (time_ms - last_vlc_time).abs()
             });
-            if !ignore_stale_seek {
+            let ignore_startup_zero = start_ms > 500
+                && opened_at.elapsed() < Duration::from_millis(700)
+                && time_ms < start_ms / 2;
+            if !ignore_stale_seek && !ignore_startup_zero {
                 last_seek_at = None;
                 last_vlc_time = time_ms;
-                shared.vlc_time_ms.store(time_ms, Ordering::Relaxed);
-                shared.vlc_time_at_us.store(mono_us(), Ordering::Relaxed);
+                shared.set_vlc_time(time_ms, mono_us());
             }
         }
         if length_ms > 0 {

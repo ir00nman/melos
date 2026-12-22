@@ -157,7 +157,7 @@ impl TrackMap {
         let mut lo = 0usize;
         let mut hi = self.sections.len() - 1;
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             if self.sections[mid] <= ms {
                 lo = mid;
             } else {
@@ -191,7 +191,9 @@ impl TrackMap {
         let b = (lo..self.beats.len()).find(|&i| self.downbeat.get(i).copied().unwrap_or(false));
         match (a, b) {
             (Some(ia), Some(ib)) if ib > ia => self.beats[ib] - self.beats[ia],
-            _ if self.bpm > 0.0 => (240_000.0 / self.bpm) as i64,
+            _ if self.bpm.is_finite() && self.bpm > 0.0 => {
+                (240_000.0 / self.bpm.clamp(20.0, 300.0)) as i64
+            }
             _ => 2000,
         }
     }
@@ -266,7 +268,7 @@ impl TrackAnalysis {
         RUNTIME.spawn(async move {
             let is_stale = || ANALYSIS_GEN.load(Ordering::Acquire) != gen;
             let cache_path = PATHS.analysis_dir().join(format!("{}.v9.json", sha_hex(&id)));
-            if let Ok(text) = fs::read_to_string(&cache_path) {
+            if let Ok(text) = tokio::fs::read_to_string(&cache_path).await {
                 if let Ok(map) = serde_json::from_str::<TrackMap>(&text) {
                     if !is_stale() {
                         TRACK_ANALYSIS.publish(&id, map.hydrate());
@@ -306,8 +308,12 @@ impl TrackAnalysis {
                 }
                 return;
             }
-            // Fetch bytes (file, HLS, or HTTP streaming with cancellation)
-            let bytes = if is_hls || url.contains(".m3u8") {
+            enum AnalysisInput {
+                File(std::path::PathBuf),
+                Bytes(Vec<u8>),
+            }
+            // Fetch input (stream local files directly without reading 100 MB into RAM on Tokio workers)
+            let input: Option<AnalysisInput> = if is_hls || url.contains(".m3u8") {
                 if crate::core::NetStatus::is_offline() {
                     None
                 } else {
@@ -322,16 +328,25 @@ impl TrackAnalysis {
                             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                         }
                     });
-                    let out = crate::audio::engine::fetch_hls_audio(&url, ua.as_deref(), &cancel)
-                        .await
-                        .ok();
+                    let out = crate::audio::engine::fetch_hls_audio_capped(
+                        &url,
+                        ua.as_deref(),
+                        &cancel,
+                        Some(36 * 1024 * 1024),
+                    )
+                    .await
+                    .ok();
                     cancel.store(true, Ordering::Release);
                     watcher.abort();
-                    if is_stale() { None } else { out }
+                    if is_stale() {
+                        None
+                    } else {
+                        out.map(AnalysisInput::Bytes)
+                    }
                 }
             } else if let Ok(u) = url::Url::parse(&url) {
                 if u.scheme() == "file" {
-                    u.to_file_path().ok().and_then(|p| fs::read(p).ok())
+                    u.to_file_path().ok().map(AnalysisInput::File)
                 } else if crate::core::NetStatus::is_offline() {
                     None
                 } else {
@@ -362,7 +377,11 @@ impl TrackAnalysis {
                                         }
                                     }
                                 }
-                                if ok && !buf.is_empty() { Some(buf) } else { None }
+                                if ok && !buf.is_empty() {
+                                    Some(AnalysisInput::Bytes(buf))
+                                } else {
+                                    None
+                                }
                             }
                         }
                         _ => None,
@@ -371,7 +390,7 @@ impl TrackAnalysis {
             } else {
                 None
             };
-            let Some(bytes) = bytes else {
+            let Some(input) = input else {
                 if !is_stale() {
                     let mut pend = TRACK_ANALYSIS.pending_id.lock();
                     if pend.as_deref() == Some(id.as_str()) {
@@ -381,13 +400,15 @@ impl TrackAnalysis {
                 return;
             };
             if is_stale() {
-                drop(bytes);
+                drop(input);
                 return;
             }
             let id_clone = id.clone();
             let analyzed = tokio::task::spawn_blocking(move || {
-                // Передаём `bytes` по значению без клона и освобождаем ДО запуска FFT-анализа
-                let pcm = decode_mono_22k(bytes, &ext_hint, gen)?;
+                let pcm = match input {
+                    AnalysisInput::File(path) => decode_mono_22k_file(&path, &ext_hint, gen)?,
+                    AnalysisInput::Bytes(bytes) => decode_mono_22k(bytes, &ext_hint, gen)?,
+                };
                 if ANALYSIS_GEN.load(Ordering::Acquire) != gen {
                     return None;
                 }
@@ -402,7 +423,10 @@ impl TrackAnalysis {
                     TRACK_ANALYSIS.publish(&id_clone, map.clone());
                 }
                 if let Ok(s) = serde_json::to_string(&map) {
-                    let _ = atomic_write_text(&cache_path, &s);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = atomic_write_text(&cache_path, &s);
+                    })
+                    .await;
                 }
             } else if !is_stale() {
                 let mut pend = TRACK_ANALYSIS.pending_id.lock();
@@ -422,6 +446,37 @@ pub static TRACK_ANALYSIS: Lazy<TrackAnalysis> = Lazy::new(|| TrackAnalysis {
     lyrics_for: Mutex::new(None),
     pending_id: Mutex::new(None),
 });
+
+fn decode_mono_22k_file(path: &std::path::Path, ext_hint: &str, gen: u64) -> Option<Vec<f32>> {
+    let fmt_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let mut hint = Hint::new();
+    let ext = if !ext_hint.is_empty() && ext_hint != "m3u8" {
+        ext_hint.to_string()
+    } else {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    if !ext.is_empty() {
+        hint.with_extension(&ext);
+    }
+    let file = fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &fmt_opts, &MetadataOptions::default())
+        .or_else(|_| {
+            let f2 = fs::File::open(path)
+                .map_err(symphonia::core::errors::Error::IoError)?;
+            let mss2 = MediaSourceStream::new(Box::new(f2), Default::default());
+            symphonia::default::get_probe().format(&Hint::new(), mss2, &fmt_opts, &MetadataOptions::default())
+        })
+        .ok()?;
+    decode_probed_mono_22k(probed.format, gen)
+}
 
 fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>> {
     let fmt_opts = FormatOptions {
@@ -448,9 +503,9 @@ fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>>
             fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
                 let len = self.0.len() as i64;
                 let next = match pos {
-                    std::io::SeekFrom::Start(p) => p as i64,
-                    std::io::SeekFrom::Current(d) => self.1 as i64 + d,
-                    std::io::SeekFrom::End(d) => len + d,
+                    std::io::SeekFrom::Start(p) => i64::try_from(p).unwrap_or(i64::MAX),
+                    std::io::SeekFrom::Current(d) => (self.1 as i64).saturating_add(d),
+                    std::io::SeekFrom::End(d) => len.saturating_add(d),
                 };
                 if next < 0 {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "neg seek"));
@@ -472,7 +527,10 @@ fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>>
             })
             .ok()?
     };
-    let mut format = probed.format;
+    decode_probed_mono_22k(probed.format, gen)
+}
+
+fn decode_probed_mono_22k(mut format: Box<dyn symphonia::core::formats::FormatReader>, gen: u64) -> Option<Vec<f32>> {
     let track = format.default_track()?.clone();
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -480,12 +538,13 @@ fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>>
     let mut out = Vec::with_capacity(22050 * 90);
     let mut frac = 0.0f64;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    let max_samples = 22050 * 60 * 8; // cap 8 min
+    let mut sample_buf_spec: Option<symphonia::core::audio::SignalSpec> = None;
+    let max_samples = 22050 * 60 * 15; // cap 15 min
     let mut pkt_idx = 0u32;
 
     loop {
         pkt_idx = pkt_idx.wrapping_add(1);
-        if pkt_idx % 64 == 0 && ANALYSIS_GEN.load(Ordering::Acquire) != gen {
+        if pkt_idx.is_multiple_of(64) && ANALYSIS_GEN.load(Ordering::Acquire) != gen {
             return None;
         }
         let packet = match format.next_packet() {
@@ -506,8 +565,13 @@ fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>>
         }
         let step = (spec.rate.max(8000) as f64) / SR as f64;
         let need_samples = frames * chs;
-        if sample_buf.as_ref().map_or(true, |b| b.capacity() < need_samples) {
+        let recreate = sample_buf_spec != Some(spec)
+            || sample_buf
+                .as_ref()
+                .is_none_or(|b| b.capacity() < need_samples);
+        if recreate {
             sample_buf = Some(SampleBuffer::new(decoded.capacity().max(frames) as u64, spec));
+            sample_buf_spec = Some(spec);
         }
         let sb = sample_buf.as_mut().unwrap();
         sb.copy_interleaved_ref(decoded);
@@ -518,7 +582,10 @@ fn decode_mono_22k(bytes: Vec<u8>, ext_hint: &str, gen: u64) -> Option<Vec<f32>>
             let idx = pos as usize;
             let mut mono = 0.0f32;
             for c in 0..chs {
-                mono += samples[idx * chs + c];
+                let s = samples[idx * chs + c];
+                if s.is_finite() {
+                    mono += s;
+                }
             }
             out.push(mono / chs as f32);
             pos += step;
@@ -572,8 +639,8 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
 
     let frames = ((total - N) / HOP).max(1);
     let mut window = [0.0f32; N];
-    for i in 0..N {
-        window[i] = (0.5 - 0.5 * (2.0 * PI * i as f64 / (N - 1) as f64).cos()) as f32;
+    for (i, w) in window.iter_mut().enumerate() {
+        *w = (0.5 - 0.5 * (2.0 * PI * i as f64 / (N - 1) as f64).cos()) as f32;
     }
     let mut spec_lo = [1usize; SPEC_BANDS];
     let mut spec_hi = [2usize; SPEC_BANDS];
@@ -587,8 +654,8 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
     let mut sig_cnt = [1.0f32; SIG_N];
     for (i, &(a, b)) in SIG_RANGES.iter().enumerate() {
         sig_cnt[i] = (b - a).max(1) as f32;
-        for k in a..b.min(N / 2) {
-            sig_map[k] = i as isize;
+        for slot in &mut sig_map[a..b.min(N / 2)] {
+            *slot = i as isize;
         }
     }
 
@@ -721,9 +788,9 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
             let mut mx = 0.0f32;
             let mut sum = 0.0f32;
             let mut cnt = 0usize;
-            for l in min_lag..=max_lag {
-                mx = mx.max(a[l]);
-                sum += a[l];
+            for &val in &a[min_lag..=max_lag] {
+                mx = mx.max(val);
+                sum += val;
                 cnt += 1;
             }
             let mean = sum / cnt.max(1) as f32;
@@ -735,11 +802,11 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
         }
         let mut best_lag = min_lag;
         let mut best_score = -1.0f32;
-        for lag in min_lag..=max_lag {
+        for (lag, &val) in acf.iter().enumerate().take(max_lag + 1).skip(min_lag) {
             let bpm = 60_000.0 / (lag as f64 * HOP_MS);
             let x = (bpm / 120.0).ln() / 2.0f64.ln() / 0.9;
             let w = (-0.5 * x * x).exp() as f32;
-            let sc = acf[lag] * w;
+            let sc = val * w;
             if sc > best_score {
                 best_score = sc;
                 best_lag = lag;
@@ -825,8 +892,8 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
             n += 1;
         }
         if n > 0 {
-            for k in 0..SPEC_BANDS {
-                cur_v[k] /= n as f32;
+            for val in &mut cur_v {
+                *val /= n as f32;
             }
             if i > 0 {
                 change[i] = (0..SPEC_BANDS).map(|k| (cur_v[k] - prev_v[k]).abs()).sum();
@@ -863,10 +930,7 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
             let c = (i as f64 * step) as usize;
             let lo = c.saturating_sub(w_e);
             let hi = (c + w_e).min(frames - 1);
-            let mut s = 0.0f32;
-            for k in lo..=hi {
-                s += rms[k];
-            }
+            let s: f32 = rms[lo..=hi].iter().sum();
             s / (hi - lo + 1) as f32
         })
         .collect();
@@ -909,8 +973,8 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
             n += 1;
         }
         if n > 0 {
-            for k in 0..SPEC_BANDS {
-                v[k] /= n as f32;
+            for val in &mut v {
+                *val /= n as f32;
             }
         }
         v
@@ -999,6 +1063,7 @@ pub fn analyze_mono_22k(pcm: &[f32]) -> TrackMap {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_drum(
     env: &[f32],
     sig: &[f32],

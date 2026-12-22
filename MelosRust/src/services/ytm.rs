@@ -40,7 +40,7 @@ static PLAYLIST_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:music\.|www\.|m\.
 static BROWSE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"music\.youtube\.com/browse/([A-Za-z0-9_-]+)").unwrap());
 static CHANNEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:music\.|www\.|m\.)?youtube\.com/channel/(UC[A-Za-z0-9_-]+)").unwrap());
 static CURL_COOKIE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?i)(?:-H\s+['"]cookie:\s*|-b\s+['"]|"cookie"\s*:\s*")([^'"\r\n]+)"#).unwrap()
+    Regex::new(r#"(?i)(?:(?:-H\s+'cookie:\s*|-b\s+')([^'\r\n]+)'|(?:-H\s+"cookie:\s*|-b\s+"|"cookie"\s*:\s*")([^"\r\n]+)")"#).unwrap()
 });
 static CURL_AUTHUSER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"(?i)(?:x-goog-authuser['"]?\s*:\s*['"]?)(\d+)"#).unwrap()
@@ -50,6 +50,7 @@ pub struct YtmService {
     prefs: Arc<JsonStore>,
     continuations: RwLock<HashMap<String, String>>,
     radio_seen: RwLock<HashMap<String, HashSet<String>>>,
+    cookie_lock: parking_lot::Mutex<()>,
 }
 
 impl YtmService {
@@ -58,6 +59,21 @@ impl YtmService {
             prefs: prefs_for("ytm"),
             continuations: RwLock::new(HashMap::new()),
             radio_seen: RwLock::new(HashMap::new()),
+            cookie_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    fn save_continuation(&self, ns: &str, page: usize, tok: Option<String>) {
+        let mut map = self.continuations.write();
+        if page == 0 {
+            let pref = format!("{ns}:");
+            map.retain(|k, _| !k.starts_with(&pref));
+        }
+        if map.len() > 64 {
+            map.clear();
+        }
+        if let Some(nt) = tok {
+            map.insert(format!("{ns}:{}", page + 1), nt);
         }
     }
 
@@ -124,6 +140,9 @@ impl YtmService {
     }
 
     async fn post_api(&self, endpoint: &str, body: &Value, extra: &[(&str, &str)]) -> anyhow::Result<Value> {
+        if crate::core::NetStatus::manual_offline() {
+            anyhow::bail!("Включён офлайн-режим");
+        }
         let ver = web_client_version();
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..2 {
@@ -147,17 +166,27 @@ impl YtmService {
             }
             match req.json(body).send().await {
                 Ok(resp) => {
-                    // Сохраняем ротируемые PSIDTS-куки, чтобы сессия Google жила дольше
-                    if let Some(cur_cookie) = self.manual_cookie() {
-                        let set_cookies: Vec<String> = resp
-                            .headers()
-                            .get_all(reqwest::header::SET_COOKIE)
-                            .iter()
-                            .filter_map(|h| h.to_str().ok().map(str::to_string))
-                            .collect();
-                        if !set_cookies.is_empty() {
+                    // Атомарно сохраняем ротируемые PSIDTS/SAPISID-куки под cookie_lock
+                    let set_cookies: Vec<String> = resp
+                        .headers()
+                        .get_all(reqwest::header::SET_COOKIE)
+                        .iter()
+                        .filter_map(|h| h.to_str().ok().map(str::to_string))
+                        .collect();
+                    if !set_cookies.is_empty() {
+                        let _cg = self.cookie_lock.lock();
+                        if let Some(cur_cookie) = self.manual_cookie() {
                             let merged = merge_set_cookies(&cur_cookie, &set_cookies);
                             if merged != cur_cookie && !merged.is_empty() {
+                                if let Some(new_sap) = merged
+                                    .split(';')
+                                    .filter_map(|p| p.trim().split_once('='))
+                                    .find(|(k, _)| matches!(k.trim(), "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID"))
+                                    .map(|(_, v)| v.trim().to_string())
+                                    .filter(|v| !v.is_empty())
+                                {
+                                    self.prefs.put_str("auth.sapisid", new_sap);
+                                }
                                 self.prefs.put_str("auth.cookie", merged);
                             }
                         }
@@ -689,6 +718,9 @@ impl YtmService {
     }
 
     async fn resolve_direct_player(&self, video_id: &str, for_download: bool) -> Option<AudioSource> {
+        if crate::core::NetStatus::manual_offline() {
+            return None;
+        }
         let clients = [
             (
                 "IOS",
@@ -711,7 +743,7 @@ impl YtmService {
             crate::audio::player::PLAYER.quality().max_kbps()
         };
         let allow_opus = !for_download && crate::audio::engine::vlc_available();
-        let mut hls_fallback: Option<(String, &'static str)> = None;
+        let mut hls_fallbacks: Vec<(String, &'static str)> = Vec::new();
         for (name, ver, ua, cid, extra) in clients {
             let mut client = json!({
                 "clientName": name,
@@ -732,6 +764,7 @@ impl YtmService {
             });
             let Ok(resp) = HTTP_STATELESS
                 .post(MOBILE_PLAYER_API)
+                .timeout(std::time::Duration::from_secs(8))
                 .query(&[("prettyPrint", "false")])
                 .header("User-Agent", ua)
                 .header("X-Youtube-Client-Name", cid)
@@ -747,7 +780,7 @@ impl YtmService {
             }
             let Ok(val) = resp.json::<Value>().await else { continue };
             let Some(sd) = val.get("streamingData") else { continue };
-            // WebM/Opus разрешаем только для VLC; среди M4A предпочитаем AAC-LC (mp4a.40.2) над HE-AAC (mp4a.40.5)
+            // WebM/Opus разрешаем только для VLC; когда Opus разрешён, сортируем сначала по битрейту (160k Opus > 128k M4A)
             let mut formats: Vec<&Value> = j_objs(sd.get("adaptiveFormats"))
                 .into_iter()
                 .filter(|f| {
@@ -763,53 +796,67 @@ impl YtmService {
                     let mime = j_str(f, "mimeType").unwrap_or("");
                     let fmt_rank = if mime.contains("mp4a.40.2") {
                         0
-                    } else if mime.contains("mp4") || mime.contains("aac") {
-                        1
                     } else if mime.contains("opus") || mime.contains("webm") {
-                        3
-                    } else {
+                        if allow_opus { 1 } else { 3 }
+                    } else if mime.contains("mp4") || mime.contains("aac") {
                         2
+                    } else {
+                        3
                     };
                     let kbps = (j_i64(f, "bitrate").unwrap_or(0) / 1000) as u32;
                     let over = if kbps <= max_kbps { 0 } else { 1 };
-                    (fmt_rank, over, std::cmp::Reverse(kbps))
+                    (
+                        if allow_opus { 0 } else { fmt_rank },
+                        over,
+                        std::cmp::Reverse(kbps),
+                        fmt_rank,
+                    )
                 });
-                // Проверяем доступность URL с тем же User-Agent: Google часто отдаёт 403 без poToken
-                for cand in formats.into_iter().take(3) {
-                    let Some(url) = j_str(cand, "url").filter(|u| !u.is_empty()) else {
-                        continue;
-                    };
-                    if !Self::probe_stream_url(url, ua, true).await {
-                        continue;
+                // Параллельно проверяем топ-3 кандидата с тем же User-Agent (в 3 раза быстрее при 403)
+                let top_cands: Vec<(String, String, u32)> = formats
+                    .into_iter()
+                    .take(3)
+                    .filter_map(|cand| {
+                        let url = j_str(cand, "url").filter(|u| !u.is_empty())?.to_string();
+                        let mime = j_str(cand, "mimeType").unwrap_or("");
+                        let ext = if mime.contains("mp4") || mime.contains("aac") {
+                            "m4a"
+                        } else if mime.contains("opus") || mime.contains("webm") {
+                            "opus"
+                        } else {
+                            "mp3"
+                        }
+                        .to_string();
+                        let kbps = ((j_i64(cand, "bitrate").unwrap_or(128_000) / 1000) as u32).max(64);
+                        Some((url, ext, kbps))
+                    })
+                    .collect();
+                let checks = join_all(
+                    top_cands
+                        .iter()
+                        .map(|(url, _, _)| Self::probe_stream_url(url, ua, true)),
+                )
+                .await;
+                for ((url, ext, kbps), ok) in top_cands.into_iter().zip(checks) {
+                    if ok {
+                        return Some(
+                            AudioSource::new(
+                                "ytm-direct",
+                                Some(url),
+                                ext,
+                                kbps,
+                                StreamContainer::Progressive,
+                            )
+                            .with_user_agent(ua),
+                        );
                     }
-                    let mime = j_str(cand, "mimeType").unwrap_or("");
-                    let ext = if mime.contains("mp4") || mime.contains("aac") {
-                        "m4a"
-                    } else if mime.contains("opus") || mime.contains("webm") {
-                        "opus"
-                    } else {
-                        "mp3"
-                    };
-                    let kbps = ((j_i64(cand, "bitrate").unwrap_or(128_000) / 1000) as u32).max(64);
-                    return Some(
-                        AudioSource::new(
-                            "ytm-direct",
-                            Some(url.to_string()),
-                            ext,
-                            kbps,
-                            StreamContainer::Progressive,
-                        )
-                        .with_user_agent(ua),
-                    );
                 }
             }
-            if hls_fallback.is_none() {
-                if let Some(hls) = j_str(sd, "hlsManifestUrl").filter(|s| !s.is_empty()) {
-                    hls_fallback = Some((hls.to_string(), ua));
-                }
+            if let Some(hls) = j_str(sd, "hlsManifestUrl").filter(|s| !s.is_empty()) {
+                hls_fallbacks.push((hls.to_string(), ua));
             }
         }
-        if let Some((hls, ua)) = hls_fallback {
+        for (hls, ua) in hls_fallbacks {
             if Self::probe_stream_url(&hls, ua, false).await {
                 return Some(
                     AudioSource::new("ytm-hls", Some(hls), "m4a", 128, StreamContainer::Hls)
@@ -836,14 +883,15 @@ impl YtmService {
             source: "ytm",
         };
         let want_title = crate::search::norm(&track.title);
-        // Параллельный поиск по всем резервным площадкам (приоритет порядка: ynd -> vk -> sc)
-        let futs = ["ynd", "vk", "sc"].into_iter().map(|sid| {
+        // 1) Сначала ищем в локальной библиотеке, затем параллельно по онлайн-площадкам (без анонимного Яндекса с 30с превью)
+        let futs = ["local", "ynd", "vk", "sc"].into_iter().map(|sid| {
             let q = q.clone();
-            let ref_t = ref_t.clone();
             let want_title = want_title.clone();
-            let dur_ms = track.duration_ms;
             async move {
                 let svc = SERVICES.by_id(sid)?;
+                if sid == "ynd" && !svc.is_logged() {
+                    return None;
+                }
                 let root = svc
                     .root_nodes()
                     .into_iter()
@@ -860,31 +908,45 @@ impl YtmService {
                     .into_iter()
                     .filter_map(|i| i.track)
                     .filter(|t| !t.is_partial())
+                    .filter(|t| {
+                        let ct = crate::search::norm(&t.full_title());
+                        !want_title.is_empty()
+                            && !ct.is_empty()
+                            && (ct.contains(&want_title) || want_title.contains(&ct))
+                    })
                     .collect();
-                if cands.is_empty() {
-                    return None;
-                }
-                let groups = crate::search::group_tracks(&q, &cands, &[ref_t], false, &|_| None);
-                let matched = groups.into_iter().find(|g| {
-                    if g.original {
-                        return true;
-                    }
-                    let ct = crate::search::norm(&g.best.track.full_title());
-                    let title_ok = !want_title.is_empty()
-                        && (ct.contains(&want_title) || want_title.contains(&ct));
-                    let dur_ok = dur_ms <= 0
-                        || g.best.track.duration_ms <= 0
-                        || (dur_ms - g.best.track.duration_ms).abs() < 15_000;
-                    title_ok && dur_ok && g.score >= 0.8
-                })?;
-                Some((svc, matched.best.track))
+                Some(cands)
             }
         });
-        let found = join_all(futs).await;
-        for entry in found.into_iter().flatten() {
-            let (svc, t) = entry;
-            if let Ok(src) = svc.resolve_best_source(&t, for_download).await {
-                return Ok(src);
+        let all_cands: Vec<Track> = join_all(futs).await.into_iter().flatten().flatten().collect();
+        if !all_cands.is_empty() {
+            let ynd_plus = SERVICES.yandex().has_plus();
+            let groups = crate::search::group_tracks(
+                &q,
+                &all_cands,
+                &[ref_t],
+                ynd_plus,
+                &|id| SERVICES.vk().measured_kbps(id),
+            );
+            let dur_ms = track.duration_ms;
+            for g in groups {
+                let ct = crate::search::norm(&g.best.track.full_title());
+                let title_ok = !want_title.is_empty()
+                    && !ct.is_empty()
+                    && (ct.contains(&want_title) || want_title.contains(&ct));
+                let dur_ok = dur_ms <= 0
+                    || g.best.track.duration_ms <= 0
+                    || (dur_ms - g.best.track.duration_ms).abs() < 15_000;
+                if !(g.original || (title_ok && dur_ok && g.score >= 0.8)) {
+                    continue;
+                }
+                for ver in g.versions {
+                    if let Some(svc) = SERVICES.by_id(&ver.service_id) {
+                        if let Ok(src) = svc.resolve_best_source(&ver.track, for_download).await {
+                            return Ok(src);
+                        }
+                    }
+                }
             }
         }
         anyhow::bail!("Не удалось получить аудиопоток YouTube Music")
@@ -1023,6 +1085,29 @@ impl MusicService for YtmService {
                 }
                 let hdr = h.first().copied();
                 let title = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let sub = Self::runs_text(hdr.and_then(|x| x.get("subtitle")));
+                let sub2 = Self::runs_text(hdr.and_then(|x| x.get("straplineTextOne")));
+                let summary = match (sub2.trim(), sub.trim()) {
+                    ("", "") => None,
+                    (a, "") => Some(a.to_string()),
+                    ("", b) => Some(b.to_string()),
+                    (a, b) => Some(format!("{a} · {b}")),
+                };
+                let artist_cursor = hdr.and_then(|x| {
+                    for field in ["straplineTextOne", "subtitle"] {
+                        for r in j_objs(x.get(field).and_then(|v| v.get("runs"))) {
+                            let bid = r
+                                .get("navigationEndpoint")
+                                .and_then(|n| n.get("browseEndpoint"))
+                                .and_then(|b| j_str(b, "browseId"));
+                            if let Some(id) = bid.filter(|b| b.starts_with("UC")) {
+                                let name = j_str(r, "text").unwrap_or("Исполнитель");
+                                return Some(format!("{id}|{name}"));
+                            }
+                        }
+                    }
+                    None
+                });
                 let th = Self::best_thumbs(
                     hdr.and_then(|x| x.get("thumbnail"))
                         .and_then(|t| t.get("musicThumbnailRenderer").or_else(|| t.get("croppedSquareThumbnailRenderer")))
@@ -1034,7 +1119,7 @@ impl MusicService for YtmService {
                     service_id: "ytm".into(),
                     path: format!("ytm/album-{bid}"),
                     name: if title.is_empty() { "Альбом".into() } else { title },
-                    summary: None,
+                    summary,
                     kind: NodeKind::Album,
                     content_kind: NodeKind::Track,
                     pageable: false,
@@ -1042,7 +1127,7 @@ impl MusicService for YtmService {
                     small_cover_url: th.0,
                     big_cover_url: th.1,
                     service_url: Some(format!("{ORIGIN}/browse/{bid}")),
-                    cursor: None,
+                    cursor: artist_cursor,
                     track: None,
                 });
             }
@@ -1056,6 +1141,7 @@ impl MusicService for YtmService {
                 }
                 let hdr = h.first().copied();
                 let title = Self::runs_text(hdr.and_then(|x| x.get("title")));
+                let sub = Self::runs_text(hdr.and_then(|x| x.get("subtitle")));
                 let clean = bid.strip_prefix("VL").unwrap_or(&bid).to_string();
                 let th = Self::best_thumbs(
                     hdr.and_then(|x| x.get("thumbnail"))
@@ -1068,7 +1154,7 @@ impl MusicService for YtmService {
                     service_id: "ytm".into(),
                     path: format!("ytm/playlist-{clean}"),
                     name: if title.is_empty() { "Плейлист".into() } else { title },
-                    summary: None,
+                    summary: if sub.trim().is_empty() { None } else { Some(sub) },
                     kind: NodeKind::Playlist,
                     content_kind: NodeKind::Track,
                     pageable: true,
@@ -1136,7 +1222,7 @@ impl MusicService for YtmService {
                     small_cover_url: t.small_cover_url,
                     big_cover_url: t.big_cover_url,
                     service_url: t.service_url,
-                    cursor: Some(t.id),
+                    cursor: None,
                     track: None,
                 });
             }
@@ -1342,8 +1428,6 @@ impl MusicService for YtmService {
                     _ => "FEmusic_history",
                 };
                 let r = if p == 0 {
-                    let pref = format!("b:{bid}:");
-                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
                     self.browse(bid, None).await?
                 } else {
                     let Some(tok) = self.continuations.read().get(&format!("b:{bid}:{p}")).cloned() else {
@@ -1351,9 +1435,7 @@ impl MusicService for YtmService {
                     };
                     self.browse(bid, Some(&tok)).await?
                 };
-                if let Some(nt) = Self::next_token(&r) {
-                    self.continuations.write().insert(format!("b:{bid}:{}", p + 1), nt);
-                }
+                self.save_continuation(&format!("b:{bid}"), p, Self::next_token(&r));
                 let mut seen = HashSet::new();
                 let mut resp = Vec::new();
                 let mut two = Vec::new();
@@ -1396,8 +1478,6 @@ impl MusicService for YtmService {
                 };
                 let ckey = format!("s:{kind_key}:{q}");
                 let r = if p == 0 {
-                    let pref = format!("{ckey}:");
-                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
                     self.search_raw(&q, param, None).await?
                 } else {
                     let Some(tok) = self.continuations.read().get(&format!("{ckey}:{p}")).cloned() else {
@@ -1405,9 +1485,7 @@ impl MusicService for YtmService {
                     };
                     self.search_raw(&q, param, Some(&tok)).await?
                 };
-                if let Some(nt) = Self::next_token(&r) {
-                    self.continuations.write().insert(format!("{ckey}:{}", p + 1), nt);
-                }
+                self.save_continuation(&ckey, p, Self::next_token(&r));
                 let mut rows = Vec::new();
                 Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
                 let mut seen = HashSet::new();
@@ -1461,8 +1539,6 @@ impl MusicService for YtmService {
             if let Some(pid) = rest.strip_prefix("playlist-") {
                 let bid = if pid.starts_with("VL") { pid.to_string() } else { format!("VL{pid}") };
                 let r = if p == 0 {
-                    let pref = format!("b:{bid}:");
-                    self.continuations.write().retain(|k, _| !k.starts_with(&pref));
                     self.browse(&bid, None).await?
                 } else {
                     let Some(tok) = self.continuations.read().get(&format!("b:{bid}:{p}")).cloned() else {
@@ -1470,9 +1546,7 @@ impl MusicService for YtmService {
                     };
                     self.browse(&bid, Some(&tok)).await?
                 };
-                if let Some(nt) = Self::next_token(&r) {
-                    self.continuations.write().insert(format!("b:{bid}:{}", p + 1), nt);
-                }
+                self.save_continuation(&format!("b:{bid}"), p, Self::next_token(&r));
                 let mut rows = Vec::new();
                 Self::find_all(&r, "musicResponsiveListItemRenderer", &mut rows);
                 let mut seen = HashSet::new();
@@ -1553,17 +1627,26 @@ impl MusicService for YtmService {
             Self::find_all(&r, "playlistPanelVideoRenderer", &mut panels);
             let tracks_raw: Vec<Track> = panels.into_iter().filter_map(|o| self.parse_panel_track(o)).collect();
             let mut map = self.radio_seen.write();
+            if fresh && map.len() >= 16 {
+                if let Some(k) = map.keys().next().cloned() {
+                    map.remove(&k);
+                }
+            }
             let seen = map.entry(seed.clone()).or_insert_with(|| {
                 let mut h = HashSet::new();
                 h.insert(seed.clone());
                 h
             });
+            if seen.len() > 1000 {
+                seen.clear();
+                seen.insert(seed.clone());
+            }
             let next: Vec<Track> = tracks_raw
                 .into_iter()
                 .filter(|t| seen.insert(t.id.clone()))
                 .take(15)
                 .collect();
-            let nc = next.last().map(|t| t.id.clone()).or(Some(cur));
+            let nc = next.last().map(|t| t.id.clone());
             Ok(RadioUpdate { cursor: nc, tracks: next })
         })
     }
@@ -1599,6 +1682,15 @@ impl MusicService for YtmService {
                 service_id: "ytm".into(),
                 path: format!("ytm/track-{}/similar", t.id),
             });
+        } else if node.kind == NodeKind::Album {
+            if let Some((aid, aname)) = node.cursor.as_deref().and_then(|c| c.split_once('|')) {
+                out.push(NamedPath {
+                    name: aname.to_string(),
+                    kind: NodeKind::Artist,
+                    service_id: "ytm".into(),
+                    path: format!("ytm/artist-{aid}"),
+                });
+            }
         }
         out
     }
@@ -1663,7 +1755,7 @@ impl MusicService for YtmService {
             let mut seen = HashSet::new();
             let mut cont: Option<String> = None;
             // Локальный курсор не затирает self.continuations для открытой страницы ytm/myTracks
-            for page in 0..10 {
+            for page in 0..40 {
                 let r = if page == 0 {
                     self.browse("FEmusic_liked_videos", None).await?
                 } else if let Some(ref c) = cont {
@@ -1728,13 +1820,16 @@ impl MusicService for YtmService {
     fn resolve_best_source(&self, track: &Track, for_download: bool) -> BoxFut<'_, anyhow::Result<AudioSource>> {
         let track = track.clone();
         Box::pin(async move {
-            if let Some(e) = crate::download::DOWNLOAD_INDEX.get(&track.media_id) {
-                let p = std::path::PathBuf::from(&e.path);
-                if p.is_file() {
-                    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("mp3");
-                    if let Ok(u) = url::Url::from_file_path(&p) {
-                        return Ok(AudioSource::new("local", Some(u.to_string()), ext, 320, StreamContainer::Progressive));
-                    }
+            let mid = track.media_id.clone();
+            if let Ok(Some(dl)) = tokio::task::spawn_blocking(move || {
+                crate::download::DOWNLOAD_INDEX.get_verified(&mid)
+            })
+            .await
+            {
+                let p = std::path::PathBuf::from(&dl.path);
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("mp3");
+                if let Ok(u) = url::Url::from_file_path(&p) {
+                    return Ok(AudioSource::new("local", Some(u.to_string()), ext, 320, StreamContainer::Progressive));
                 }
             }
             if let Some(src) = self.resolve_direct_player(&track.id, for_download).await {
@@ -1827,7 +1922,9 @@ fn parse_ytm_cookie_input(input: &str) -> (String, String) {
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| "0".to_string());
     if let Some(c) = CURL_COOKIE_RE.captures(trimmed) {
-        return (c[1].trim().to_string(), auth_user);
+        if let Some(m) = c.get(1).or_else(|| c.get(2)) {
+            return (m.as_str().trim().to_string(), auth_user);
+        }
     }
     let cookie = trimmed
         .strip_prefix("Cookie:")

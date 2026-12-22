@@ -506,7 +506,7 @@ pub fn finish_selection_frame(
             // Запускаем потенциальную рамку при нажатии в области Stage (если не тащим Grip-ручку, слайдер или меню)
             if primary_pressed && dragged_id.is_none() && !ctx_menu_open {
                 if let Some(pos) = ptr_pos {
-                    let on_bar = s.bar_rect.map_or(false, |b| b.contains(pos));
+                    let on_bar = s.bar_rect.is_some_and(|b| b.contains(pos));
                     if stage_rect.contains(pos) && !on_bar && !s.frame_rows.is_empty() {
                         s.drag_candidate = Some((pos, additive_mod));
                     }
@@ -552,7 +552,7 @@ pub fn finish_selection_frame(
                     s.just_finished_marquee = true;
                 } else if primary_released && !additive_mod && !s.selected.is_empty() {
                     if let (Some((start, _)), Some(pos)) = (s.drag_candidate, ptr_pos) {
-                        let on_bar = s.bar_rect.map_or(false, |b| b.contains(pos));
+                        let on_bar = s.bar_rect.is_some_and(|b| b.contains(pos));
                         let on_row = s.frame_rows.iter().any(|(r, _)| r.contains(pos));
                         if start.distance(pos) <= 8.0 && stage_rect.contains(pos) && !on_bar && !on_row {
                             s.clear();
@@ -586,10 +586,19 @@ pub fn finish_selection_frame(
     let sel_count = selection_count();
     if show_bar && sel_count > 0 {
         let bar_h = 44.0_f32;
-        let max_w = (stage_rect.width() - 28.0).clamp(280.0, 560.0);
-        let save_lbl = "Сохранить в папку…";
-        let queue_lbl = "В очередь";
-        let count_lbl = format!("Выбрано: {}", tracks_count(sel_count));
+        let max_w = (stage_rect.width() - 28.0).clamp(240.0, 560.0);
+        let compact_bar = max_w < 410.0;
+        let save_lbl = if compact_bar {
+            "В папку…"
+        } else {
+            "Сохранить в папку…"
+        };
+        let queue_lbl = if compact_bar { "Очередь" } else { "В очередь" };
+        let count_lbl = if compact_bar {
+            format!("{sel_count}")
+        } else {
+            format!("Выбрано: {}", tracks_count(sel_count))
+        };
         let bar_pos = Pos2::new(
             stage_rect.center().x - max_w * 0.5,
             (stage_rect.bottom() - bar_h - 14.0).max(stage_rect.top() + 8.0),
@@ -1234,6 +1243,17 @@ fn track_row_inner(
             .by_id(&track.service_id)
             .map(|s| s.related_paths(&NodeItem::from_track(track.clone())))
             .unwrap_or_default();
+        if ui.button("Сыграть следующим").clicked() {
+            PLAYER.play_next(track.clone());
+            toast_short("Сыграет следующим");
+            ui.close_menu();
+        }
+        if ui.button("Добавить в очередь").clicked() {
+            PLAYER.enqueue(vec![track.clone()]);
+            toast_short("Добавлено в очередь");
+            ui.close_menu();
+        }
+        ui.separator();
         if collection_move {
             if ui.button("Вверх коллекции").clicked() {
                 action.move_top = true;
@@ -1271,7 +1291,13 @@ fn track_row_inner(
             save_to_device(vec![track.clone()]);
             ui.close_menu();
         }
-        if let Some(art) = split_artists(&track.artists_str()).into_iter().next() {
+        let first_artist = track
+            .artist_names
+            .iter()
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| split_artists(&track.artists_str()).into_iter().next());
+        if let Some(art) = first_artist {
             if ui
                 .button(format!(
                     "Исполнитель · {}",
@@ -1307,8 +1333,11 @@ fn track_row_inner(
         }
         if let Some(ref url) = track.service_url {
             if ui.button("Копировать ссылку").clicked() {
-                copy_to_clipboard(url);
-                toast_short("Ссылка скопирована");
+                if copy_to_clipboard(url) {
+                    toast_short("Ссылка скопирована");
+                } else {
+                    crate::core::toast_error("Не удалось скопировать ссылку");
+                }
                 ui.close_menu();
             }
             if url.starts_with("http") && ui.button("Открыть в браузере").clicked() {
@@ -1424,9 +1453,12 @@ pub fn node_card(
         );
         if s_resp.clicked() {
             if let Some(ref u) = share_url {
-                copy_to_clipboard(u);
-                copied_until.insert(node.path.clone(), now_ms() + 1500);
-                toast_short("Ссылка на плейлист скопирована");
+                if copy_to_clipboard(u) {
+                    copied_until.insert(node.path.clone(), now_ms() + 1500);
+                    toast_short("Ссылка на плейлист скопирована");
+                } else {
+                    crate::core::toast_error("Не удалось скопировать ссылку");
+                }
             }
             share_consumed = true;
         }
@@ -1487,13 +1519,16 @@ pub fn node_card(
     resp.context_menu(|ui| {
         if let Some(ref u) = share_url {
             if ui.button("Поделиться ссылкой").clicked() {
-                copy_to_clipboard(u);
-                copied_until.insert(node.path.clone(), now_ms() + 1500);
-                toast_short(if node.kind == NodeKind::Playlist {
-                    "Ссылка на плейлист скопирована"
+                if copy_to_clipboard(u) {
+                    copied_until.insert(node.path.clone(), now_ms() + 1500);
+                    toast_short(if node.kind == NodeKind::Playlist {
+                        "Ссылка на плейлист скопирована"
+                    } else {
+                        "Ссылка скопирована"
+                    });
                 } else {
-                    "Ссылка скопирована"
-                });
+                    crate::core::toast_error("Не удалось скопировать ссылку");
+                }
                 ui.close_menu();
             }
             if ui.button(format!("Открыть в {svc_name}")).clicked() {

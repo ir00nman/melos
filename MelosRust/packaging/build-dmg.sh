@@ -243,11 +243,14 @@ pkgbuild \
   --install-location /Applications \
   "$COMP_PKG"
 
+BIN_ARCHS="$(lipo -archs "$BIN_PATH" 2>/dev/null | tr ' ' ',' | sed 's/,$//')"
+HOST_ARCHS="${BIN_ARCHS:-$(uname -m)}"
+
 cat > "$WORK_DIR/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>${APP_NAME} ${VERSION}</title>
-  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <options customize="never" require-scripts="false" hostArchitectures="${HOST_ARCHS}"/>
   <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
   <choices-outline>
     <line choice="default">

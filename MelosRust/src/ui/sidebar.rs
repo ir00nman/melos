@@ -1,7 +1,7 @@
 use crate::audio::player::PLAYER;
 use crate::core::model::{NodeItem, NodeKind};
 use crate::download::DOWNLOAD_INDEX;
-use crate::library::{LIBRARY, SERVICE_LIKES};
+use crate::library::LIBRARY;
 use crate::services::{site_menu_layout, MusicService, SERVICES};
 use crate::ui::icons::{Ic, IconAtlas};
 use crate::ui::kit::{paint_concave_corner_fan, paint_concave_tab_right, text_trunc};
@@ -146,6 +146,7 @@ fn service_node_icon(node: &NodeItem) -> Ic {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar(
     ui: &mut Ui,
     rect: Rect,
@@ -333,9 +334,10 @@ pub fn draw_sidebar(
         let item_h = 36.0;
         let gap = 2.0;
         let step = item_h + gap;
-        // На коротких окнах ограничиваем количество видимых закреплённых сервисов, чтобы не налезать на Настройки
-        let max_pin_h = (div2_y - y - 16.0).max(0.0);
-        let max_vis = ((max_pin_h + gap) / step).floor() as usize;
+        // На коротких окнах резервируем минимум места под основную навигацию, чтобы она не обрезалась
+        let reserve_nav = if div2_y - y > 160.0 { 96.0 } else { 44.0 };
+        let max_pin_h = (div2_y - y - reserve_nav).max(item_h);
+        let max_vis = ((max_pin_h + gap) / step).floor().max(1.0) as usize;
         let shown_pinned = &pinned[..pinned.len().min(max_vis)];
         if !shown_pinned.is_empty() {
         let list_top = y;
@@ -798,15 +800,8 @@ fn build_menu_groups(
         return groups;
     }
 
-    let svc_likes = SERVICE_LIKES.count();
-    let extra_local = LIBRARY
-        .favorites
-        .snapshot()
-        .iter()
-        .filter(|s| !SERVICE_LIKES.is_liked(&s.media_id))
-        .count();
-    let fav_count = svc_likes + extra_local;
-    let dl_count = DOWNLOAD_INDEX.all().len();
+    let fav_count = LIBRARY.total_favorites_count();
+    let dl_count = DOWNLOAD_INDEX.len();
     let cur = nav.current();
     vec![(
         None,

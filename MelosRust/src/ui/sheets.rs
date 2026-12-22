@@ -92,16 +92,21 @@ pub struct SheetsState {
 
     // Выпадающее меню «Сервис по умолчанию»
     preferred_menu_open: bool,
+    last_pref_menu_rect: Rect,
 
     // Выпадающее меню «Устройство вывода»
     audio_dev_menu_open: bool,
+    last_audio_menu_rect: Rect,
     audio_devices_cache: Vec<AudioOutputDevice>,
     audio_devices_at: i64,
+    audio_devices_loading: bool,
+    audio_devices_incoming: Arc<Mutex<Option<Vec<AudioOutputDevice>>>>,
 
     // Эквалайзер
     pub eq_menu_open: bool,
     eq_menu_just_closed: bool,
     pub eq_last_click: [(i64, f32); 11],
+    eq_over_cache: Option<([f32; 10], f32, f32)>,
 
     // Кэш статистики прослушиваний (пересчитываем только при смене ревизии STATS)
     stats_rev: u64,
@@ -130,12 +135,17 @@ impl SheetsState {
             cache_used_bytes: Arc::new(Mutex::new(None)),
             cache_checked_at: 0,
             preferred_menu_open: false,
+            last_pref_menu_rect: Rect::NOTHING,
             audio_dev_menu_open: false,
+            last_audio_menu_rect: Rect::NOTHING,
             audio_devices_cache: Vec::new(),
             audio_devices_at: 0,
+            audio_devices_loading: false,
+            audio_devices_incoming: Arc::new(Mutex::new(None)),
             eq_menu_open: false,
             eq_menu_just_closed: false,
             eq_last_click: [(0, 0.0); 11],
+            eq_over_cache: None,
             stats_rev: 0,
             stats_cache: StatsSnapshot::default(),
             stats_reset_confirm_until: 0,
@@ -193,13 +203,33 @@ impl SheetsState {
         self.audio_dev_menu_open = false;
     }
 
-    fn refresh_audio_devices(&mut self, force: bool) {
+    pub fn on_leave_settings(&mut self) {
+        self.close_settings_menus();
+        self.cred_fields.clear();
+        self.cred_step_val.clear();
+        self.expanded_login = None;
+    }
+
+    fn refresh_audio_devices(&mut self, force: bool, ctx: &egui::Context) {
+        if let Some(devs) = self.audio_devices_incoming.lock().take() {
+            self.audio_devices_cache = devs;
+            self.audio_devices_loading = false;
+        }
         let now = now_ms();
-        if !force && self.audio_devices_at > 0 && now - self.audio_devices_at < 5000 {
+        if self.audio_devices_loading
+            || (!force && self.audio_devices_at > 0 && now - self.audio_devices_at < 5000)
+        {
             return;
         }
         self.audio_devices_at = now;
-        self.audio_devices_cache = PLAYER.audio_output_devices();
+        self.audio_devices_loading = true;
+        let inc = self.audio_devices_incoming.clone();
+        let ctx_c = ctx.clone();
+        RUNTIME.spawn_blocking(move || {
+            let devs = PLAYER.audio_output_devices();
+            *inc.lock() = Some(devs);
+            ctx_c.request_repaint();
+        });
     }
 
     fn refresh_svc_counts(&mut self) {
@@ -247,8 +277,9 @@ impl SheetsState {
                     match res {
                         Ok(prompt) => {
                             if let Some(ref code) = prompt.user_code {
-                                copy_to_clipboard(code);
-                                toast_short(format!("Код {code} скопирован в буфер"));
+                                if copy_to_clipboard(code) {
+                                    toast_short(format!("Код {code} скопирован в буфер"));
+                                }
                             }
                             let qr_modules = if prompt.show_qr {
                                 encode_qr_matrix(&prompt.url)
@@ -477,7 +508,7 @@ impl SheetsState {
         let ctx = ui.ctx().clone();
         self.refresh_cache_size(&ctx);
         self.refresh_svc_counts();
-        self.refresh_audio_devices(false);
+        self.refresh_audio_devices(false, &ctx);
 
         let target = nav
             .login_for
@@ -531,7 +562,7 @@ impl SheetsState {
                             bottom: 28,
                         })
                         .show(ui, |ui| {
-                            let content_w = ui.available_width().min(700.0).max(260.0);
+                            let content_w = ui.available_width().clamp(260.0, 700.0);
                             ui.set_max_width(content_w);
                             ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
@@ -602,8 +633,15 @@ impl SheetsState {
         let menu_fill = with_alpha(p.card2, 1.0);
         let scroll_moved = ctx.input(|i| i.raw_scroll_delta.length_sq() > 1.0);
         if scroll_moved && (self.preferred_menu_open || self.audio_dev_menu_open) {
-            self.preferred_menu_open = false;
-            self.audio_dev_menu_open = false;
+            let ptr = ctx.pointer_hover_pos();
+            let in_pref = self.preferred_menu_open
+                && ptr.is_some_and(|pt| self.last_pref_menu_rect.contains(pt));
+            let in_audio = self.audio_dev_menu_open
+                && ptr.is_some_and(|pt| self.last_audio_menu_rect.contains(pt));
+            if !in_pref && !in_audio {
+                self.preferred_menu_open = false;
+                self.audio_dev_menu_open = false;
+            }
         }
 
         if self.preferred_menu_open && pref_anchor.width() > 0.0 {
@@ -626,7 +664,7 @@ impl SheetsState {
                 (pref_anchor.top() - menu_h - 4.0).max(win_rect.top() + 8.0)
             };
             let pos = Pos2::new((pref_anchor.right() - menu_w).max(win_rect.left() + 8.0), pos_y);
-            let _menu_area = egui::Area::new(Id::new("preferred_service_menu"))
+            let menu_area = egui::Area::new(Id::new("preferred_service_menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(&ctx, |ui| {
@@ -694,9 +732,12 @@ impl SheetsState {
                             }
                         });
                 });
+            self.last_pref_menu_rect = menu_area.response.rect;
             if close_pref {
                 self.preferred_menu_open = false;
             }
+        } else {
+            self.last_pref_menu_rect = Rect::NOTHING;
         }
 
         if self.audio_dev_menu_open && audio_dev_anchor.width() > 0.0 {
@@ -735,7 +776,7 @@ impl SheetsState {
                 (audio_dev_anchor.right() - menu_w).max(win_rect.left() + 8.0),
                 pos_y,
             );
-            let _menu_area = egui::Area::new(Id::new("audio_device_menu"))
+            let menu_area = egui::Area::new(Id::new("audio_device_menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(&ctx, |ui| {
@@ -877,9 +918,12 @@ impl SheetsState {
                                 });
                         });
                 });
+            self.last_audio_menu_rect = menu_area.response.rect;
             if close_audio {
                 self.audio_dev_menu_open = false;
             }
+        } else {
+            self.last_audio_menu_rect = Rect::NOTHING;
         }
     }
 
@@ -922,7 +966,7 @@ impl SheetsState {
                 .layout_no_wrap(selected.to_string(), font_sel.clone(), p.txt)
                 .size()
                 .x;
-            let logo_w = if sel_id.map_or(false, |id| atlas.has_logo(id)) {
+            let logo_w = if sel_id.is_some_and(|id| atlas.has_logo(id)) {
                 22.0
             } else {
                 0.0
@@ -1070,7 +1114,7 @@ impl SheetsState {
                 *audio_dev_anchor = trig_r;
                 if trig_resp.clicked() {
                     if !self.audio_dev_menu_open {
-                        self.refresh_audio_devices(true);
+                        self.refresh_audio_devices(true, ui.ctx());
                     }
                     self.audio_dev_menu_open = !self.audio_dev_menu_open;
                     self.preferred_menu_open = false;
@@ -1094,7 +1138,12 @@ impl SheetsState {
         }
 
         let mut xf_on = PLAYER.xf_on();
-        if switch_row(ui, p, "Кроссфейд между треками", None, &mut xf_on) {
+        let xf_sub = if cfg!(target_os = "windows") && backend.is_vlc {
+            Some("С VLC на Windows работает плавное затухание без наложения")
+        } else {
+            None
+        };
+        if switch_row(ui, p, "Кроссфейд между треками", xf_sub, &mut xf_on) {
             PLAYER.set_xf_on(xf_on);
         }
         if xf_on {
@@ -1975,8 +2024,11 @@ impl SheetsState {
                                                     );
                                                 });
                                             if secondary_btn(ui, p, atlas, "Копировать", None, false).clicked() {
-                                                copy_to_clipboard(code);
-                                                toast_short("Код скопирован");
+                                                if copy_to_clipboard(code) {
+                                                    toast_short("Код скопирован");
+                                                } else {
+                                                    crate::core::toast_error("Не удалось скопировать в буфер обмена");
+                                                }
                                             }
                                         });
                                         ui.add_space(8.0);
@@ -2059,7 +2111,7 @@ impl SheetsState {
                                         if !open_label.is_empty() {
                                             if compact_primary_btn(ui, p, atlas, &open_label, Some(Ic::Link)).clicked() {
                                                 if let Some(ref code) = user_code {
-                                                    copy_to_clipboard(code);
+                                                    let _ = copy_to_clipboard(code);
                                                 }
                                                 open_url(&url);
                                             }
@@ -2405,11 +2457,10 @@ impl SheetsState {
                                     } else {
                                         compact_primary_btn(ui, p, atlas, btn_lbl, None).clicked()
                                     };
-                                    if has_step && !busy {
-                                        if secondary_btn(ui, p, atlas, "Назад", None, false).clicked() {
+                                    if has_step && !busy
+                                        && secondary_btn(ui, p, atlas, "Назад", None, false).clicked() {
                                             cancel_step = true;
                                         }
-                                    }
                                 });
                                 if cancel_step {
                                     self.cred_step.remove(&sid);
@@ -2501,9 +2552,20 @@ impl SheetsState {
         let preset = PLAYER.eq_preset();
         let amps = PLAYER.eq_amps();
         let preamp = PLAYER.eq_preamp();
-        let over = eq_over_db(&amps, preamp);
+        let over = match self.eq_over_cache {
+            Some((c_amps, c_pre, c_over))
+                if c_amps == amps && (c_pre - preamp).abs() < 1e-4 =>
+            {
+                c_over
+            }
+            _ => {
+                let v = eq_over_db(&amps, preamp);
+                self.eq_over_cache = Some((amps, preamp, v));
+                v
+            }
+        };
 
-        let panel_w = (win_rect.width() - 24.0).min(740.0).max(320.0);
+        let panel_w = (win_rect.width() - 24.0).clamp(320.0, 740.0);
         let narrow = panel_w < 680.0;
         let warn_h: f32 = if on && over >= 1.0 { 24.0 } else { 0.0 };
         let max_panel_h: f32 = (win_rect.height() - 126.0).max(196.0);
@@ -2767,7 +2829,7 @@ impl SheetsState {
         p: &Palette,
     ) {
         let count = range.len() as f32;
-        let col_w = (ui.available_width() / count).floor().max(46.0);
+        let col_w = (ui.available_width() / count).floor().max(36.0);
         let top_col = lerp_c(p.acc, p.c2, 0.5);
         let knob_col = if p.dark { Color32::WHITE } else { p.txt };
 
