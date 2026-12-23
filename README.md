@@ -17,7 +17,7 @@
 ## Как это выглядит
 
 <p align="center">
-  <img src="docs/img/brain-fx.gif" alt="3D-Мозг реагирует на ударные, дропы и клики" width="820"><br>
+  <img src="docs/img/brain-collage.gif" alt="3D-Мозг реагирует на ударные, дропы и клики" width="720"><br>
   <sub>Реагирует на ударные, дропы и клики</sub>
 </p>
 
