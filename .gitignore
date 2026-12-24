@@ -1,28 +1,12 @@
-.gradle/
-build/
-.idea/
-*.iml
-.DS_Store
-._*
-local.properties
-.kotlin/
-# отдельный проект (своё git-хранилище)
-Chrome crawler/
-# плагины Murglar кладутся сюда при разработке — это чужие jar
-plugins/*.jar
+# Локальный архив старой Kotlin-версии и неиспользуемых медиафайлов
+archive/
 
-# портативная сборка под Windows (packaging/windows/build.sh)
+# Сборка Rust и релизные артефакты
+MelosRust/target/
 dist/
 
-# снимки-бандлы исходников и резервные копии .git — не история проекта
-flayersrc/
-flayersrc.zip
-.git-broken/
-
-# сессионные данные ZCode и краш-логи JVM
-.zcode/
-hs_err_pid*.log
-
-# сборка Rust
-MelosRust/target/
-
+# Системные и IDE-файлы
+.DS_Store
+._*
+.idea/
+*.iml
