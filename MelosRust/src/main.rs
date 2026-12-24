@@ -1335,25 +1335,14 @@ impl eframe::App for MelosApp {
                             );
                         }
                     }
-                    if self.haze.is_active(&self.look) {
-                        let tid = track.as_ref().map(|t| t.media_id.as_str()).unwrap_or("");
-                        let playing = status == DeckStatus::Playing;
-                        let haze_shape = self.haze.build(
-                            full,
-                            &p,
-                            &self.look,
-                            &self.pulse,
-                            &self.imm,
-                            tid,
-                            playing,
-                            dt,
-                        );
-                        if !matches!(haze_shape, egui::Shape::Noop) {
-                            ui.painter_at(portal_clip.unwrap_or(full)).add(haze_shape);
-                        }
+                    let haze_slot = if self.haze.is_active(&self.look) {
+                        let hp = ui.painter_at(portal_clip.unwrap_or(full));
+                        let hs = hp.add(egui::Shape::Noop);
+                        Some((hp, hs))
                     } else {
                         self.haze.reset();
-                    }
+                        None
+                    };
                     if self.look.brain {
                         self.brain.draw(
                             ui,
@@ -1390,6 +1379,31 @@ impl eframe::App for MelosApp {
                             &mut self.atlas,
                             portal_clip,
                         );
+                    }
+                    if let Some((hp, hs)) = haze_slot {
+                        let tid = track.as_ref().map(|t| t.media_id.as_str()).unwrap_or("");
+                        let playing = status == DeckStatus::Playing;
+                        let (verts, edges) = if self.look.brain {
+                            (
+                                self.brain.projected_outer_verts(),
+                                self.brain.projected_outer_edges(),
+                            )
+                        } else {
+                            (&[][..], &[][..])
+                        };
+                        let haze_shape = self.haze.build(
+                            full,
+                            &p,
+                            &self.look,
+                            &self.pulse,
+                            &self.imm,
+                            tid,
+                            playing,
+                            verts,
+                            edges,
+                            dt,
+                        );
+                        hp.set(hs, haze_shape);
                     }
                 }
 

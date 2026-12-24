@@ -89,6 +89,15 @@ struct Node {
     band: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BrainEdgeView {
+    pub p0: Pos2,
+    pub p1: Pos2,
+    pub mid: Pos2,
+    pub glow: f32,
+    pub disp: f32,
+}
+
 #[derive(Clone)]
 struct Edge {
     a: usize,
@@ -1000,6 +1009,8 @@ pub struct BrainEngine {
     last_phrase_at: i64,
     last_down_at: i64,
     pub node_win: Vec<Pos2>,
+    projected_outer_edges: Vec<BrainEdgeView>,
+    projected_outer_verts: Vec<Pos2>,
     pub cell_px: f32,
     drawn_at: i64,
 
@@ -1492,6 +1503,8 @@ impl BrainEngine {
             last_phrase_at: 0,
             last_down_at: 0,
             node_win: vec![Pos2::ZERO; nn],
+            projected_outer_edges: Vec::with_capacity(30),
+            projected_outer_verts: Vec::with_capacity(60),
             cell_px: 2.5,
             drawn_at: 0,
             edge_u: vec![0.0; ne],
@@ -1700,6 +1713,14 @@ impl BrainEngine {
         }
     }
 
+    pub fn projected_outer_edges(&self) -> &[BrainEdgeView] {
+        &self.projected_outer_edges
+    }
+
+    pub fn projected_outer_verts(&self) -> &[Pos2] {
+        &self.projected_outer_verts
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -1722,6 +1743,8 @@ impl BrainEngine {
         portal_clip: Option<Rect>,
         alpha_mul: f32,
     ) {
+        self.projected_outer_edges.clear();
+        self.projected_outer_verts.clear();
         if !rect.is_finite() || rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
@@ -2595,6 +2618,35 @@ impl BrainEngine {
         }
         if !decorative {
             self.drawn_at = now;
+        }
+        if immersion_host && !decorative && assembled {
+            for e in &self.edges {
+                if e.cls != 0 {
+                    continue;
+                }
+                let a = &self.nodes[e.a];
+                let b = &self.nodes[e.b];
+                let disp = self.choreo.disp[e.idx];
+                let ox = self.choreo.ux[e.idx] * disp;
+                let oy = self.choreo.uy[e.idx] * disp;
+                let oz = self.choreo.uz[e.idx] * disp;
+                let (x0, y0, _, _) = project(a.x + ox, a.y + oy, a.z + oz);
+                let (x1, y1, _, _) = project(b.x + ox, b.y + oy, b.z + oz);
+                let p0 = Pos2::new(draw_origin.x + x0, draw_origin.y + y0);
+                let p1 = Pos2::new(draw_origin.x + x1, draw_origin.y + y1);
+                if p0.is_finite() && p1.is_finite() {
+                    let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                    self.projected_outer_verts.push(p0);
+                    self.projected_outer_verts.push(p1);
+                    self.projected_outer_edges.push(BrainEdgeView {
+                        p0,
+                        p1,
+                        mid,
+                        glow: self.choreo.glow[e.idx],
+                        disp,
+                    });
+                }
+            }
         }
 
         // Хелпер: ближайшие вершины в координатах холста
