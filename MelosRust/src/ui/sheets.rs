@@ -14,7 +14,7 @@ use crate::ui::images::ImageCache;
 use crate::ui::kit::{icon_btn, secondary_btn, switch_row, text_trunc};
 use crate::ui::state::{post_ui, NavState, Screen, UiCmd, MELOS_SECTION};
 use crate::ui::theme::{
-    font_bold, font_medium, font_semibold, lerp_c, luminance, tracks_count, with_alpha, Accent,
+    font_bold, font_medium, font_semibold, lerp_c, tracks_count, with_alpha, Accent,
     Look, Palette, ThemeMode, FS_BODY, FS_DISPLAY, FS_SM, FS_TITLE, R_BTN, R_LG, R_MD, R_SM,
 };
 use egui::epaint::{Mesh, RectShape, Vertex};
@@ -3341,7 +3341,7 @@ fn seg_setting_row<T: PartialEq + Copy>(
     }
 }
 
-/// Стильный 4-позиционный слайдер с делениями, плавным ползунком и акцентным свечением.
+/// 4-позиционный слайдер в стиле тумблеров Melos (та же капсула 22px, круглый бегунок 8px и акценты).
 fn step_slider_row(
     ui: &mut Ui,
     p: &Palette,
@@ -3350,20 +3350,21 @@ fn step_slider_row(
     val: &mut u8,
 ) -> bool {
     let cur = (*val).min(3);
-    let track_w = 136.0_f32;
-    let pad_x = 12.0_f32;
-    let hit_w = track_w + pad_x * 2.0;
+    let pill_w = 94.0_f32;
+    let pill_h = 22.0_f32;
+    let pill_r = pill_h * 0.5;
     let lbl_slot_w = 64.0_f32;
-    let right_w = lbl_slot_w + 10.0 + hit_w;
+    let right_w = lbl_slot_w + 10.0 + pill_w;
     let mut changed = false;
 
     let draw_slider = |ui: &mut Ui, val: &mut u8, changed: &mut bool| {
         let id = ui.make_persistent_id(("step_slider", label));
-        let (hit_r, resp) = ui.allocate_exact_size(Vec2::new(hit_w, 32.0), Sense::click_and_drag());
+        let (hit_r, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 30.0), Sense::click_and_drag());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        let x0 = hit_r.left() + pad_x;
-        let x1 = hit_r.right() - pad_x;
-        let cy = hit_r.center().y;
+        let pill = Rect::from_center_size(hit_r.center(), Vec2::new(pill_w, pill_h));
+        let x0 = pill.left() + pill_r;
+        let x1 = pill.right() - pill_r;
+        let cy = pill.center().y;
         let span = (x1 - x0).max(1.0);
 
         if resp.clicked() || resp.dragged() {
@@ -3384,92 +3385,58 @@ fn step_slider_row(
             .clamp(0.0, 1.0);
         let active = resp.hovered() || resp.dragged();
         let tx = x0 + span * t;
-        let thumb_col = lerp_c(p.acc, p.c2, t);
         let painter = ui.painter();
+        let cr = CornerRadius::same(pill_r.round() as u8);
 
-        // Базовый трек
-        let rail_h = 4.0_f32;
-        let rail_r = Rect::from_min_max(
-            Pos2::new(x0, cy - rail_h * 0.5),
-            Pos2::new(x1, cy + rail_h * 0.5),
-        );
-        painter.rect_filled(
-            rail_r,
-            CornerRadius::same(2),
-            with_alpha(p.txt, if p.dark { 0.14 } else { 0.12 }),
-        );
+        // Базовая капсула (в точности как у неактивного тумблера switch_row)
+        let base_alpha = if p.dark {
+            if active { 0.21 } else { 0.16 }
+        } else if active {
+            0.18
+        } else {
+            0.14
+        };
+        painter.rect_filled(pill, cr, with_alpha(p.txt, base_alpha));
 
-        // Активная светящаяся полоса (градиент acc → c2)
-        if t > 0.005 {
-            let glow_h = if active { 10.0 } else { 8.0 };
-            let glow_r = Rect::from_min_max(
-                Pos2::new(x0 - 2.0, cy - glow_h * 0.5),
-                Pos2::new(tx + 2.0, cy + glow_h * 0.5),
+        // Акцентная заливка внутри капсулы, тянущаяся за бегунком (на позиции 3 совпадает с включённым тумблером)
+        let fill_a = (t * 4.0).clamp(0.0, 1.0);
+        if fill_a > 0.004 {
+            let fill_r = Rect::from_min_max(
+                pill.min,
+                Pos2::new((tx + pill_r).min(pill.right()), pill.max.y),
             );
-            painter.rect_filled(
-                glow_r,
-                CornerRadius::same((glow_h * 0.5) as u8),
-                with_alpha(thumb_col, if active { 0.24 } else { 0.14 }),
-            );
-            let segs = 10usize;
-            for s in 0..segs {
-                let u0 = s as f32 / segs as f32 * t;
-                let u1 = (s + 1) as f32 / segs as f32 * t;
-                let sx0 = x0 + span * u0;
-                let sx1 = x0 + span * u1;
-                let sc = lerp_c(p.acc, p.c2, (u0 + u1) * 0.5);
-                let sr = Rect::from_min_max(
-                    Pos2::new(sx0, cy - rail_h * 0.5),
-                    Pos2::new(sx1 + 0.5, cy + rail_h * 0.5),
-                );
-                let rad = if s == 0 && s + 1 == segs {
-                    CornerRadius::same(2)
-                } else if s == 0 {
-                    CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }
-                } else if s + 1 == segs {
-                    CornerRadius { ne: 2, se: 2, nw: 0, sw: 0 }
-                } else {
-                    CornerRadius::ZERO
-                };
-                painter.rect_filled(sr, rad, sc);
-            }
+            painter.rect_filled(fill_r, cr, with_alpha(p.acc, fill_a));
         }
 
-        // 4 точки-деления (пройденные светятся акцентом)
+        // 4 сдержанные точки-деления внутри капсулы
         for i in 0..4usize {
-            let u = i as f32 / 3.0;
-            let dx = x0 + span * u;
-            let lit = u <= t + 0.02;
+            let dx = x0 + span * (i as f32 / 3.0);
+            let lit = fill_a > 0.2 && dx <= tx + 0.5;
             let dc = if lit {
-                lerp_c(p.acc, p.c2, u)
+                with_alpha(p.acc_ink, 0.30 * fill_a)
             } else {
-                with_alpha(p.txt, if p.dark { 0.28 } else { 0.22 })
+                with_alpha(p.txt, if p.dark { 0.26 } else { 0.22 })
             };
-            painter.circle_filled(Pos2::new(dx, cy), if lit { 3.3 } else { 2.8 }, dc);
+            painter.circle_filled(Pos2::new(dx, cy), 2.0, dc);
         }
 
-        // Ползунок с мягким ореолом
-        let halo_r = if resp.dragged() {
-            13.5
+        // Круглый бегунок как у тумблера switch_row (без неонового ореола)
+        let knob_r = if resp.dragged() {
+            8.4
         } else if resp.hovered() {
-            11.5
+            8.3
         } else {
-            9.5
+            8.0
         };
-        painter.circle_filled(
-            Pos2::new(tx, cy),
-            halo_r,
-            with_alpha(thumb_col, if active { 0.26 } else { 0.14 }),
-        );
-        let knob_r = if resp.dragged() { 8.5 } else { 7.5 };
-        painter.circle_filled(Pos2::new(tx, cy), knob_r, thumb_col);
-        let core_r = if p.dark { 3.2 } else { 3.0 };
-        let core_col = if luminance(thumb_col) > 0.65 {
-            Color32::from_rgb(0x11, 0x11, 0x11)
-        } else {
-            Color32::WHITE
-        };
-        painter.circle_filled(Pos2::new(tx, cy), core_r, core_col);
+        let knob_col = lerp_c(Color32::WHITE, p.acc_ink, fill_a);
+        painter.circle_filled(Pos2::new(tx, cy), knob_r, knob_col);
+        if !p.dark && fill_a < 0.1 {
+            painter.circle_stroke(
+                Pos2::new(tx, cy),
+                knob_r,
+                Stroke::new(0.5_f32, with_alpha(Color32::BLACK, 0.08)),
+            );
+        }
     };
 
     if ui.available_width() >= right_w + 130.0 {
