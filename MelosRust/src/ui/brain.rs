@@ -2767,9 +2767,21 @@ impl BrainEngine {
         } else {
             lerp_color(p.acc, p.c3, -bright * 0.30)
         };
-        let hi_col = if p.dark { Color32::WHITE } else { p.txt };
-        let flash_white = (0.85 - 0.28 * p.fx_boost().max(0.0)).clamp(0.50, 0.85);
-        let mut base = lerp_color(lerp_color(timbre, self.tint_color, tint), hi_col, bang_flash * flash_white);
+        // В светлой теме пик вспышек остаётся живым акцентом (не чёрной сажей)
+        let hi_col = if p.dark { Color32::WHITE } else { p.acc };
+        let flash_white = if p.dark {
+            (0.85 - 0.28 * p.fx_boost().max(0.0)).clamp(0.50, 0.85)
+        } else {
+            0.35
+        };
+        let struct_col = if !p.dark && !p.covered && look.accent == Accent::Auto {
+            Color32::from_rgb(0x2E, 0x33, 0x40)
+        } else if !p.dark {
+            lerp_color(Color32::from_rgb(0x2E, 0x33, 0x40), timbre, 0.65)
+        } else {
+            timbre
+        };
+        let mut base = lerp_color(lerp_color(struct_col, self.tint_color, tint), hi_col, bang_flash * flash_white);
         if st_d > 0.0 {
             base = lerp_color(base, p.acc, 0.35 * st_d);
         }
@@ -2858,14 +2870,19 @@ impl BrainEngine {
             let eff = ((0.12 + 0.5 * tension + 0.45 * drop + 0.15 * bang_flash) * light * fx_mul).min(1.0);
             if eff > 0.02 {
                 let lc = if !p.dark {
-                    p.acc
+                    if p.covered {
+                        p.glow
+                    } else {
+                        lerp_color(p.acc, Color32::from_rgb(0xD8, 0xDF, 0xEC), 0.55)
+                    }
                 } else if look.accent == Accent::Auto && p.covered {
-                    lerp_color(p.acc, Color32::WHITE, (0.35 - 0.24 * p.contrast01()).clamp(0.08, 0.35))
+                    lerp_color(p.glow, Color32::WHITE, 0.14)
                 } else {
-                    Color32::WHITE
+                    Color32::from_rgb(0xC8, 0xCE, 0xDA)
                 };
                 let glow_r = radius * (0.50 + 0.14 * fx_pos);
-                let ga = (eff * (0.143 + 0.14 * fx_pos) * if fxb < 0.0 { 1.0 + fxb * 0.7 } else { 1.0 }).clamp(0.0, 0.28 + 0.22 * fx_pos);
+                let theme_glow = if p.dark { 1.0 } else { 0.62 };
+                let ga = (eff * (0.13 + 0.13 * fx_pos) * theme_glow * if fxb < 0.0 { 1.0 + fxb * 0.7 } else { 1.0 }).clamp(0.0, 0.26 + 0.20 * fx_pos);
                 crate::ui::immersion::add_halo_oct(
                     &mut halo_mesh,
                     rect.left() + cx,
@@ -2876,10 +2893,17 @@ impl BrainEngine {
             }
         }
         if !self.halos.is_empty() {
-            let hc = lerp_color(base, hi_col, 0.6 - 0.18 * p.contrast01());
+            let hc = if p.dark {
+                lerp_color(base, Color32::WHITE, 0.42)
+            } else if p.covered {
+                p.glow
+            } else {
+                p.acc
+            };
+            let h_alpha = if p.dark { 0.22 } else { 0.16 };
             for hl in &self.halos {
                 let rad = hl[2] * (0.5 + 0.22 * fx_pos);
-                let a = (0.22 * fx_mul * hl[3]).clamp(0.0, 1.0);
+                let a = (h_alpha * fx_mul * hl[3]).clamp(0.0, 1.0);
                 if rad >= 1.0 && a >= 0.01 {
                     add_quad(&mut halo_mesh, rect.left() + hl[0], rect.top() + hl[1], rad, with_alpha(hc, a));
                 }
@@ -2920,16 +2944,29 @@ impl BrainEngine {
                 if vis <= 0.0 {
                     continue;
                 }
-                let a = (vis * st.base * (0.55 + 0.45 * (time * st.tw + st.ph).sin()) * dim_ef * fx_mul).clamp(0.0, 1.0);
+                let star_k = if p.dark {
+                    1.0
+                } else if st.tint {
+                    0.70
+                } else {
+                    0.34
+                };
+                let a = (vis * st.base * (0.55 + 0.45 * (time * st.tw + st.ph).sin()) * dim_ef * fx_mul * star_k).clamp(0.0, 1.0);
                 if a <= 0.03 {
                     continue;
                 }
                 let sx = rect.left() + (st.x - drift).rem_euclid(1.0) * w;
                 let sy = rect.top() + st.y * h;
                 let r = st.r.max(0.75);
-                let col = if st.tint { base } else { p.txt };
+                let col = if st.tint {
+                    base
+                } else if p.dark {
+                    p.txt
+                } else {
+                    Color32::from_rgb(0x52, 0x58, 0x66)
+                };
                 add_quad(&mut star_mesh, sx, sy, r * CIRCLE_QUAD_SCALE, with_alpha(col, a));
-                if st.spark {
+                if st.spark && (p.dark || st.tint) {
                     let l_ray = r * (5.2 + 1.6 * fx_pos);
                     let hw = (r * (0.28 + 0.08 * fx_pos)).max(0.5);
                     let c_mid = with_alpha(col, (a * (0.55 + 0.30 * fx_pos)).min(1.0));
@@ -3229,8 +3266,12 @@ impl BrainEngine {
         let dot_sz = ((cell * 0.72 * ppp).round().max(1.5)) / ppp;
         let fxb = p.fx_boost();
         let fx_mul = if fxb >= 0.0 { 1.0 + 0.55 * fxb } else { 1.0 + 0.85 * fxb };
-        let hi_col = if p.dark { Color32::WHITE } else { p.txt };
-        let col = lerp_color(p.acc, hi_col, 0.35 - 0.15 * p.contrast01());
+        let hi_col = if p.dark { Color32::WHITE } else { p.acc };
+        let col = if p.dark {
+            lerp_color(p.acc, hi_col, 0.28)
+        } else {
+            p.acc
+        };
         let snap_px = |v: f32, d: f32| ((v - d * 0.5) * ppp).round() / ppp;
 
         let len = (target - src).length();

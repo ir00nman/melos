@@ -60,8 +60,20 @@ pub fn draw_player_bar(
     let _ = ui.interact(rect, Id::new("player_bar_bg"), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let card_col = mul_alpha(p.card, chrome_alpha);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(R_LG as u8), card_col);
+    let cr_bar = CornerRadius::same(R_LG as u8);
+    if let Some(mut sh) = p.card_shadow() {
+        sh.color = mul_alpha(sh.color, chrome_alpha);
+        ui.painter().add(egui::Shape::from(sh.as_shape(rect, cr_bar)));
+    }
+    ui.painter().rect_filled(rect, cr_bar, card_col);
+    if !p.dark {
+        ui.painter().rect_stroke(
+            rect,
+            cr_bar,
+            egui::Stroke::new(1.0_f32, mul_alpha(p.card_stroke().color, chrome_alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let tight = rect.width() < 860.0;
     let inner = rect.shrink2(Vec2::new(14.0, 6.0));
@@ -760,7 +772,9 @@ pub fn draw_seek(
                 Vec2::new(82.0, 32.0),
             );
             let tip_bg = with_alpha(p.card2, 1.0);
-            tip_layer.rect_filled(tr, CornerRadius::same(R_BTN as u8), tip_bg);
+            let tip_cr = CornerRadius::same(R_BTN as u8);
+            tip_layer.add(egui::Shape::from(p.popup_shadow().as_shape(tr, tip_cr)));
+            tip_layer.rect(tr, tip_cr, tip_bg, p.popup_stroke(), egui::StrokeKind::Inside);
             tip_layer.text(
                 tr.center(),
                 Align2::CENTER_CENTER,
@@ -777,7 +791,9 @@ pub fn draw_seek(
                 Vec2::new(50.0, 22.0),
             );
             let tip_bg = with_alpha(p.card2, 1.0);
-            tip_layer.rect_filled(tr, CornerRadius::same(R_SM as u8), tip_bg);
+            let tip_cr = CornerRadius::same(R_SM as u8);
+            tip_layer.add(egui::Shape::from(p.popup_shadow().as_shape(tr, tip_cr)));
+            tip_layer.rect(tr, tip_cr, tip_bg, p.popup_stroke(), egui::StrokeKind::Inside);
             tip_layer.text(
                 tr.center(),
                 Align2::CENTER_CENTER,

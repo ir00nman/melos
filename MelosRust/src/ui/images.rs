@@ -350,23 +350,28 @@ fn decode_cover(key: &str, bytes: &[u8], max_px: u32, with_meta: bool) -> Decode
     }
 }
 
-/// 24-hue bucket palette extractor.
+/// 24-hue bucket palette extractor: строго фильтрует серые/почти белые/почти чёрные пиксели
+/// и не подмешивает искусственные неоновые оттенки на монохромные обложки.
 fn extract_palette(px: &[Color32]) -> Vec<Color32> {
     let mut buckets = [0.0f32; 24];
     let mut sum_r = [0.0f32; 24];
     let mut sum_g = [0.0f32; 24];
     let mut sum_b = [0.0f32; 24];
+    let mut chromatic_px = 0usize;
     for &c in px {
         let r = c.r() as f32 / 255.0;
         let g = c.g() as f32 / 255.0;
         let b = c.b() as f32 / 255.0;
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
-        let sat = if max <= 0.0 { 0.0 } else { (max - min) / max };
-        if sat < 0.22 || max < 0.16 {
+        let chroma = max - min;
+        let l = (max + min) * 0.5;
+        let sat = if max <= 0.0 { 0.0 } else { chroma / max };
+        if chroma < 0.14 || sat < 0.24 || !(0.12..=0.86).contains(&l) {
             continue;
         }
-        let d = (max - min).max(1e-6);
+        chromatic_px += 1;
+        let d = chroma.max(1e-6);
         let hue = if (max - r).abs() < 1e-6 {
             (((g - b) / d) + 6.0) % 6.0
         } else if (max - g).abs() < 1e-6 {
@@ -375,17 +380,21 @@ fn extract_palette(px: &[Color32]) -> Vec<Color32> {
             (r - g) / d + 4.0
         } / 6.0;
         let k = ((hue * 24.0) as usize).min(23);
-        let w = sat * sat * max;
+        let mid = (1.0 - (2.0 * l - 1.0).powi(2)).max(0.10);
+        let w = sat * sat * chroma * mid;
         buckets[k] += w;
         sum_r[k] += r * w;
         sum_g[k] += g * w;
         sum_b[k] += b * w;
     }
+    if chromatic_px < 24 {
+        return Vec::new();
+    }
     let mut order: Vec<usize> = (0..24).collect();
     order.sort_by(|&a, &b| buckets[b].partial_cmp(&buckets[a]).unwrap_or(std::cmp::Ordering::Equal));
     let mut picked: Vec<usize> = Vec::new();
     for k in order {
-        if buckets[k] < 0.6 || picked.len() == 3 {
+        if buckets[k] < 1.8 || picked.len() == 3 {
             break;
         }
         if picked.iter().all(|&p| {
@@ -408,14 +417,56 @@ fn extract_palette(px: &[Color32]) -> Vec<Color32> {
     if colors.is_empty() {
         return colors;
     }
+    // Если на обложке один чистый цвет — строим родственные оттенки по её же тону (±24°)
     let first = colors[0];
-    let extras = [
-        Color32::from_rgb(0x7C, 0x8C, 0xFF),
-        Color32::from_rgb(0xFF, 0x7C, 0xB8),
-    ];
+    let shift_hue = |c: Color32, deg: f32| -> Color32 {
+        let r = c.r() as f32 / 255.0;
+        let g = c.g() as f32 / 255.0;
+        let b = c.b() as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        if d < 1e-4 {
+            return c;
+        }
+        let l = (max + min) * 0.5;
+        let s = if l > 0.5 {
+            d / (2.0 - max - min).max(1e-6)
+        } else {
+            d / (max + min).max(1e-6)
+        };
+        let mut h = if (max - r).abs() < 1e-6 {
+            ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+        } else if (max - g).abs() < 1e-6 {
+            ((b - r) / d + 2.0) / 6.0
+        } else {
+            ((r - g) / d + 4.0) / 6.0
+        };
+        h = (h + deg / 360.0).rem_euclid(1.0);
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p_val = 2.0 * l - q;
+        let h2r = |t0: f32| -> f32 {
+            let t = t0.rem_euclid(1.0);
+            if t < 1.0 / 6.0 {
+                p_val + (q - p_val) * 6.0 * t
+            } else if t < 0.5 {
+                q
+            } else if t < 2.0 / 3.0 {
+                p_val + (q - p_val) * (2.0 / 3.0 - t) * 6.0
+            } else {
+                p_val
+            }
+        };
+        Color32::from_rgb(
+            (h2r(h + 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+            (h2r(h).clamp(0.0, 1.0) * 255.0).round() as u8,
+            (h2r(h - 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    let shifts = [24.0_f32, -24.0_f32];
     let mut idx = 0;
     while colors.len() < 3 {
-        colors.push(lerp_c(first, extras[idx % 2], 0.45));
+        colors.push(lerp_c(first, shift_hue(first, shifts[idx % 2]), 0.72));
         idx += 1;
     }
     colors

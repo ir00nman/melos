@@ -115,16 +115,33 @@ pub fn draw_side_panel(
     let tab_bot = ((rect.top() + 42.0) * ppp).round() / ppp;
     let card_col = mul_alpha(p.card, chrome_alpha);
     let body_bg = Rect::from_min_max(Pos2::new(rect.left(), tab_bot), rect.max);
-    ui.painter().rect_filled(
-        body_bg,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: R_LG as u8,
-            se: R_LG as u8,
-        },
-        card_col,
-    );
+    let cr_body = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: R_LG as u8,
+        se: R_LG as u8,
+    };
+    if let Some(mut sh) = p.card_shadow() {
+        sh.color = mul_alpha(sh.color, chrome_alpha);
+        let sc = ui.painter_at(Rect::from_min_max(
+            Pos2::new(rect.left() - 16.0, tab_bot),
+            Pos2::new(rect.right() + 16.0, rect.bottom() + 18.0),
+        ));
+        sc.add(egui::Shape::from(sh.as_shape(body_bg, cr_body)));
+    }
+    ui.painter().rect_filled(body_bg, cr_body, card_col);
+    if !p.dark {
+        let bp = ui.painter_at(Rect::from_min_max(
+            Pos2::new(rect.left() - 1.0, tab_bot + 1.0),
+            Pos2::new(rect.right() + 1.0, rect.bottom() + 1.0),
+        ));
+        bp.rect_stroke(
+            body_bg,
+            cr_body,
+            egui::Stroke::new(1.0_f32, mul_alpha(p.card_stroke().color, chrome_alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let queue = PLAYER.queue();
     let q_badge = (!queue.is_empty()).then(|| queue.len().to_string());

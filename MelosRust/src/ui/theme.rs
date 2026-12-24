@@ -110,12 +110,12 @@ impl Accent {
     }
     pub fn light(self) -> Color32 {
         match self {
-            Accent::Auto | Accent::Mono => Color32::from_rgb(0x11, 0x11, 0x11),
+            Accent::Auto | Accent::Mono => Color32::from_rgb(0x16, 0x16, 0x1B),
             Accent::Blue => Color32::from_rgb(0x25, 0x63, 0xEB),
-            Accent::Green => Color32::from_rgb(0x16, 0xA3, 0x4A),
-            Accent::Orange => Color32::from_rgb(0xEA, 0x58, 0x0C),
+            Accent::Green => Color32::from_rgb(0x15, 0x80, 0x3D),
+            Accent::Orange => Color32::from_rgb(0xD9, 0x53, 0x0F),
             Accent::Violet => Color32::from_rgb(0x7C, 0x3A, 0xED),
-            Accent::Rose => Color32::from_rgb(0xE1, 0x1D, 0x74),
+            Accent::Rose => Color32::from_rgb(0xDB, 0x1A, 0x6E),
         }
     }
 }
@@ -237,6 +237,10 @@ pub struct Palette {
     pub scrim: Color32,
     pub c2: Color32,
     pub c3: Color32,
+    /// Чистые цвета обложки для фонового свечения, ореолов и акварельного тинта (без выбеливания).
+    pub glow: Color32,
+    pub glow2: Color32,
+    pub glow3: Color32,
     pub covered: bool,
     /// Плавная сила контрастности и насыщенности обложек (0..=1.15).
     pub contrast: f32,
@@ -255,20 +259,68 @@ impl Palette {
     pub fn contrast01(&self) -> f32 {
         self.contrast.clamp(0.0, 1.0)
     }
+
     pub fn strip_bg(&self) -> Color32 {
-        if self.dark {
-            self.bg
-        } else {
-            lerp_c(self.bg, self.bd, 0.28)
-        }
+        self.bg
     }
 
     pub fn side_bg(&self) -> Color32 {
         let base = self.strip_bg();
         if self.covered {
-            with_alpha(base, 0.72)
+            with_alpha(base, if self.dark { 0.72 } else { 0.84 })
         } else {
             base
+        }
+    }
+
+    /// Мягкая тень для карточек верхнего уровня (Stage / SidePanel / PlayerBar) в светлой теме.
+    pub fn card_shadow(&self) -> Option<Shadow> {
+        if self.dark {
+            None
+        } else {
+            Some(Shadow {
+                offset: [0, 2],
+                blur: 10,
+                spread: 0,
+                color: from_straight_srgba(15, 20, 32, 16),
+            })
+        }
+    }
+
+    /// Тонкая кайма карточек в светлой теме (отделяет белый лист от алебастрового фона).
+    pub fn card_stroke(&self) -> Stroke {
+        if self.dark {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, with_alpha(self.bd, 0.72))
+        }
+    }
+
+    /// Единая тень всплывающих меню, окон, тостов и палитры команд.
+    pub fn popup_shadow(&self) -> Shadow {
+        if self.dark {
+            Shadow {
+                offset: [0, 8],
+                blur: 20,
+                spread: 0,
+                color: from_straight_srgba(0, 0, 0, 110),
+            }
+        } else {
+            Shadow {
+                offset: [0, 10],
+                blur: 28,
+                spread: 0,
+                color: from_straight_srgba(15, 20, 32, 30),
+            }
+        }
+    }
+
+    /// Единая тонкая рамка всплывающих слоёв.
+    pub fn popup_stroke(&self) -> Stroke {
+        if self.dark {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, with_alpha(self.txt, 0.09))
         }
     }
 }
@@ -277,6 +329,9 @@ pub struct PaletteAnimator {
     cur_acc: [f32; 3],
     cur_c2: [f32; 3],
     cur_c3: [f32; 3],
+    cur_g1: [f32; 3],
+    cur_g2: [f32; 3],
+    cur_g3: [f32; 3],
     cur_contrast: f32,
     cur_fx: f32,
     inited: bool,
@@ -289,6 +344,9 @@ impl PaletteAnimator {
             cur_acc: [0.96, 0.96, 0.96],
             cur_c2: [0.96, 0.96, 0.96],
             cur_c3: [0.96, 0.96, 0.96],
+            cur_g1: [0.96, 0.96, 0.96],
+            cur_g2: [0.96, 0.96, 0.96],
+            cur_g3: [0.96, 0.96, 0.96],
             cur_contrast: 0.0,
             cur_fx: 1.0,
             inited: false,
@@ -309,6 +367,7 @@ impl PaletteAnimator {
         let tc = CONTRAST_LEVELS[look.contrast.min(3) as usize];
         let tfx = FX_BRIGHT_LEVELS[look.fx_brightness.min(3) as usize];
         let auto = look.accent == Accent::Auto;
+        let covered = auto && !look.cover_palette.is_empty();
         let shape_color = |c: Color32| {
             let base = if dark { lift_for_dark(c) } else { drop_for_light(c) };
             if tc <= 0.001 {
@@ -316,6 +375,14 @@ impl PaletteAnimator {
             } else {
                 let boosted = boost_vivid(c, dark, tc);
                 lerp_c(base, boosted, tc.clamp(0.0, 1.0))
+            }
+        };
+        // Цвет для фонового свечения зависит ТОЛЬКО от самой обложки (без принудительного подъёма белого)
+        let shape_glow = |c: Color32| -> Color32 {
+            if dark {
+                tune_hsl(c, 0.30, 0.48, 0.14 * tc.clamp(0.0, 1.0))
+            } else {
+                tune_hsl(c, 0.64, 0.78, 0.22 + 0.10 * tc.clamp(0.0, 1.0))
             }
         };
         let target = if auto {
@@ -348,14 +415,44 @@ impl PaletteAnimator {
             .map(shape_color)
             .unwrap_or(target);
 
+        let neutral_glow = if dark {
+            Color32::from_rgb(0x1E, 0x1E, 0x22)
+        } else {
+            Color32::from_rgb(0xDC, 0xDF, 0xE6)
+        };
+        let (tg1, tg2, tg3) = if covered {
+            let g1 = shape_glow(look.cover_palette[0]);
+            let g2 = look
+                .cover_palette
+                .get(1)
+                .copied()
+                .map(shape_glow)
+                .unwrap_or(g1);
+            let g3 = look
+                .cover_palette
+                .get(2)
+                .copied()
+                .map(shape_glow)
+                .unwrap_or(g1);
+            (g1, g2, g3)
+        } else {
+            (neutral_glow, neutral_glow, neutral_glow)
+        };
+
         let ta = to_rgb_f(target);
         let tc2 = to_rgb_f(t2);
         let tc3 = to_rgb_f(t3);
+        let g1f = to_rgb_f(tg1);
+        let g2f = to_rgb_f(tg2);
+        let g3f = to_rgb_f(tg3);
 
         if !self.inited || !look.motion {
             self.cur_acc = ta;
             self.cur_c2 = tc2;
             self.cur_c3 = tc3;
+            self.cur_g1 = g1f;
+            self.cur_g2 = g2f;
+            self.cur_g3 = g3f;
             self.cur_contrast = tc;
             self.cur_fx = tfx;
             self.inited = true;
@@ -370,10 +467,14 @@ impl PaletteAnimator {
                 self.cur_acc[i] += (ta[i] - self.cur_acc[i]) * k1;
                 self.cur_c2[i] += (tc2[i] - self.cur_c2[i]) * k2;
                 self.cur_c3[i] += (tc3[i] - self.cur_c3[i]) * k2;
+                self.cur_g1[i] += (g1f[i] - self.cur_g1[i]) * k2;
+                self.cur_g2[i] += (g2f[i] - self.cur_g2[i]) * k2;
+                self.cur_g3[i] += (g3f[i] - self.cur_g3[i]) * k2;
                 max_diff = max_diff
                     .max((ta[i] - self.cur_acc[i]).abs())
                     .max((tc2[i] - self.cur_c2[i]).abs())
-                    .max((tc3[i] - self.cur_c3[i]).abs());
+                    .max((tc3[i] - self.cur_c3[i]).abs())
+                    .max((g1f[i] - self.cur_g1[i]).abs());
             }
             self.animating = max_diff > 0.002;
         }
@@ -384,72 +485,91 @@ impl PaletteAnimator {
         let acc = from_rgb_f(self.cur_acc);
         let c2 = from_rgb_f(self.cur_c2);
         let c3 = from_rgb_f(self.cur_c3);
-        let ink = if luminance(acc) > 0.26 {
+        let glow = from_rgb_f(self.cur_g1);
+        let glow2 = from_rgb_f(self.cur_g2);
+        let glow3 = from_rgb_f(self.cur_g3);
+        let ink = if luminance(acc) > 0.28 {
             Color32::from_rgb(0x0A, 0x0A, 0x0A)
         } else {
             Color32::WHITE
         };
-        let covered = auto && !look.cover_palette.is_empty();
-        let tn: [f32; 5] = if !auto {
-            [0.0; 5]
-        } else if dark {
-            [
-                0.10 - 0.03 * c01,
-                0.16 + 0.05 * c01,
-                0.20 + 0.07 * c01,
-                0.34 + 0.26 * c01,
-                0.22 + 0.10 * c01,
-            ]
+        // Тонировка поверхностей включается ТОЛЬКО при наличии реальной цветной обложки
+        let tint_sat = if covered {
+            (chroma_of(glow) / 0.32).clamp(0.0, 1.0)
         } else {
-            [
-                0.04 + 0.05 * c01,
-                0.07 + 0.07 * c01,
-                0.09 + 0.08 * c01,
-                0.16 + 0.18 * c01,
-                0.09 + 0.08 * c01,
-            ]
+            0.0
+        };
+        let surf_tint = if dark {
+            tune_hsl(glow, 0.20, 0.34, 0.0)
+        } else {
+            glow
         };
 
         if dark {
-            let glass = if covered { 0.74 - 0.04 * c01 } else { 1.0 };
+            // Чем выше контраст, тем чище и плотнее тёмные карточки поверх свечения обложки (без засвета)
+            let glass = if covered { 0.78 + 0.06 * c01 } else { 1.0 };
             Palette {
                 dark: true,
                 bg: lerp_c(
-                    lerp_c(Color32::from_rgb(0x0A, 0x0A, 0x0A), Color32::from_rgb(0x01, 0x01, 0x01), c01),
-                    acc,
-                    tn[0] * (0.55 + 0.25 * c01),
+                    lerp_c(
+                        Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                        Color32::from_rgb(0x02, 0x02, 0x02),
+                        c01,
+                    ),
+                    surf_tint,
+                    0.09 * tint_sat,
                 ),
                 card: with_alpha(
                     lerp_c(
-                        lerp_c(Color32::from_rgb(0x14, 0x14, 0x14), Color32::from_rgb(0x08, 0x08, 0x08), c01),
-                        acc,
-                        tn[1] * (0.50 + 0.22 * c01),
+                        lerp_c(
+                            Color32::from_rgb(0x14, 0x14, 0x14),
+                            Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                            c01,
+                        ),
+                        surf_tint,
+                        (0.10 + 0.05 * c01) * tint_sat,
                     ),
                     glass,
                 ),
                 card2: with_alpha(
                     lerp_c(
-                        lerp_c(Color32::from_rgb(0x1F, 0x1F, 0x1F), Color32::from_rgb(0x10, 0x10, 0x10), c01),
-                        acc,
-                        tn[2] * (0.50 + 0.22 * c01),
+                        lerp_c(
+                            Color32::from_rgb(0x1F, 0x1F, 0x1F),
+                            Color32::from_rgb(0x12, 0x12, 0x12),
+                            c01,
+                        ),
+                        surf_tint,
+                        (0.11 + 0.06 * c01) * tint_sat,
                     ),
-                    if covered { 0.90 - 0.03 * c01 } else { 1.0 },
+                    if covered { 0.92 } else { 1.0 },
                 ),
                 bd: lerp_c(
-                    lerp_c(Color32::from_rgb(0x33, 0x33, 0x33), Color32::from_rgb(0x4C, 0x4C, 0x4C), c01),
+                    lerp_c(
+                        Color32::from_rgb(0x2E, 0x2E, 0x2E),
+                        Color32::from_rgb(0x36, 0x36, 0x36),
+                        c01,
+                    ),
                     acc,
-                    tn[3] * (0.60 + 0.34 * c01),
+                    (0.18 + 0.24 * c01) * tint_sat,
                 ),
                 chip: with_alpha(
                     lerp_c(
-                        lerp_c(Color32::from_rgb(0x1C, 0x1C, 0x1C), Color32::from_rgb(0x0F, 0x0F, 0x0F), c01),
-                        acc,
-                        tn[4] * (0.50 + 0.22 * c01),
+                        lerp_c(
+                            Color32::from_rgb(0x1C, 0x1C, 0x1C),
+                            Color32::from_rgb(0x11, 0x11, 0x11),
+                            c01,
+                        ),
+                        surf_tint,
+                        (0.10 + 0.06 * c01) * tint_sat,
                     ),
-                    if covered { 0.85 - 0.03 * c01 } else { 1.0 },
+                    if covered { 0.88 } else { 1.0 },
                 ),
-                txt: lerp_c(Color32::from_rgb(0xF7, 0xF7, 0xF7), Color32::WHITE, c01),
-                muted: lerp_c(Color32::from_rgb(0xBD, 0xBD, 0xBD), Color32::from_rgb(0xDC, 0xDC, 0xDC), c01),
+                txt: lerp_c(Color32::from_rgb(0xF5, 0xF5, 0xF5), Color32::WHITE, c01),
+                muted: lerp_c(
+                    Color32::from_rgb(0xAE, 0xAE, 0xAE),
+                    Color32::from_rgb(0xBE, 0xBE, 0xBE),
+                    c01,
+                ),
                 critical: Color32::from_rgb(0xFF, 0x6B, 0x66),
                 ok: Color32::from_rgb(0x3C, 0xC4, 0x7F),
                 warn: Color32::from_rgb(0xFF, 0xB3, 0x3D),
@@ -458,35 +578,70 @@ impl PaletteAnimator {
                 scrim: from_straight_srgba(0, 0, 0, (166.0 + 30.0 * c01).round() as u8),
                 c2,
                 c3,
+                glow,
+                glow2,
+                glow3,
                 covered,
                 contrast,
                 fx_bright,
             }
         } else {
+            // Полноценная светлая тема: мягкий алебастровый каркас окна + чистые белые приподнятые карточки
             Palette {
                 dark: false,
-                bg: lerp_c(Color32::WHITE, acc, tn[0]),
+                bg: lerp_c(
+                    Color32::from_rgb(0xEC, 0xEE, 0xF2),
+                    surf_tint,
+                    (0.045 + 0.025 * c01) * tint_sat,
+                ),
                 card: with_alpha(
-                    lerp_c(Color32::from_rgb(0xF5, 0xF5, 0xF5), acc, tn[1]),
-                    if covered { 0.82 - 0.08 * c01 } else { 1.0 },
+                    lerp_c(
+                        Color32::WHITE,
+                        surf_tint,
+                        (0.012 + 0.015 * c01) * tint_sat,
+                    ),
+                    if covered { 0.94 } else { 1.0 },
                 ),
-                card2: lerp_c(Color32::WHITE, acc, tn[2]),
+                card2: lerp_c(
+                    Color32::WHITE,
+                    surf_tint,
+                    (0.008 + 0.012 * c01) * tint_sat,
+                ),
                 bd: lerp_c(
-                    lerp_c(Color32::from_rgb(0xDA, 0xDA, 0xDA), Color32::from_rgb(0xAE, 0xAE, 0xAE), c01),
+                    lerp_c(
+                        Color32::from_rgb(0xD4, 0xD8, 0xE0),
+                        Color32::from_rgb(0xB8, 0xBF, 0xCC),
+                        c01,
+                    ),
                     acc,
-                    tn[3],
+                    (0.12 + 0.14 * c01) * tint_sat,
                 ),
-                chip: lerp_c(Color32::from_rgb(0xEE, 0xEE, 0xEE), acc, tn[4]),
-                txt: lerp_c(Color32::from_rgb(0x0E, 0x0E, 0x0E), Color32::BLACK, c01),
-                muted: lerp_c(Color32::from_rgb(0x4A, 0x4A, 0x4A), Color32::from_rgb(0x28, 0x28, 0x28), c01),
-                critical: Color32::from_rgb(0xC6, 0x2A, 0x1E),
-                ok: Color32::from_rgb(0x13, 0x7A, 0x48),
-                warn: Color32::from_rgb(0xA8, 0x6A, 0x00),
+                chip: lerp_c(
+                    Color32::from_rgb(0xEE, 0xF0, 0xF4),
+                    surf_tint,
+                    (0.05 + 0.04 * c01) * tint_sat,
+                ),
+                txt: lerp_c(
+                    Color32::from_rgb(0x14, 0x14, 0x18),
+                    Color32::from_rgb(0x06, 0x06, 0x08),
+                    c01,
+                ),
+                muted: lerp_c(
+                    Color32::from_rgb(0x5E, 0x60, 0x68),
+                    Color32::from_rgb(0x41, 0x43, 0x4A),
+                    c01,
+                ),
+                critical: Color32::from_rgb(0xC9, 0x2A, 0x2A),
+                ok: Color32::from_rgb(0x15, 0x80, 0x3D),
+                warn: Color32::from_rgb(0xB4, 0x53, 0x09),
                 acc,
                 acc_ink: ink,
-                scrim: from_straight_srgba(17, 17, 17, (102.0 + 26.0 * c01).round() as u8),
+                scrim: from_straight_srgba(16, 18, 24, (74.0 + 20.0 * c01).round() as u8),
                 c2,
                 c3,
+                glow,
+                glow2,
+                glow3,
                 covered,
                 contrast,
                 fx_bright,
@@ -602,6 +757,69 @@ fn drop_for_light(mut c: Color32) -> Color32 {
     c
 }
 
+fn chroma_of(c: Color32) -> f32 {
+    let [r, g, b] = to_rgb_f(c);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    if d < 1e-4 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)
+    }
+}
+
+/// Подстраивает светлоту и насыщенность цвета обложки в заданный диапазон без выбеливания.
+fn tune_hsl(c: Color32, l_min: f32, l_max: f32, sat_boost: f32) -> Color32 {
+    let [r, g, b] = to_rgb_f(c);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    if d < 1e-4 {
+        return c;
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min).max(1e-6)
+    } else {
+        d / (max + min).max(1e-6)
+    };
+    if s < 0.04 {
+        return c;
+    }
+    let h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let s2 = (s + sat_boost * (1.0 - s)).clamp(0.0, 0.92);
+    let l2 = l.clamp(l_min, l_max);
+    let q = if l2 < 0.5 {
+        l2 * (1.0 + s2)
+    } else {
+        l2 + s2 - l2 * s2
+    };
+    let p_val = 2.0 * l2 - q;
+    let hue2rgb = |t0: f32| -> f32 {
+        let mut t = t0;
+        if t < 0.0 { t += 1.0; }
+        if t > 1.0 { t -= 1.0; }
+        if t < 1.0 / 6.0 {
+            p_val + (q - p_val) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p_val + (q - p_val) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p_val
+        }
+    };
+    from_rgb_f([hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0)])
+}
+
 /// Усиливает насыщенность и выразительность цвета по кривой вибрации (нейтральный моно оставляет чистым).
 pub fn boost_vivid(c: Color32, dark: bool, strength: f32) -> Color32 {
     let [r, g, b] = to_rgb_f(c);
@@ -631,9 +849,9 @@ pub fn boost_vivid(c: Color32, dark: bool, strength: f32) -> Color32 {
     let exp = 1.6 + 1.15 * st;
     let s2 = (1.0 - (1.0 - s).powf(exp)).clamp(0.0, 1.0);
     let l2 = if dark {
-        (l * 1.06 + 0.04).clamp(0.45, 0.56)
+        (l * 1.02 + 0.02).clamp(0.42, 0.54)
     } else {
-        (l * 0.80).clamp(0.26, 0.43)
+        (l * 0.78).clamp(0.24, 0.37)
     };
     let q = if l2 < 0.5 {
         l2 * (1.0 + s2)
@@ -758,13 +976,8 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &Palette) {
     v.selection.stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(R_MD as u8);
     v.menu_corner_radius = CornerRadius::same(R_MD as u8);
-    v.window_stroke = Stroke::NONE;
-    v.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 20,
-        spread: 0,
-        color: from_straight_srgba(0, 0, 0, if p.dark { 110 } else { 40 }),
-    };
+    v.window_stroke = p.popup_stroke();
+    v.window_shadow = p.popup_shadow();
     v.popup_shadow = v.window_shadow;
     v.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
@@ -906,5 +1119,42 @@ mod tests {
         assert!((p_hi.fx_bright - 0.60).abs() < 0.02);
         assert!(sat_of(p_hi.acc) > sat_of(p_norm.acc));
         assert!(p_hi.txt.r() >= p_norm.txt.r());
+    }
+
+    #[test]
+    fn contrast_never_whitens_neutral_dark_bg_and_light_elevates_cards() {
+        let mut look = Look {
+            theme: ThemeMode::Dark,
+            accent: Accent::Auto,
+            motion: false,
+            contrast: 0,
+            fx_brightness: 1,
+            brain: true,
+            immersion: false,
+            fullscreen_click_exit: true,
+            preferred_service: "ynd".to_string(),
+            sidebar_collapsed: false,
+            pinned_services: Vec::new(),
+            sync_shift_ms: 0,
+            cover_color: None,
+            cover_palette: Vec::new(),
+        };
+        let mut anim = PaletteAnimator::new();
+        let d0 = anim.update(&look, true, 0.016);
+        look.contrast = 3;
+        let d3 = anim.update(&look, true, 0.016);
+        // Без цветной обложки контрастность не должна подмешивать белый в фон и карточки
+        assert!(d3.bg.r() <= d0.bg.r());
+        assert!(d3.card.r() <= d0.card.r());
+        assert!(d3.card2.r() <= d0.card2.r());
+        assert!(d3.chip.r() <= d0.chip.r());
+        assert!(d3.bd.r() <= 0x38);
+
+        // В светлой теме карточки (card) светлее внешнего холста (bg), а не инверсия
+        look.theme = ThemeMode::Light;
+        look.contrast = 0;
+        let l0 = anim.update(&look, false, 0.016);
+        assert!(luminance(l0.card) > luminance(l0.bg));
+        assert!(luminance(l0.chip) < luminance(l0.card));
     }
 }

@@ -68,6 +68,7 @@ pub struct ImmersionFxState {
 
     // CoverGlow + PaletteWave (строго при Accent::Auto)
     last_cover_color: Option<Color32>,
+    last_glow_cols: [Color32; 3],
     cover_glow_alpha: f32,
     wave_color: Option<Color32>,
     wave_start: i64,
@@ -103,6 +104,7 @@ impl ImmersionFxState {
             lyrics_galleys: Vec::new(),
             last_lyrics_rects: Vec::new(),
             last_cover_color: None,
+            last_glow_cols: [Color32::TRANSPARENT; 3],
             cover_glow_alpha: 0.0,
             wave_color: None,
             wave_start: 0,
@@ -194,12 +196,15 @@ impl ImmersionFxState {
         let w = win_rect.width();
         let h = win_rect.height();
 
-        let auto_cover = look.accent == Accent::Auto && look.cover_color.is_some();
+        let auto_cover = look.accent == Accent::Auto && p.covered;
         let target_glow = if auto_cover { 1.0 } else { 0.0 };
         if look.motion {
             self.cover_glow_alpha += (target_glow - self.cover_glow_alpha) * (1.0 - (-dt * 1.4).exp());
         } else {
             self.cover_glow_alpha = target_glow;
+        }
+        if p.covered {
+            self.last_glow_cols = [p.glow, p.glow2, p.glow3];
         }
 
         // Отслеживаем смену цвета обложки только в режиме Accent::Auto
@@ -225,11 +230,10 @@ impl ImmersionFxState {
             self.bd_blob_turn = (self.bd_blob_turn + 1) % 3;
         }
 
-        if p.covered && self.cover_glow_alpha > 0.01 {
+        if self.cover_glow_alpha > 0.01 && self.last_glow_cols[0].a() > 0 {
             let fxb = p.fx_boost();
             let amb_mul = if fxb >= 0.0 { 1.0 + 0.28 * fxb } else { 1.0 + 0.80 * fxb };
             let flash_mul = if fxb >= 0.0 { 1.0 + 1.25 * fxb } else { 1.0 + 1.05 * fxb };
-            let c01 = p.contrast01();
             let time_s = if animate { (now % 10_000_000) as f32 / 1000.0 } else { 0.0 };
             for i in 0..3 {
                 let tg = if i == self.bd_blob_turn { 1.0 } else { 0.0 };
@@ -240,12 +244,13 @@ impl ImmersionFxState {
                 };
                 self.bd_blob_glow[i] += (tg - self.bd_blob_glow[i]) * k;
             }
-            let theme_k = if p.dark { 1.0 } else { 0.55 + 0.14 * c01 };
+            // В светлой теме — лёгкая пастельная акварель по алебастровому фону; без зависимости от contrast01()
+            let theme_k = if p.dark { 1.0 } else { 0.36 };
             let calm_k = 1.0 - 0.6 * pulse.st_calm;
             let beat_power = if look.motion { pulse.bass * 0.09 * flash_mul } else { 0.0 };
-            let blob_r = w.max(h) * (0.62 - 0.11 * c01);
-            let cols = [p.acc, p.c2, p.c3];
-            let base_as = [0.26_f32, 0.21, 0.20];
+            let blob_r = w.max(h) * 0.60;
+            let cols = self.last_glow_cols;
+            let base_as = [0.24_f32, 0.19, 0.18];
             let anchors = [
                 (0.22 + 0.08 * (time_s * 0.13).sin(), 0.30 + 0.10 * (time_s * 0.11).cos()),
                 (0.80 + 0.07 * (time_s * 0.09).cos(), 0.25 + 0.08 * (time_s * 0.15).sin()),
@@ -255,7 +260,7 @@ impl ImmersionFxState {
             m.vertices.reserve(24);
             m.indices.reserve(54);
             for i in 0..3 {
-                let a = ((base_as[i] * amb_mul + beat_power * self.bd_blob_glow[i]) * theme_k * calm_k * self.cover_glow_alpha).clamp(0.0, 0.54);
+                let a = ((base_as[i] * amb_mul + beat_power * self.bd_blob_glow[i]) * theme_k * calm_k * self.cover_glow_alpha).clamp(0.0, 0.50);
                 if a > 0.003 {
                     add_halo_oct(
                         &mut m,
@@ -285,12 +290,24 @@ impl ImmersionFxState {
             let fxb = p.fx_boost();
             let amb_mul = if fxb >= 0.0 { 1.0 + 0.35 * fxb } else { 1.0 + 0.85 * fxb };
             let wave_mul = 1.0 + 0.95 * fxb;
-            let c01 = p.contrast01();
-            let k = if p.dark { 1.0 } else { 0.7 + 0.15 * c01 };
-            let base_col = with_alpha(
-                lerp_c(p.txt, p.acc, 0.35 + 0.45 * c01),
-                (0.05 + 0.025 * imm_d) * amb_mul * k,
-            );
+            let k = if p.dark { 1.0 } else { 0.85 };
+            let dot_tint = if p.covered {
+                if p.dark {
+                    lerp_c(p.txt, p.glow, 0.65)
+                } else {
+                    lerp_c(p.txt, p.acc, 0.42)
+                }
+            } else {
+                p.txt
+            };
+            let base_alpha = if p.covered {
+                0.048 + 0.024 * imm_d
+            } else if p.dark {
+                0.036 + 0.018 * imm_d
+            } else {
+                0.048 + 0.018 * imm_d
+            };
+            let base_col = with_alpha(dot_tint, base_alpha * amb_mul * k);
             let base_sz = (1.7 * ppp).round().max(1.0) / ppp;
             let snap_px = |v: f32, sz: f32| ((v - sz * 0.5) * ppp).round() / ppp;
 
@@ -417,14 +434,13 @@ impl ImmersionFxState {
             }
         }
 
-        if self.cover_glow_alpha > 0.01 {
+        if self.cover_glow_alpha > 0.01 && self.last_glow_cols[0].a() > 0 {
             let fxb = p.fx_boost();
             let amb_mul = if fxb >= 0.0 { 1.0 + 0.28 * fxb } else { 1.0 + 0.80 * fxb };
-            let c01 = p.contrast01();
-            let light_k = if p.dark { 1.0 } else { 0.65 + 0.14 * c01 };
+            let light_k = if p.dark { 1.0 } else { 0.38 };
             let a_main = (0.14 * amb_mul * light_k * self.cover_glow_alpha).clamp(0.0, 0.32);
             let a_sec = (0.11 * amb_mul * light_k * self.cover_glow_alpha).clamp(0.0, 0.26);
-            let r1 = w.max(h) * (0.90 - 0.15 * c01);
+            let r1 = w.max(h) * 0.86;
             let r2 = r1 * 0.80;
             let mut m = Mesh::with_texture(halo_id);
             m.vertices.reserve(16);
@@ -434,14 +450,14 @@ impl ImmersionFxState {
                 win_rect.left() + w * 0.86,
                 win_rect.top() + h * 0.10,
                 r1,
-                with_alpha(p.acc, a_main),
+                with_alpha(self.last_glow_cols[0], a_main),
             );
             add_halo_oct(
                 &mut m,
                 win_rect.left() + w * 0.08,
                 win_rect.top() + h * 0.95,
                 r2,
-                with_alpha(p.c2, a_sec),
+                with_alpha(self.last_glow_cols[1], a_sec),
             );
             painter.add(Shape::mesh(m));
         }
@@ -551,7 +567,15 @@ impl ImmersionFxState {
         let treble = pulse.treble.clamp(0.0, 1.0);
         let energy = pulse.energy.clamp(0.0, 1.0);
         let time_sec = (now % 10_000_000) as f32 / 1000.0;
-        let theme_k = if p.dark { 1.0 } else { 0.58 };
+        // В светлом режиме графические режимы (Эхо / Орбита) рисуются чистой тушью на бумаге,
+        // а Аврора и вспышка используют светлые пастельные оттенки p.glow без серой грязи.
+        let glow_col = |idx: usize| -> Color32 {
+            match idx % 3 {
+                0 => p.glow,
+                1 => p.glow2,
+                _ => p.glow3,
+            }
+        };
 
         let col = |idx: usize| -> Color32 {
             match idx % 3 {
@@ -619,34 +643,35 @@ impl ImmersionFxState {
         // Цветная полноэкранная вспышка от центра Brain на дропах и сильных бочках (усиливается «Яркостью эффектов»)
         let drop_flash = (drop * 0.85 + pulse.punch(now) * 0.30 * (0.4 + 0.6 * energy)).clamp(0.0, 1.0);
         if drop_flash > 0.02 && d > 0.01 {
-            let flash_a = (drop_flash * (0.07 + 0.14 * fx_pos) * if fxb < 0.0 { 1.0 + fxb } else { 1.0 } * d * theme_k).clamp(0.0, 0.34);
+            let glow_k = if p.dark { 1.0 } else { 0.82 };
+            let flash_a = (drop_flash * (0.07 + 0.14 * fx_pos) * if fxb < 0.0 { 1.0 + fxb } else { 1.0 } * d * glow_k).clamp(0.0, 0.34);
             if flash_a > 0.004 {
                 let mut fm = Mesh::with_texture(halo_id);
                 fm.vertices.reserve(16);
                 fm.indices.reserve(36);
-                add_halo_oct(&mut fm, cx, cy, max_r * (0.85 + 0.20 * drop_flash), with_alpha(p.acc, flash_a));
+                add_halo_oct(&mut fm, cx, cy, max_r * (0.85 + 0.20 * drop_flash), with_alpha(glow_col(0), flash_a));
                 add_halo_oct(
                     &mut fm,
                     cx + (time_sec * 0.4).sin() * w * 0.12,
                     cy + (time_sec * 0.3).cos() * h * 0.10,
                     max_r * 0.65,
-                    with_alpha(p.c2, flash_a * 0.72),
+                    with_alpha(glow_col(1), flash_a * 0.72),
                 );
                 painter.add(Shape::mesh(fm));
             }
         }
 
-        let w_aurora = self.weights[0] * d * theme_k;
+        let w_aurora = self.weights[0] * d * if p.dark { 1.0 } else { 0.80 };
         if w_aurora > 0.01 {
             let mod_k = (1.0 - 0.5 * inhale) * (1.0 - 0.45 * calm);
             let base_a = (0.08 + 0.07 * drop) * amb_mul * w_aurora * mod_k;
             let pulse_a = (0.08 * bass + 0.09 * drop) * flash_mul * w_aurora * mod_k;
-            let r1 = w.min(h) * (0.56 + 0.16 * drop) * (1.0 - 0.04 * p.contrast01());
+            let r1 = w.min(h) * (0.56 + 0.16 * drop);
             let o1x = cx + (time_sec * 0.20).sin() * w * 0.04;
             let o1y = cy + (time_sec * 0.17).cos() * h * 0.04;
             let a1 = (base_a + pulse_a * self.aurora_glow[0]).clamp(0.0, 0.30 + 0.22 * fx_pos);
 
-            let r2 = w.min(h) * (0.52 + 0.14 * drop) * (1.0 - 0.04 * p.contrast01());
+            let r2 = w.min(h) * (0.52 + 0.14 * drop);
             let o2x = win_rect.left() + w * 0.78 + (time_sec * 0.14).cos() * w * 0.05;
             let o2y = win_rect.top() + h * 0.52 + (time_sec * 0.18).sin() * h * 0.08;
             let a2 = (base_a * 0.75 + pulse_a * 0.85 * self.aurora_glow[1]).clamp(0.0, 0.26 + 0.20 * fx_pos);
@@ -654,13 +679,13 @@ impl ImmersionFxState {
             let mut m = Mesh::with_texture(halo_id);
             m.vertices.reserve(16);
             m.indices.reserve(36);
-            add_halo_oct(&mut m, o1x, o1y, r1, with_alpha(p.acc, a1));
-            add_halo_oct(&mut m, o2x, o2y, r2, with_alpha(p.c2, a2));
+            add_halo_oct(&mut m, o1x, o1y, r1, with_alpha(glow_col(0), a1));
+            add_halo_oct(&mut m, o2x, o2y, r2, with_alpha(glow_col(1), a2));
             painter.add(Shape::mesh(m));
         }
 
         // Режим 1: Эхо — одиночные тонкие кольца-волны от центра Brain (одним лёгким Mesh без тесселяции egui)
-        let w_echo = (self.weights[1] + 0.30 * drop) * d * theme_k;
+        let w_echo = (self.weights[1] + 0.30 * drop) * d;
         if w_echo > 0.01 {
             let mut ring_mesh = Mesh::default();
             for ring in &mut self.rings {
@@ -704,7 +729,7 @@ impl ImmersionFxState {
         }
 
         // Режим 2: Орбита — две спектральные дуги вокруг ядра (бас и верха), одним Mesh без Vec-аллокаций
-        let w_orbit = self.weights[2] * d * theme_k;
+        let w_orbit = self.weights[2] * d;
         if w_orbit > 0.01 {
             self.orbit_angle += dt
                 * (0.16 + 0.36 * drop + 0.16 * tension)
@@ -950,14 +975,19 @@ impl ImmersionFxState {
             let dist = idx as f32 - s;
             let ad = dist.abs();
             let focus = smooth01(1.0 - ad);
+            let a_prev = if p.dark { 0.36 } else { 0.48 };
+            let a_next = if p.dark { 0.44 } else { 0.54 };
+            let a_far_prev = if p.dark { 0.14 } else { 0.22 };
+            let a_far_next = if p.dark { 0.17 } else { 0.26 };
             let raw_alpha = if ad <= 1.0 {
-                1.0 - (1.0 - if dist < 0.0 { 0.36 } else { 0.44 }) * smooth01(ad)
+                1.0 - (1.0 - if dist < 0.0 { a_prev } else { a_next }) * smooth01(ad)
             } else if ad <= 2.0 {
-                let from = if dist < 0.0 { 0.36 } else { 0.44 };
-                let to = if dist < 0.0 { 0.14 } else { 0.17 };
+                let from = if dist < 0.0 { a_prev } else { a_next };
+                let to = if dist < 0.0 { a_far_prev } else { a_far_next };
                 from + (to - from) * smooth01(ad - 1.0)
             } else {
-                (if dist < 0.0 { 0.14 } else { 0.17 }) * (1.0 - smooth01((ad - 2.0) / 0.90))
+                (if dist < 0.0 { a_far_prev } else { a_far_next })
+                    * (1.0 - smooth01((ad - 2.0) / 0.90))
             };
             let base_alpha =
                 (raw_alpha * (1.0 - (1.0 - focus) * 0.24 * drop) * eased).clamp(0.0, 1.0);

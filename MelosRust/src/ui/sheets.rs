@@ -2589,9 +2589,17 @@ impl SheetsState {
                     self.eq_menu_just_closed = false;
                 }
 
-                let panel_bg = lerp_c(p.bg, with_alpha(p.card2, 1.0), 0.94);
+                let panel_bg = lerp_c(p.bg, with_alpha(p.card2, 1.0), 0.96);
+                let panel_cr = CornerRadius::same(R_LG as u8);
                 ui.painter()
-                    .rect_filled(panel_rect, CornerRadius::same(R_LG as u8), panel_bg);
+                    .add(Shape::from(p.popup_shadow().as_shape(panel_rect, panel_cr)));
+                ui.painter().rect(
+                    panel_rect,
+                    panel_cr,
+                    panel_bg,
+                    p.popup_stroke(),
+                    egui::StrokeKind::Inside,
+                );
                 let _ = ui.interact(panel_rect, Id::new("eq_panel_block"), Sense::click());
 
                 let inner = panel_rect.shrink(14.0);
@@ -2604,15 +2612,25 @@ impl SheetsState {
                         ui.allocate_exact_size(Vec2::new(drop_w, 42.0), Sense::click());
                     let dresp = dresp.on_hover_cursor(CursorIcon::PointingHand);
                     menu_anchor = dr;
+                    let base_d = if p.dark { p.card } else { p.chip };
                     let dbg = if self.eq_menu_open {
-                        lerp_c(p.card, p.acc, 0.12)
+                        lerp_c(base_d, p.acc, 0.12)
                     } else if dresp.hovered() {
-                        lerp_c(p.card, p.txt, 0.05)
+                        lerp_c(base_d, p.txt, 0.05)
                     } else {
-                        p.card
+                        base_d
                     };
-                    ui.painter()
-                        .rect_filled(dr, CornerRadius::same(R_MD as u8), dbg);
+                    ui.painter().rect(
+                        dr,
+                        CornerRadius::same(R_MD as u8),
+                        dbg,
+                        if p.dark {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, with_alpha(p.txt, 0.07))
+                        },
+                        egui::StrokeKind::Inside,
+                    );
                     text_trunc(
                         ui.painter(),
                         Pos2::new(dr.left() + 14.0, dr.center().y),
@@ -2652,11 +2670,30 @@ impl SheetsState {
                         if on { p.acc } else { with_alpha(p.txt, 0.16) },
                     );
                     let kx = if on { sw.right() - 12.0 } else { sw.left() + 12.0 };
+                    let kc = Pos2::new(kx, sw.center().y);
+                    if !p.dark {
+                        ui.painter().add(Shape::from(
+                            Shadow {
+                                offset: [0, 1],
+                                blur: 3,
+                                spread: 0,
+                                color: Color32::from_black_alpha(if on { 18 } else { 28 }),
+                            }
+                            .as_shape(Rect::from_center_size(kc, Vec2::splat(17.0)), CornerRadius::same(9)),
+                        ));
+                    }
                     ui.painter().circle_filled(
-                        Pos2::new(kx, sw.center().y),
+                        kc,
                         8.5,
                         if on { p.acc_ink } else { Color32::WHITE },
                     );
+                    if !p.dark && !on {
+                        ui.painter().circle_stroke(
+                            kc,
+                            8.5,
+                            Stroke::new(0.5_f32, with_alpha(Color32::BLACK, 0.12)),
+                        );
+                    }
                     if sw_resp.clicked() {
                         PLAYER.set_eq_on(!on);
                     }
@@ -2721,6 +2758,8 @@ impl SheetsState {
                 .show(ctx, |ui| {
                     egui::Frame::NONE
                         .fill(with_alpha(p.card2, 1.0))
+                        .stroke(p.popup_stroke())
+                        .shadow(p.popup_shadow())
                         .corner_radius(CornerRadius::same(R_MD as u8))
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
@@ -3057,8 +3096,8 @@ fn paint_rainbow_disc(painter: &egui::Painter, center: Pos2, rad: f32) {
 
 
 fn sub_ink(p: &Palette) -> Color32 {
-    let base = if p.dark { 0.54 } else { 0.56 };
-    with_alpha(p.txt, base + 0.22 * p.contrast01())
+    let base = if p.dark { 0.56 } else { 0.62 };
+    with_alpha(p.txt, base + 0.10 * p.contrast01())
 }
 
 fn fmt_listened_short(ms: u64) -> String {
@@ -3276,13 +3315,24 @@ fn settings_seg<T: PartialEq + Copy>(
             } else {
                 p.card
             };
+            if !p.dark {
+                ui.painter().add(Shape::from(
+                    Shadow {
+                        offset: [0, 1],
+                        blur: 3,
+                        spread: 0,
+                        color: Color32::from_black_alpha(18),
+                    }
+                    .as_shape(rect, CornerRadius::same(7)),
+                ));
+            }
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(7), active_bg);
             if !p.dark {
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(7),
-                    Stroke::new(0.5_f32, with_alpha(p.txt, 0.10)),
+                    Stroke::new(0.5_f32, with_alpha(p.txt, 0.09)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -3429,12 +3479,24 @@ fn step_slider_row(
             8.0
         };
         let knob_col = lerp_c(Color32::WHITE, p.acc_ink, fill_a);
-        painter.circle_filled(Pos2::new(tx, cy), knob_r, knob_col);
+        let kc = Pos2::new(tx, cy);
+        if !p.dark {
+            painter.add(Shape::from(
+                Shadow {
+                    offset: [0, 1],
+                    blur: 3,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if fill_a > 0.5 { 18 } else { 28 }),
+                }
+                .as_shape(Rect::from_center_size(kc, Vec2::splat(knob_r * 2.0)), CornerRadius::same(knob_r.round() as u8)),
+            ));
+        }
+        painter.circle_filled(kc, knob_r, knob_col);
         if !p.dark && fill_a < 0.1 {
             painter.circle_stroke(
-                Pos2::new(tx, cy),
+                kc,
                 knob_r,
-                Stroke::new(0.5_f32, with_alpha(Color32::BLACK, 0.08)),
+                Stroke::new(0.5_f32, with_alpha(Color32::BLACK, 0.12)),
             );
         }
     };

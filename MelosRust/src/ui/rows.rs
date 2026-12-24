@@ -240,6 +240,8 @@ pub fn sort_pill(
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(with_alpha(p.card2, 1.0))
+                    .stroke(p.popup_stroke())
+                    .shadow(p.popup_shadow())
                     .corner_radius(CornerRadius::same(R_MD as u8))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {

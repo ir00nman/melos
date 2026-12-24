@@ -143,10 +143,15 @@ impl PaletteState {
                     }
                 }
 
-                ui.painter().rect_filled(
+                let box_cr = CornerRadius::same(R_LG as u8);
+                ui.painter()
+                    .add(egui::Shape::from(p.popup_shadow().as_shape(box_rect, box_cr)));
+                ui.painter().rect(
                     box_rect,
-                    CornerRadius::same(R_LG as u8),
+                    box_cr,
                     with_alpha(p.card2, 1.0),
+                    p.popup_stroke(),
+                    egui::StrokeKind::Inside,
                 );
                 let _ = ui.interact(box_rect, Id::new("cmd_palette_block"), Sense::click());
 

@@ -204,17 +204,17 @@ impl MelosApp {
         let initial_bg = if initial_dark {
             Color32::from_rgb(0x0A, 0x0A, 0x0A)
         } else {
-            Color32::WHITE
+            Color32::from_rgb(0xEC, 0xEE, 0xF2)
         };
         let initial_bd = if initial_dark {
-            Color32::from_rgb(0x2B, 0x2B, 0x2B)
+            Color32::from_rgb(0x2E, 0x2E, 0x2E)
         } else {
-            Color32::from_rgb(0xD4, 0xD4, 0xD4)
+            Color32::from_rgb(0xD4, 0xD8, 0xE0)
         };
         let initial_txt = if initial_dark {
-            Color32::from_rgb(0xF7, 0xF7, 0xF7)
+            Color32::from_rgb(0xF5, 0xF5, 0xF5)
         } else {
-            Color32::from_rgb(0x0E, 0x0E, 0x0E)
+            Color32::from_rgb(0x14, 0x14, 0x18)
         };
         cc.egui_ctx.set_theme(if initial_dark {
             egui::Theme::Dark
@@ -804,6 +804,8 @@ impl MelosApp {
                 let [cr, cg, cb, _] = to_straight_srgba(p.card2);
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(cr, cg, cb))
+                    .stroke(p.popup_stroke())
+                    .shadow(p.popup_shadow())
                     .corner_radius(CornerRadius::same(R_LG as u8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -1297,17 +1299,37 @@ impl eframe::App for MelosApp {
 
                 if imm_host {
                     if chrome_alpha > 0.005 {
+                        let cr_stage = CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: R_LG as u8,
+                            se: R_LG as u8,
+                        };
                         let card_col = mul_alpha(p.card, chrome_alpha);
-                        ui.painter().rect_filled(
-                            stage_rect,
-                            CornerRadius {
-                                nw: 0,
-                                sw: 0,
-                                ne: R_LG as u8,
-                                se: R_LG as u8,
-                            },
-                            card_col,
-                        );
+                        if let Some(mut sh) = p.card_shadow() {
+                            sh.color = mul_alpha(sh.color, chrome_alpha);
+                            let sc = ui.painter_at(Rect::from_min_max(
+                                Pos2::new(stage_rect.left(), full.top()),
+                                full.max,
+                            ));
+                            sc.add(egui::Shape::from(sh.as_shape(stage_rect, cr_stage)));
+                        }
+                        ui.painter().rect_filled(stage_rect, cr_stage, card_col);
+                        if !p.dark {
+                            let st_p = ui.painter_at(Rect::from_min_max(
+                                Pos2::new(stage_rect.left() + 1.0, stage_rect.top() - 1.0),
+                                Pos2::new(stage_rect.right() + 1.0, stage_rect.bottom() + 1.0),
+                            ));
+                            st_p.rect_stroke(
+                                stage_rect,
+                                cr_stage,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    mul_alpha(p.card_stroke().color, chrome_alpha),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                     }
                     if self.look.brain {
                         self.brain.draw(
@@ -1392,17 +1414,37 @@ impl eframe::App for MelosApp {
 
                 // 5) Stage (подложка карточки + ненавязчивый фоновый Мозг на подэкранах + активный экран)
                 if !imm_host && chrome_alpha > 0.01 {
+                    let cr_stage = CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: R_LG as u8,
+                        se: R_LG as u8,
+                    };
                     let card_col = mul_alpha(p.card, chrome_alpha);
-                    ui.painter().rect_filled(
-                        stage_rect,
-                        CornerRadius {
-                            nw: 0,
-                            sw: 0,
-                            ne: R_LG as u8,
-                            se: R_LG as u8,
-                        },
-                        card_col,
-                    );
+                    if let Some(mut sh) = p.card_shadow() {
+                        sh.color = mul_alpha(sh.color, chrome_alpha);
+                        let sc = ui.painter_at(Rect::from_min_max(
+                            Pos2::new(stage_rect.left(), full.top()),
+                            full.max,
+                        ));
+                        sc.add(egui::Shape::from(sh.as_shape(stage_rect, cr_stage)));
+                    }
+                    ui.painter().rect_filled(stage_rect, cr_stage, card_col);
+                    if !p.dark {
+                        let st_p = ui.painter_at(Rect::from_min_max(
+                            Pos2::new(stage_rect.left() + 1.0, stage_rect.top() - 1.0),
+                            Pos2::new(stage_rect.right() + 1.0, stage_rect.bottom() + 1.0),
+                        ));
+                        st_p.rect_stroke(
+                            stage_rect,
+                            cr_stage,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                mul_alpha(p.card_stroke().color, chrome_alpha),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
 
                 if !on_home && self.look.brain && chrome_alpha > 0.05 {
@@ -1648,6 +1690,14 @@ impl eframe::App for MelosApp {
                             }
                             ui.painter()
                                 .rect_filled(dr_rect, CornerRadius::same(R_LG as u8), p.bg);
+                            if !p.dark {
+                                ui.painter().rect_stroke(
+                                    dr_rect,
+                                    CornerRadius::same(R_LG as u8),
+                                    p.popup_stroke(),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             let _ = ui.interact(dr_rect, Id::new("side_drawer_block"), Sense::click());
                             draw_side_panel(
                                 ui,

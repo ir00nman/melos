@@ -101,6 +101,14 @@ pub fn paint_cover(
         if let Some(tex) = images.get_cover(ctx, u, px.max(64)) {
             let shape = RectShape::filled(rect, cr, Color32::WHITE).with_texture(tex.id(), uv);
             painter.add(shape);
+            if !p.dark {
+                painter.rect_stroke(
+                    rect,
+                    cr,
+                    egui::Stroke::new(0.5_f32, with_alpha(p.txt, 0.08)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             return;
         }
         painter.rect_filled(rect, cr, p.chip);
@@ -568,7 +576,7 @@ pub fn seg<T: PartialEq + Copy>(
 pub fn switch_row(ui: &mut Ui, p: &Palette, label: &str, subtitle: Option<&str>, val: &mut bool) -> bool {
     let mut changed = false;
     let avail_w = ui.available_width();
-    let sub_col = with_alpha(p.txt, (if p.dark { 0.54 } else { 0.56 }) + 0.22 * p.contrast01());
+    let sub_col = with_alpha(p.txt, (if p.dark { 0.56 } else { 0.62 }) + 0.10 * p.contrast01());
     let text_w = (avail_w - 58.0).max(60.0);
     let sub_galley = subtitle.map(|sub| {
         ui.painter()
@@ -626,14 +634,32 @@ pub fn switch_row(ui: &mut Ui, p: &Palette, label: &str, subtitle: Option<&str>,
     let track_col = if *val {
         p.acc
     } else {
-        with_alpha(p.txt, if p.dark { 0.16 } else { 0.14 })
+        with_alpha(p.txt, if p.dark { 0.16 } else { 0.17 })
     };
     ui.painter()
         .rect_filled(sw, CornerRadius::same(11), track_col);
     let knob_x = if *val { sw.right() - 11.0 } else { sw.left() + 11.0 };
     let knob_col = if *val { p.acc_ink } else { Color32::WHITE };
-    ui.painter()
-        .circle_filled(Pos2::new(knob_x, sw.center().y), 8.0, knob_col);
+    let knob_c = Pos2::new(knob_x, sw.center().y);
+    if !p.dark {
+        ui.painter().add(egui::Shape::from(
+            egui::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: Color32::from_black_alpha(if *val { 18 } else { 28 }),
+            }
+            .as_shape(Rect::from_center_size(knob_c, Vec2::splat(16.0)), CornerRadius::same(8)),
+        ));
+    }
+    ui.painter().circle_filled(knob_c, 8.0, knob_col);
+    if !p.dark && !*val {
+        ui.painter().circle_stroke(
+            knob_c,
+            8.0,
+            egui::Stroke::new(0.5_f32, with_alpha(Color32::BLACK, 0.12)),
+        );
+    }
     changed
 }
 
@@ -1120,8 +1146,13 @@ pub fn paint_toasts(ctx: &Context, p: &Palette) {
         let stroke = if t.error {
             egui::Stroke::new(1.0_f32, with_alpha(p.critical, 0.75 * a))
         } else {
-            egui::Stroke::new(1.0_f32, with_alpha(p.txt, 0.08 * a))
+            egui::Stroke::new(1.0_f32, with_alpha(p.txt, if p.dark { 0.08 } else { 0.10 } * a))
         };
+        let mut sh = p.popup_shadow();
+        sh.color = crate::ui::theme::mul_alpha(sh.color, a);
+        painter.add(egui::Shape::from(
+            sh.as_shape(rect, CornerRadius::same(R_BTN as u8)),
+        ));
         painter.rect(
             rect,
             CornerRadius::same(R_BTN as u8),
