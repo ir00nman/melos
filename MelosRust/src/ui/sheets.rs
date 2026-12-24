@@ -1302,6 +1302,15 @@ impl SheetsState {
         ) {
             look.save();
         }
+        if switch_row(
+            ui,
+            p,
+            "Дымка по периметру",
+            None,
+            &mut look.perimeter_haze,
+        ) {
+            look.save();
+        }
         let shift_delta = stepper_row(
             ui,
             p,

@@ -136,6 +136,7 @@ pub struct Look {
     pub brain: bool,
     pub immersion: bool,
     pub fullscreen_click_exit: bool,
+    pub perimeter_haze: bool,
     pub preferred_service: String,
     pub sidebar_collapsed: bool,
     pub pinned_services: Vec<String>,
@@ -180,6 +181,7 @@ impl Look {
             brain: SETTINGS.bool("brain").unwrap_or(true),
             immersion: SETTINGS.bool("immersion").unwrap_or(false),
             fullscreen_click_exit: SETTINGS.bool("immersion.click_exit").unwrap_or(true),
+            perimeter_haze: SETTINGS.bool("fx.perimeter_haze").unwrap_or(false),
             preferred_service: preferred,
             sidebar_collapsed: SETTINGS.bool("sidebar.collapsed").unwrap_or(false),
             pinned_services: pinned,
@@ -212,6 +214,7 @@ impl Look {
         SETTINGS.put_bool("brain", self.brain);
         SETTINGS.put_bool("immersion", self.immersion);
         SETTINGS.put_bool("immersion.click_exit", self.fullscreen_click_exit);
+        SETTINGS.put_bool("fx.perimeter_haze", self.perimeter_haze);
         SETTINGS.put_str("preferred.service", self.preferred_service.clone());
         SETTINGS.put_bool("sidebar.collapsed", self.sidebar_collapsed);
         SETTINGS.put_str("sidebar.services", self.pinned_services.join(","));
@@ -1092,6 +1095,7 @@ mod tests {
             brain: true,
             immersion: false,
             fullscreen_click_exit: true,
+            perimeter_haze: false,
             preferred_service: "ynd".to_string(),
             sidebar_collapsed: false,
             pinned_services: Vec::new(),
@@ -1132,6 +1136,7 @@ mod tests {
             brain: true,
             immersion: false,
             fullscreen_click_exit: true,
+            perimeter_haze: false,
             preferred_service: "ynd".to_string(),
             sidebar_collapsed: false,
             pinned_services: Vec::new(),

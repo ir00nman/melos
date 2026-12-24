@@ -1,4 +1,5 @@
 pub mod brain;
+pub mod haze;
 pub mod icons;
 pub mod images;
 pub mod immersion;

@@ -27,6 +27,7 @@ use crate::ui::screens::ScreensState;
 use crate::ui::search::SearchView;
 use crate::ui::sheets::SheetsState;
 use crate::ui::side_panel::{draw_side_panel, SidePanelState};
+use crate::ui::haze::PerimeterHaze;
 use crate::ui::sidebar::{draw_sidebar, SidebarAnim};
 use crate::ui::state::{
     drain_ui_cmds, ImmersionState, LyricsTracker, NavState, PulseState, Screen, Sheet, SideTab,
@@ -140,6 +141,7 @@ struct MelosApp {
     pulse: PulseState,
     imm: ImmersionState,
     imm_fx: ImmersionFxState,
+    haze: PerimeterHaze,
     lyrics: LyricsTracker,
     brain: BrainEngine,
     dot_cover: DotCoverState,
@@ -240,6 +242,7 @@ impl MelosApp {
             pulse: PulseState::new(),
             imm: ImmersionState::new(),
             imm_fx: ImmersionFxState::new(),
+            haze: PerimeterHaze::new(),
             lyrics: LyricsTracker::new(),
             brain: BrainEngine::new(),
             dot_cover: DotCoverState::new(),
@@ -1266,6 +1269,7 @@ impl eframe::App for MelosApp {
                     );
                     draw_bursts_and_ripples(ctx, &self.pulse, &p);
                     paint_toasts(ctx, &p);
+                    self.haze.reset();
                     return;
                 }
 
@@ -1330,6 +1334,25 @@ impl eframe::App for MelosApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
+                    }
+                    if self.haze.is_active(&self.look) {
+                        let tid = track.as_ref().map(|t| t.media_id.as_str()).unwrap_or("");
+                        let playing = status == DeckStatus::Playing;
+                        let haze_shape = self.haze.build(
+                            full,
+                            &p,
+                            &self.look,
+                            &self.pulse,
+                            &self.imm,
+                            tid,
+                            playing,
+                            dt,
+                        );
+                        if !matches!(haze_shape, egui::Shape::Noop) {
+                            ui.painter_at(portal_clip.unwrap_or(full)).add(haze_shape);
+                        }
+                    } else {
+                        self.haze.reset();
                     }
                     if self.look.brain {
                         self.brain.draw(
@@ -1791,6 +1814,7 @@ impl eframe::App for MelosApp {
             || self.sidebar_anim.is_animating()
             || self.pal_anim.is_animating()
             || self.imm_fx.is_animating(&self.look)
+            || (self.look.motion && self.haze.is_fading())
             || self.side_panel.is_animating()
             || self.dot_cover.is_transitioning()
             || !active_toasts().is_empty();
