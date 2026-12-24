@@ -591,6 +591,8 @@ pub struct PulseState {
 
     structure: BeatStructure,
     last_track_id: String,
+    last_seek_seq: u64,
+    last_sync_shift: i64,
     map_pos: i64,
     last_inhale_drop: i64,
     raw_bands: [f32; BANDS],
@@ -650,36 +652,73 @@ impl PulseState {
             tentacle_press: 0.0,
             structure: BeatStructure::new(),
             last_track_id: String::new(),
+            last_seek_seq: 0,
+            last_sync_shift: 0,
             map_pos: -1,
             last_inhale_drop: -1,
             raw_bands: [0.0; BANDS],
         }
     }
 
+    /// Быстрая огибающая доли: мгновенная атака 8 мс и резкий экспоненциальный спад.
     pub fn beat(&self, now: i64) -> f32 {
         let t = (now - self.beat_at) as f32;
-        if t < 0.0 {
+        if !(0.0..=260.0).contains(&t) {
             return 0.0;
         }
-        if t < 35.0 {
-            let u = t / 35.0;
+        if t < 8.0 {
+            let u = t / 8.0;
             return u * u * (3.0 - 2.0 * u);
         }
-        (1.0 - (t - 35.0) / 300.0).clamp(0.0, 1.0)
+        (-((t - 8.0) / 78.0)).exp().clamp(0.0, 1.0)
     }
 
+    /// Чёткий транзиентный удар: 10 мс атака и быстрый спад (~72 мс τ) без «замыливания» такта.
     pub fn punch(&self, now: i64) -> f32 {
         let t = (now - self.kick_at) as f32;
-        if !(0.0..=345.0).contains(&t) {
+        if !(0.0..=260.0).contains(&t) {
             return 0.0;
         }
-        let shape = if t < 45.0 {
-            let u = t / 45.0;
+        let shape = if t < 10.0 {
+            let u = t / 10.0;
             u * u * (3.0 - 2.0 * u)
         } else {
-            0.5 + 0.5 * ((t - 45.0) / 300.0 * std::f32::consts::PI).cos()
+            (-((t - 10.0) / 68.0)).exp().clamp(0.0, 1.0)
         };
         self.kick_power * shape
+    }
+
+    fn reset_sync_state(&mut self) {
+        self.map_pos = -1;
+        self.last_inhale_drop = -1;
+        self.drop = 0.0;
+        self.drop_at = 0;
+        self.drop_power = 0.0;
+        self.kick = 0.0;
+        self.hat = 0.0;
+        self.kick_at = 0;
+        self.kick_power = 0.0;
+        self.beat_at = 0;
+        self.snare_at = 0;
+        self.snare_power = 0.0;
+        self.hat_at = 0;
+        self.hat_power = 0.0;
+        self.down_at = 0;
+        self.phrase_at = 0;
+        self.section = -1;
+        self.section_at = 0;
+        self.section_energy = 0.6;
+        self.tension = 0.0;
+        self.antic = 0.0;
+        self.buildup = 0.0;
+        self.wave_pulse = 0.0;
+        self.shake = 0.0;
+        self.raw_bands.fill(0.0);
+        self.structure.reset();
+        self.st_calm = 0.0;
+        self.st_tension = 0.0;
+        self.st_drop = 0.0;
+        self.st_inhale = 0.0;
     }
 
     pub fn fire_burst(&mut self, pos: Pos2, color: Color32, power: f32) {
@@ -727,29 +766,24 @@ impl PulseState {
         let status = PLAYER.status();
         let playing = status == DeckStatus::Playing;
         let now = now_ms();
+        let seek_seq = PLAYER.seek_seq();
         let track = PLAYER.current();
         let tid = track.as_ref().map(|t| t.media_id.as_str()).unwrap_or("");
         if tid != self.last_track_id {
             self.last_track_id = tid.to_string();
-            self.map_pos = -1;
-            self.last_inhale_drop = -1;
-            self.drop = 0.0;
-            self.drop_at = 0;
+            self.last_seek_seq = seek_seq;
+            self.last_sync_shift = sync_shift_ms;
             self.outro = 0.0;
-            self.kick_at = 0;
-            self.beat_at = 0;
-            self.snare_at = 0;
-            self.hat_at = 0;
-            self.section = -1;
-            self.section_energy = 0.6;
-            self.tension = 0.0;
-            self.antic = 0.0;
             self.bpm = 0.0;
-            self.structure.reset();
-            self.st_calm = 0.0;
-            self.st_tension = 0.0;
-            self.st_drop = 0.0;
-            self.st_inhale = 0.0;
+            self.energy = 0.0;
+            self.level = 0.0;
+            self.treble = 0.0;
+            self.intensity = 0.0;
+            self.reset_sync_state();
+        } else if seek_seq != self.last_seek_seq || sync_shift_ms != self.last_sync_shift {
+            self.last_seek_seq = seek_seq;
+            self.last_sync_shift = sync_shift_ms;
+            self.reset_sync_state();
         }
 
         let map = if tid.is_empty() {
@@ -759,80 +793,95 @@ impl PulseState {
         };
         self.map_active = map.is_some() && playing;
         let audible_ms = PLAYER.audible_time_ms();
+        // Единый знак компенсации задержки для обоих источников (офлайн TrackMap и живой ANALYZER):
+        // отрицательное sync_shift_ms (например, Bluetooth) откладывает визуальный отклик.
+        let anal_now = now + sync_shift_ms;
+        let map_pos_now = (audible_ms + sync_shift_ms).max(0);
 
-        // Снимаем события живого анализатора (точная сэмпл-позиция уже синхронизирована с ЦАП в Engine)
+        // Снимаем события живого анализатора; когда загружена офлайн-карта (map_active),
+        // она является единственным источником правды, чтобы live-шум не перебивал удары.
         if playing {
-            let map_ref = map.as_ref();
-            ANALYZER.drain_events(now, |ev| match ev {
-                AnalyzerEvent::Kick { at, power } => {
-                    self.kick = self.kick.max(power.clamp(0.3, 1.4));
-                    if !self.map_active {
-                        self.kick_at = at;
-                        self.beat_at = at;
-                        self.kick_power = power;
-                    }
+            ANALYZER.drain_events(anal_now, |ev| {
+                if self.map_active {
+                    return;
                 }
-                AnalyzerEvent::Hat { at, power } => {
-                    self.hat = self.hat.max(power.clamp(0.25, 1.0));
-                    if map_ref.is_none_or(|m| m.hats.is_empty()) {
-                        self.hat_at = at;
-                        self.hat_power = power;
+                match ev {
+                    AnalyzerEvent::Kick { at, power } => {
+                        if power >= 0.34 {
+                            self.kick = self.kick.max(power.clamp(0.34, 1.4));
+                            let at_adj = at - sync_shift_ms;
+                            if at_adj - self.kick_at >= 180 || power > self.kick_power * 1.15 {
+                                self.kick_at = at_adj;
+                                self.beat_at = at_adj;
+                                self.kick_power = power;
+                            }
+                        }
                     }
-                }
-                AnalyzerEvent::Drop { at, power } => {
-                    if !self.map_active {
-                        self.drop_at = at;
+                    AnalyzerEvent::Hat { at, power } => {
+                        if power >= 0.34 {
+                            self.hat = self.hat.max(power.clamp(0.34, 1.0));
+                            let at_adj = at - sync_shift_ms;
+                            if at_adj - self.hat_at >= 95 || power > self.hat_power * 1.15 {
+                                self.hat_at = at_adj;
+                                self.hat_power = power;
+                            }
+                        }
+                    }
+                    AnalyzerEvent::Drop { at, power } => {
+                        self.drop_at = at - sync_shift_ms;
                         self.drop_power = power;
                         self.drop_seq = self.drop_seq.wrapping_add(1);
                     }
                 }
             });
-            let abpm = ANALYZER.bpm();
-            if abpm > 50.0 && abpm < 210.0 {
-                self.bpm = abpm;
+            if !self.map_active {
+                let abpm = ANALYZER.bpm();
+                if abpm > 50.0 && abpm < 210.0 {
+                    self.bpm = abpm;
+                }
             }
         }
 
         let live = ANALYZER.is_live();
-        let frame = if playing { ANALYZER.current(now) } else { None };
-        let map_pos_now = (audible_ms + sync_shift_ms).max(0);
-        // Между живыми FFT-хопами удерживаем предыдущий raw_bands, чтобы спектр не проваливался в ноль.
-        let from_map = frame.is_none()
-            && playing
-            && !live
-            && map.as_ref().is_some_and(|m| m.has_spectrum());
-        if let Some(ref f) = frame {
-            self.raw_bands.copy_from_slice(&f.bands);
-        } else if from_map {
+        let use_map_spec = self.map_active && map.as_ref().is_some_and(|m| m.has_spectrum());
+        let frame = if playing && !use_map_spec {
+            ANALYZER.current(anal_now)
+        } else {
+            None
+        };
+        let from_map = playing && use_map_spec;
+        if from_map {
             if let Some(ref m) = map {
                 m.spectrum_at(map_pos_now, &mut self.raw_bands);
             }
+        } else if let Some(ref f) = frame {
+            self.raw_bands.copy_from_slice(&f.bands);
         } else if !playing || !live {
             self.raw_bands.fill(0.0);
         }
 
         for i in 0..BANDS {
             let t = self.raw_bands[i].clamp(0.0, 1.0);
-            let k = lerp_k(if t > self.bands[i] { 0.45 } else { 0.14 });
+            let k = lerp_k(if t > self.bands[i] { 0.45 } else { 0.16 });
             self.bands[i] += (t - self.bands[i]) * k;
         }
         let raw_bass = (self.raw_bands[0] + self.raw_bands[1] + self.raw_bands[2] + self.raw_bands[3]) * 0.25;
-        self.bass += (raw_bass - self.bass) * lerp_k(if raw_bass > self.bass { 0.35 } else { 0.10 });
+        self.bass += (raw_bass - self.bass) * lerp_k(if raw_bass > self.bass { 0.35 } else { 0.12 });
 
-        if let Some(ref f) = frame {
-            if map.is_none() {
-                self.energy += (f.level * 1.6 - self.energy) * lerp_k(0.012);
-            }
-            self.level += (f.level - self.level) * lerp_k(0.40);
-            self.treble += (f.treble - self.treble) * lerp_k(0.40);
-            self.intensity = f.intensity;
-        } else if from_map {
+        if from_map {
             if let Some(ref m) = map {
                 let lv = m.level_at(map_pos_now);
                 self.level += (lv - self.level) * lerp_k(0.40);
                 let tr: f32 = self.raw_bands[(BANDS - 8)..BANDS].iter().sum::<f32>() / 8.0;
                 self.treble += (tr - self.treble) * lerp_k(0.40);
             }
+        } else if let Some(ref f) = frame {
+            if map.is_none() {
+                self.energy += (f.level * 1.6 - self.energy) * lerp_k(0.012);
+            }
+            self.level += (f.level - self.level) * lerp_k(0.40);
+            self.treble += (f.treble - self.treble) * lerp_k(0.40);
+            self.intensity = f.intensity;
         } else if !playing || !live {
             let dk = 1.0 - lerp_k(0.10);
             self.level *= dk;
@@ -889,7 +938,7 @@ impl PulseState {
             self.st_tension = self.structure.tension;
             self.st_drop = self.structure.drop;
             self.st_inhale = self.structure.inhale;
-            if self.structure.drop_event && map.as_ref().is_none_or(|m| m.drops.is_empty()) {
+            if self.structure.drop_event && !self.map_active {
                 self.drop_at = now;
                 self.drop_power = self.structure.drop_strength.max(0.7);
                 self.drop_seq = self.drop_seq.wrapping_add(1);
@@ -901,18 +950,28 @@ impl PulseState {
             self.st_inhale *= 1.0 - lerp_k(0.20);
         }
 
-        let hold = if self.drop_at > 0 && now - self.drop_at < 4000 {
-            1.0 - ((now - self.drop_at).max(0) as f32 / 4000.0) * 0.3
+        let hold = if self.drop_at > 0 && now - self.drop_at < 2200 {
+            self.drop_power.clamp(0.4, 1.0) * (1.0 - ((now - self.drop_at).max(0) as f32 / 2200.0) * 0.55)
         } else {
             0.0
         };
         let drop_target = if playing {
-            hold.max(if map_drop >= 0.0 { map_drop } else { self.st_drop * 0.9 })
+            hold.max(if map_drop >= 0.0 {
+                map_drop
+            } else if self.map_active {
+                0.0
+            } else {
+                self.st_drop * 0.9
+            })
         } else {
             0.0
         };
-        self.drop += (drop_target - self.drop) * lerp_k(if drop_target > self.drop { 0.30 } else { 0.018 });
-        self.buildup = self.tension.max(self.st_tension);
+        self.drop += (drop_target - self.drop) * lerp_k(if drop_target > self.drop { 0.36 } else { 0.045 });
+        self.buildup = if self.map_active {
+            self.tension
+        } else {
+            self.tension.max(self.st_tension)
+        };
     }
 
     fn apply_track_map(&mut self, map: &TrackMap, pos: i64, now: i64, dt: f32) -> f32 {
@@ -923,28 +982,49 @@ impl PulseState {
             self.bpm = map.bpm;
         }
         let prev = self.map_pos;
-        if prev >= 0 && pos >= prev && pos - prev < 600 {
-            let has_drums = !map.kicks.is_empty();
+        if prev >= 0 && (pos < prev || pos - prev >= 600) {
+            // Защита от скрытого скачка / перемотки без вызова seek_seq
+            self.drop = 0.0;
+            self.drop_at = 0;
+            self.drop_power = 0.0;
+            self.tension = 0.0;
+            self.antic = 0.0;
+            self.last_inhale_drop = -1;
+            self.structure.reset();
+        } else if prev >= 0 && pos >= prev && pos - prev < 600 {
+            let has_drums = !map.kicks.is_empty() || !map.snares.is_empty() || !map.hats.is_empty();
             if has_drums {
-                let scan_hits = |times: &[i64], powers: &[f32], min_gap: i64, last_at: &mut i64, last_pw: &mut f32, beat_also: bool, beat_at: &mut i64| {
+                // Подавление по силе (strongest-wins NMS): слабый призрак не перекрывает сильную бочку
+                let scan_hits = |times: &[i64],
+                                 powers: &[f32],
+                                 min_gap: i64,
+                                 min_pw: f32,
+                                 last_at: &mut i64,
+                                 last_pw: &mut f32,
+                                 beat_also: bool,
+                                 beat_at: &mut i64| {
                     let lo = times.partition_point(|&t| t <= prev);
                     for (i, &t) in times.iter().enumerate().skip(lo) {
                         if t > pos {
                             break;
                         }
+                        let pw = powers.get(i).copied().unwrap_or(0.6);
+                        if pw < min_pw {
+                            continue;
+                        }
                         let at = now - (pos - t);
-                        if at - *last_at >= min_gap {
+                        if at - *last_at >= min_gap || pw > *last_pw * 1.15 {
                             *last_at = at;
-                            *last_pw = powers.get(i).copied().unwrap_or(0.6);
+                            *last_pw = pw;
                             if beat_also {
                                 *beat_at = at;
                             }
                         }
                     }
                 };
-                scan_hits(&map.kicks, &map.kick_power, 210, &mut self.kick_at, &mut self.kick_power, true, &mut self.beat_at);
-                scan_hits(&map.snares, &map.snare_power, 260, &mut self.snare_at, &mut self.snare_power, false, &mut self.beat_at);
-                scan_hits(&map.hats, &map.hat_power, 110, &mut self.hat_at, &mut self.hat_power, false, &mut self.beat_at);
+                scan_hits(&map.kicks, &map.kick_power, 190, 0.36, &mut self.kick_at, &mut self.kick_power, true, &mut self.beat_at);
+                scan_hits(&map.snares, &map.snare_power, 220, 0.36, &mut self.snare_at, &mut self.snare_power, false, &mut self.beat_at);
+                scan_hits(&map.hats, &map.hat_power, 100, 0.34, &mut self.hat_at, &mut self.hat_power, false, &mut self.beat_at);
             }
 
             let lo = map.beats.partition_point(|&t| t <= prev);
@@ -952,16 +1032,14 @@ impl PulseState {
                 if map.beats[b] > pos {
                     break;
                 }
-                let strength = map.strength.get(b).copied().unwrap_or(0.6);
                 let is_down = map.downbeat.get(b).copied().unwrap_or(false);
-                if !has_drums && (strength >= 0.45 || is_down) {
-                    let at = now - (pos - map.beats[b]);
-                    self.kick_at = at;
-                    self.beat_at = at;
-                    self.kick_power = strength * if is_down { 1.0 } else { 0.72 };
-                }
+                // На треках без барабанов не имитируем бочку на каждой доле —
+                // отмечаем только реальную смену такта для плавного дыхания и фраз.
                 if is_down {
                     self.down_at = now - (pos - map.beats[b]);
+                    if !has_drums {
+                        self.beat_at = self.down_at;
+                    }
                     let sec_i = map.section_at(map.beats[b]);
                     let start = if sec_i >= 0 {
                         map.sections.get(sec_i as usize).copied().unwrap_or(0)

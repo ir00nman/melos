@@ -1820,9 +1820,15 @@ impl eframe::App for MelosApp {
             || !active_toasts().is_empty();
         let idle_brain = self.look.motion && self.look.brain && (compact || on_home);
         if !focused {
-            // В фоне (под другими окнами) хватает ~20 FPS для прогресса/мини-плеера вместо 120 FPS
+            // Пока играет музыка и виден Мозг / мини-плеер, держим ~60 FPS ради точного попадания в бит;
+            // иначе экономим ресурсы на ~20 FPS.
             if active_anim {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                let ms = if status == DeckStatus::Playing && (on_home || compact) && self.look.brain && self.look.motion {
+                    16
+                } else {
+                    50
+                };
+                ctx.request_repaint_after(std::time::Duration::from_millis(ms));
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }

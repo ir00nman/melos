@@ -133,6 +133,7 @@ pub struct Player {
     rev: AtomicU64,
     last_end_handled: AtomicU64,
     fallback_tried_gen: AtomicU64,
+    seek_seq: AtomicU64,
     last_play_tick: parking_lot::Mutex<Option<std::time::Instant>>,
     like_gens: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
     murglar_eq_cache: parking_lot::Mutex<Option<(std::time::Instant, bool)>>,
@@ -235,6 +236,7 @@ impl Player {
             rev: AtomicU64::new(1),
             last_end_handled: AtomicU64::new(0),
             fallback_tried_gen: AtomicU64::new(0),
+            seek_seq: AtomicU64::new(0),
             last_play_tick: parking_lot::Mutex::new(None),
             like_gens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             murglar_eq_cache: parking_lot::Mutex::new(None),
@@ -595,6 +597,7 @@ impl Player {
                 self.engine.remove_deck(&prev_xf);
             }
         }
+        TRACK_ANALYSIS.request(&track.media_id, &url, is_hls, ua.as_deref());
 
         // Ждём пока новый трек откроется и начнёт играть (до 4 с), чтобы не было дыры тишины
         let wait_start = now_ms();
@@ -725,8 +728,7 @@ impl Player {
             self.engine.stop_all_except(&new_deck);
             new_deck.set_replay_gain(target_gain);
             new_deck.set_fade_gain(1.0);
-            new_deck.set_feed_analyzer(true);
-            g.deck = Some(new_deck);
+            g.deck = Some(new_deck.clone());
             g.xf_deck = None;
             g.status_override = None;
             g.index = final_idx as isize;
@@ -738,7 +740,7 @@ impl Player {
             self.notify_service_event(ot, false, old_played.max(ot.duration_ms));
         }
         ANALYZER.flush();
-        TRACK_ANALYSIS.request(&track.media_id, &url, is_hls, ua.as_deref());
+        new_deck.set_feed_analyzer(true);
         LIBRARY.history.add_first(track.to_snap());
         crate::library::STATS.record_play(&track);
         self.notify_service_event(&track, true, 0);
@@ -800,6 +802,9 @@ impl Player {
     #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.rev.load(Ordering::Relaxed)
+    }
+    pub fn seek_seq(&self) -> u64 {
+        self.seek_seq.load(Ordering::Acquire)
     }
     pub fn current(&self) -> Option<Track> {
         let g = self.inner.read();
@@ -1580,6 +1585,7 @@ impl Player {
         if let Some(ref d) = g.deck {
             d.seek(clamped);
         }
+        self.seek_seq.fetch_add(1, Ordering::Release);
     }
 
     pub fn seek_by(&self, delta_ms: i64) {
@@ -2280,5 +2286,20 @@ mod tests {
             assert_eq!(g.index, 1);
             assert_eq!(g.order, vec![1, 0, 2]);
         }
+    }
+
+    #[test]
+    fn seek_bumps_seek_seq() {
+        let p = Player::new();
+        {
+            let mut g = p.inner.write();
+            g.queue = vec![dummy_track("t1", "Seekable")];
+            g.index = 0;
+        }
+        let s0 = p.seek_seq();
+        p.seek(12_000);
+        assert_eq!(p.seek_seq(), s0 + 1);
+        p.seek_by(3_000);
+        assert_eq!(p.seek_seq(), s0 + 2);
     }
 }

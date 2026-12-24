@@ -1319,7 +1319,7 @@ impl SheetsState {
             &format!("{} мс", look.sync_shift_ms),
         );
         if shift_delta != 0 {
-            look.sync_shift_ms = (look.sync_shift_ms + shift_delta as i64 * 20).clamp(-400, 400);
+            look.sync_shift_ms = (look.sync_shift_ms + shift_delta as i64 * 5).clamp(-400, 400);
             look.save();
         }
 

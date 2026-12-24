@@ -235,6 +235,11 @@ impl RateGate {
             last: 0,
         }
     }
+    fn reset(&mut self) {
+        self.times.fill(0);
+        self.cursor = 0;
+        self.last = 0;
+    }
     fn ok(&mut self, now: i64) -> bool {
         if now - self.last < self.min_gap || now - self.times[self.cursor] < 1000 {
             return false;
@@ -536,9 +541,9 @@ impl Choreo {
             face_rot: 0,
             snare_rot: 0,
             hat_idx: 0,
-            kick_gate: RateGate::new(320, 3),
-            snare_gate: RateGate::new(460, 2),
-            hat_gate: RateGate::new(260, 3),
+            kick_gate: RateGate::new(200, 5),
+            snare_gate: RateGate::new(230, 4),
+            hat_gate: RateGate::new(110, 6),
         }
     }
 
@@ -558,6 +563,18 @@ impl Choreo {
         self.scan_on = false;
         self.stiff_until = 0;
         self.last_drop_kick = 0;
+        self.last_kick = 0;
+        self.last_snare = 0;
+        self.last_hat = 0;
+        self.last_down = 0;
+        self.last_phrase = 0;
+        self.last_section = 0;
+        self.last_face_wave = 0;
+        self.last_scan = 0;
+        self.last_kick_face = 0;
+        self.kick_gate.reset();
+        self.snare_gate.reset();
+        self.hat_gate.reset();
     }
 
     fn rand_unit(&mut self) -> [f32; 3] {
@@ -698,14 +715,14 @@ impl Choreo {
         let dt = dt0.clamp(0.001, 0.05);
         let tsec = (now % 1_000_000) as f32 / 1000.0;
 
-        let dg = (-dt * 5.2).exp();
+        let dg = (-dt * 7.8).exp();
         for g in &mut self.glow {
             *g *= dg;
             if *g < 0.01 {
                 *g = 0.0;
             }
         }
-        let dn = (-dt * 5.0).exp();
+        let dn = (-dt * 7.2).exp();
         for ng in &mut self.node_glow {
             *ng *= dn;
         }
@@ -718,42 +735,42 @@ impl Choreo {
         let hush = on && tension > 0.2;
         let big = self.scan_on || now - self.last_drop_kick < 1400 || now - self.last_face_wave < 1000;
 
-        // 1) Бочка — ровно одна грань внутреннего додекаэдра
-        if on && pulse.kick_at != self.last_kick && now - pulse.kick_at < 150 {
+        // 1) Бочка — ровно одна грань внутреннего додекаэдра (чёткий отклик только на подтверждённый сильный удар)
+        if on && pulse.kick_at != self.last_kick && now - pulse.kick_at < 180 {
             self.last_kick = pulse.kick_at;
-            let kp = pulse.kick_power.clamp(0.0, 1.2) * (0.45 + 0.55 * k);
-            if kp > 0.34 && !self.d_faces.is_empty() && !big && self.kick_gate.ok(now) {
-                self.last_kick_face = now;
+            let kp = pulse.kick_power.clamp(0.0, 1.2) * (0.55 + 0.45 * k);
+            if kp > 0.42 && !self.d_faces.is_empty() && !big && self.kick_gate.ok(now) {
+                self.last_kick_face = pulse.kick_at;
                 let fi = (self.face_rot * 5 + 3) % self.d_faces.len();
                 self.face_rot += 1;
-                let amp = (0.8 + 0.2 * kp.min(1.0)) * if hush { 0.6 } else { 1.0 };
-                self.add_face(fi, now, 340.0, amp);
+                let amp = (0.85 + 0.15 * kp.min(1.0)) * if hush { 0.6 } else { 1.0 };
+                self.add_face(fi, pulse.kick_at, 220.0, amp);
             }
         }
-        // 2) Малый барабан — две спицы к ядру (молчит 110 мс после бочки)
-        if on && pulse.snare_at != self.last_snare && now - pulse.snare_at < 150 {
+        // 2) Малый барабан — две спицы к ядру (молчит 95 мс после бочки)
+        if on && pulse.snare_at != self.last_snare && now - pulse.snare_at < 180 {
             self.last_snare = pulse.snare_at;
-            let sp = pulse.snare_power.clamp(0.0, 1.2) * (0.45 + 0.55 * k);
-            if sp > 0.32 && !big && now - self.last_kick_face > 110 && self.snare_gate.ok(now) {
+            let sp = pulse.snare_power.clamp(0.0, 1.2) * (0.55 + 0.45 * k);
+            if sp > 0.40 && !big && now - self.last_kick_face > 95 && self.snare_gate.ok(now) {
                 let hs = if hush { 0.6 } else { 1.0 };
                 if !self.spoke_edges.is_empty() {
                     for j in 0..2 {
                         let e = self.spoke_edges[(self.snare_rot * 2 + j) % self.spoke_edges.len()];
-                        self.glow[e] = self.glow[e].max(0.78 * sp.min(1.0) * hs);
+                        self.glow[e] = self.glow[e].max(0.82 * sp.min(1.0) * hs);
                     }
                 }
                 self.snare_rot += 1;
             }
         }
-        // 3) Струнные / хэт — ровно одно ребро внешней оболочки (чистый штрих без вспышек вершин)
-        if on && pulse.hat_at != self.last_hat && now - pulse.hat_at < 120 {
+        // 3) Хэт — ровно одно ребро внешней оболочки (короткий чистый штрих)
+        if on && pulse.hat_at != self.last_hat && now - pulse.hat_at < 140 {
             self.last_hat = pulse.hat_at;
             let hp = pulse.hat_power.clamp(0.0, 1.2) * (0.55 + 0.45 * k);
-            if hp > 0.34 && !big && !self.outer_edges.is_empty() && self.hat_gate.ok(now) {
+            if hp > 0.42 && !big && !self.outer_edges.is_empty() && self.hat_gate.ok(now) {
                 let hs = if hush { 0.5 } else { 1.0 };
                 let e = self.outer_edges[(self.hat_idx * 11) % self.outer_edges.len()];
                 self.hat_idx += 1;
-                self.glow[e] = self.glow[e].max((0.62 + 0.30 * hp.min(1.0)) * hs);
+                self.glow[e] = self.glow[e].max((0.58 + 0.30 * hp.min(1.0)) * hs);
             }
         }
         if on && pulse.down_at != self.last_down && now - pulse.down_at < 300 {
@@ -1768,6 +1785,13 @@ impl BrainEngine {
             self.scrub_dir = 0.0;
             self.drop_kick_at = 0;
             self.last_drop_seq = pulse.drop_seq;
+            self.last_drop_at = pulse.drop_at;
+            self.last_kick_seen = pulse.kick_at;
+            self.shock_at = 0;
+            self.shock_power = 0.0;
+            self.last_section_at = 0;
+            self.last_phrase_at = 0;
+            self.last_down_at = 0;
             self.spin.reset();
             self.choreo.reset();
             if had_track && motion {
@@ -1808,9 +1832,9 @@ impl BrainEngine {
         let fade = 1.0 - rest_k;
 
         let bass = if playing { pulse.bass } else { 0.0 };
-        let st_d = if playing && motion { pulse.st_drop } else { 0.0 };
+        let st_d = if playing && motion && !pulse.map_active { pulse.st_drop } else { 0.0 };
         let drop = if motion { pulse.drop.max(st_d) * fade } else { 0.0 };
-        let punch = if motion { pulse.punch(now) * (1.0 + 0.8 * drop) * fade } else { 0.0 };
+        let punch = if motion { pulse.punch(now) * (1.0 + 0.6 * drop) * fade } else { 0.0 };
 
         // Ударная волна (3D-пульсация) от центра — редко: только сильная бочка и не чаще раза в ~1,3 с
         if playing && motion && pulse.kick_at != self.last_kick_seen {
@@ -1823,7 +1847,15 @@ impl BrainEngine {
         let kick_t = (now - self.shock_at) as f32 / 1000.0;
         let kick_front = kick_t / 0.32 * 1.4;
         let energy = if playing { pulse.energy.clamp(0.0, 1.0) } else { 0.0 };
-        let tension = if motion { pulse.tension.max(pulse.st_tension) * fade } else { 0.0 };
+        let tension = if motion {
+            if pulse.map_active {
+                pulse.tension * fade
+            } else {
+                pulse.tension.max(pulse.st_tension) * fade
+            }
+        } else {
+            0.0
+        };
         let inhale = if motion { pulse.st_inhale * fade } else { 0.0 };
         let kick_amp = if playing && motion && (0.0..=0.45).contains(&kick_t) {
             self.shock_power * (0.04 + 0.08 * energy + 0.15 * drop) * (1.0 - kick_t / 0.45)
@@ -1981,13 +2013,13 @@ impl BrainEngine {
             self.walkers.clear();
         } else {
             let (count, speed) = if now < self.think_until || loading {
-                (28usize, 3.4_f32)
+                (6usize, 2.0_f32)
             } else if playing {
-                let c = ((2.0 + energy * 3.0 + drop * 2.0) * (1.0 - 0.5 * calm) * (1.0 - 0.8 * outro))
-                    as usize;
-                (c.clamp(2, 6), (1.35 + energy * 0.45 + drop * 0.5) * (1.0 - 0.3 * calm))
+                // Во время музыки минимум фонового шума, чтобы настоящие удары читались с кристальной точностью
+                let c = if drop > 0.35 { 2usize } else { 1usize };
+                (c, (1.15 + energy * 0.30) * (1.0 - 0.3 * calm))
             } else {
-                (4, 1.9)
+                (3, 1.6)
             };
             while self.walkers.len() > count {
                 self.walkers.pop();
@@ -2218,18 +2250,16 @@ impl BrainEngine {
             self.rewire_front = rw_front;
         }
 
-        let core_jit = 0.008 * live * (1.0 + bass * 0.9 + drop * 0.9);
-        let core_swell = 1.0 + bass * 0.22 + punch * 0.12;
+        let core_jit = 0.004 * live * (0.4 + punch * 0.9 + drop * 0.6);
+        let core_swell = 1.0 + punch * 0.16;
         let core_absorb = self.absorb.as_ref().is_some_and(|ab| {
             let f = (now - ab.start) as f32 / ABSORB_MS;
             f > GROW_F && f < PULL_F
         });
-        let core_mood_mul = 0.75 + 0.25 * m_core * (1.0 + 0.25 * (time * 3.2).sin() * (m_core - 1.2).max(0.0));
-        let core_bpm_mul = if playing && pulse.bpm > 0.0 {
-            let breath = if calm > 0.5 { 0.5 } else { 1.0 };
-            let ph = ((now as f64 / 60_000.0) * pulse.bpm as f64 * breath * std::f64::consts::TAU)
-                .rem_euclid(std::f64::consts::TAU) as f32;
-            0.88 + 0.24 * (0.5 + 0.5 * ph.sin())
+        let core_mood_mul = 0.78 + 0.22 * m_core * (1.0 + 0.20 * (time * 3.2).sin() * (m_core - 1.2).max(0.0));
+        // Дыхание ядра привязано к реальному удару pulse.beat(now), а не к произвольным системным часам
+        let core_bpm_mul = if playing {
+            0.94 + 0.16 * pulse.beat(now)
         } else {
             1.0
         };
@@ -2353,7 +2383,7 @@ impl BrainEngine {
                 }
                 let gl = self.choreo.glow[ei];
                 if gl > 0.02 {
-                    v = v.max(1.35 + 0.65 * gl);
+                    v = v.max(1.0 + 0.90 * gl);
                 }
                 if self.choreo.scan_on {
                     let dd = self.choreo.scan_s
@@ -2492,15 +2522,15 @@ impl BrainEngine {
             let band = if playing { pulse.bands[nd_band] } else { 0.0 };
             let cg = self.choreo.node_glow[i];
             let r = (nd_size * 0.62
-                + (time * 1.6 + nd_beat).sin() * 0.2
-                + if (0.0..=1.0).contains(&fr) { 0.5 * (1.0 - fr) } else { 0.0 }
-                + band * (0.3 + 0.7 * drop)
+                + if !playing { (time * 1.4 + nd_beat).sin() * 0.12 } else { 0.0 }
+                + if (0.0..=1.0).contains(&fr) { 0.55 * (1.0 - fr) * (1.0 - fr) } else { 0.0 }
+                + band * (0.12 + 0.28 * drop)
                 + cg * 0.45)
                 * pkk;
             let g0x = (px * inv_cell).floor() as i32;
             let g0y = (py * inv_cell).floor() as i32;
             let ri = r.ceil() as i32;
-            let mut node_v = 1.05_f32;
+            let mut node_v = 1.02_f32;
             if rw_front >= 0.0 && nd_appear > rw_front {
                 node_v = 0.6;
             }
@@ -2511,9 +2541,10 @@ impl BrainEngine {
                 }
             }
             if (0.0..1.0).contains(&fr) {
-                let fv = if fr < 0.45 { 1.75 } else { 1.75 - 0.6 * (fr - 0.45) / 0.55 };
+                let env = (1.0 - fr) * (1.0 - fr);
+                let fv = 1.05 + 0.72 * env;
                 node_v = node_v.max(fv);
-                self.halos.push([px, py, cell * (5.0 + nd_size * 2.0) * pkk, 1.2 * (1.0 - fr)]);
+                self.halos.push([px, py, cell * (5.0 + nd_size * 2.0) * pkk, 1.15 * env]);
             }
             if cg > 0.05 {
                 node_v = node_v.max(1.05 + 0.7 * cg);

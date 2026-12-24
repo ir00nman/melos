@@ -1,4 +1,4 @@
-use crate::audio::track_analysis::{SPEC_BANDS, SPEC_MS};
+use crate::audio::track_analysis::{SPEC_BANDS, SPEC_MS, SPEC_OFFSET_MS};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
@@ -16,8 +16,9 @@ pub struct DropResult {
     pub strength: Vec<f32>,
 }
 
-const THRESHOLD: f64 = 0.34;
-const MIN_THRESHOLD: f64 = 0.20;
+const THRESHOLD: f64 = 0.36;
+const MIN_THRESHOLD: f64 = 0.30;
+const LYRIC_PRIOR_CAP: f64 = 0.12;
 const W_BASS: f64 = 0.24;
 const W_CONTRAST: f64 = 0.20;
 const W_VOCAL: f64 = 0.05;
@@ -144,9 +145,14 @@ impl Feat {
         Self { n, all, low, mid, high, voc, cent, flux, width, lflux, band }
     }
 
+    #[inline]
+    fn ms_to_frame(&self, ms: i64) -> isize {
+        ((ms as f32 - SPEC_OFFSET_MS) / SPEC_MS).round() as isize
+    }
+
     fn mean(&self, p: &[f64], a: i64, b: i64) -> f64 {
-        let fa = ((a as f32 / SPEC_MS) as isize).clamp(0, self.n as isize) as usize;
-        let fb = ((b as f32 / SPEC_MS) as isize).clamp(0, self.n as isize) as usize;
+        let fa = self.ms_to_frame(a).clamp(0, self.n as isize) as usize;
+        let fb = self.ms_to_frame(b).clamp(0, self.n as isize) as usize;
         if fb <= fa {
             0.0
         } else {
@@ -241,7 +247,7 @@ pub fn lyric_prior(bars: &[i64], lines: &[LyricTiming]) -> Vec<f64> {
     pr
 }
 
-/// 1-to-1 port of Kotlin `DropDetector.detect`.
+/// Offline bar/beat-aligned drop detector with bounded lyric prior and 2-bar quiet exit.
 pub fn detect(
     bars: &[i64],
     feat: &[u8],
@@ -279,8 +285,8 @@ pub fn detect(
             } else {
                 let e = bars[(i + 4).min(nb - 1)];
                 let mut v = [0.0; SPEC_BANDS];
-                for b in 0..SPEC_BANDS {
-                    v[b] = f.mean(&f.band[b], bars[i], e);
+                for (b, slot) in v.iter_mut().enumerate() {
+                    *slot = f.mean(&f.band[b], bars[i], e);
                 }
                 Some(v)
             }
@@ -393,11 +399,19 @@ pub fn detect(
         }
     }
 
+    // Cap lyric_prior at <= 0.12, strictly gated by sharp & bass (never bypass bass/contrast)
     if let Some(ls) = lyrics {
         let prior = lyric_prior(bars, ls);
         for i in 0..nb {
             if prior[i] > 0.0 {
-                raw[i] += 0.35 * prior[i] * clip01((after_rel[i] + 12.0) / 6.0);
+                let bass_gate = clip01(parts[i][0] / 0.25);
+                let sharp_gate = parts[i][9];
+                let rel_gate = clip01((after_rel[i] + 12.0) / 6.0);
+                let bonus = (LYRIC_PRIOR_CAP * prior[i]).min(LYRIC_PRIOR_CAP)
+                    * sharp_gate
+                    * bass_gate
+                    * rel_gate;
+                raw[i] += bonus;
             }
         }
     }
@@ -424,7 +438,13 @@ pub fn detect(
                 0.9
             } else {
                 let r = ((i as isize - off) % 8 + 8) % 8;
-                if r == 0 { 1.0 } else if r == 4 { 0.88 } else { 0.72 }
+                if r == 0 {
+                    1.0
+                } else if r == 4 {
+                    0.88
+                } else {
+                    0.72
+                }
             };
             raw[i] * w
         })
@@ -434,11 +454,15 @@ pub fn detect(
     let thr = THRESHOLD.min(MIN_THRESHOLD.max(0.6 * top));
     let mut peaks: Vec<usize> = (2..nb - 3)
         .filter(|&i| {
-            sc[i] >= thr
-                && (i.saturating_sub(3)..=(i + 3).min(nb - 1)).all(|j| sc[j] <= sc[i])
+            let bass = parts[i][0];
+            let contrast = parts[i][1];
+            let has_punch = (bass >= 0.32 || contrast >= 0.22)
                 && (jump_db[i] >= MIN_JUMP_DB
-                    || parts[i][0] >= 0.38
-                    || (parts[i][5] >= 0.45 && parts[i][10] >= 0.35 && jump_db[i] >= 0.8))
+                    || bass >= 0.38
+                    || (parts[i][5] >= 0.45 && parts[i][10] >= 0.35 && jump_db[i] >= 0.8));
+            sc[i] >= thr
+                && has_punch
+                && (i.saturating_sub(3)..=(i + 3).min(nb - 1)).all(|j| sc[j] <= sc[i])
         })
         .collect();
     peaks.sort_by(|&a, &b| sc[b].partial_cmp(&sc[a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -448,7 +472,7 @@ pub fn detect(
             accepted.push(i);
         }
     }
-    accepted.sort();
+    accepted.sort_unstable();
 
     let mut drops = Vec::new();
     let mut ends = Vec::new();
@@ -469,7 +493,7 @@ pub fn detect(
         let mut at = bars[i];
         let mut found = false;
         if let Some(bts) = beats.filter(|b| !b.is_empty()) {
-            let mut best_score = 1.5;
+            let mut best_score = 1.2;
             for &bt in bts {
                 if bt < bars[i] - beat * 3 / 2 {
                     continue;
@@ -477,7 +501,7 @@ pub fn detect(
                 if bt > bars[i] + beat * 3 / 2 {
                     break;
                 }
-                let fr = (bt as f32 / SPEC_MS) as isize;
+                let fr = f.ms_to_frame(bt);
                 let mut rr = -1e9f64;
                 for d in -1..=1 {
                     rr = rr.max(rise_at(fr + d));
@@ -491,10 +515,10 @@ pub fn detect(
             }
         }
         if !found {
-            let g0 = (((bars[i] - beat * 3 / 2) as f32 / SPEC_MS) as isize).max(3);
-            let g1 = (((bars[i] + beat * 3 / 2) as f32 / SPEC_MS) as isize).min(f.n as isize - 4);
+            let g0 = f.ms_to_frame(bars[i] - beat * 3 / 2).max(3);
+            let g1 = f.ms_to_frame(bars[i] + beat * 3 / 2).min(f.n as isize - 4);
             let mut best_f = -1isize;
-            let mut best_rise = 1.5;
+            let mut best_rise = 1.2;
             for fr in g0..=g1 {
                 let r = rise_at(fr);
                 if r > best_rise {
@@ -503,7 +527,7 @@ pub fn detect(
                 }
             }
             if best_f >= 0 {
-                at = (best_f as f32 * SPEC_MS) as i64;
+                at = (best_f as f32 * SPEC_MS + SPEC_OFFSET_MS).round() as i64;
             }
         }
         if drops.last().map(|&last| at <= last).unwrap_or(false) {
@@ -525,9 +549,20 @@ pub fn detect(
         }
         b = b.min(at - 1);
 
+        // Require 2 consecutive quiet bars to end a drop (ignores single-bar fills/breaths)
         let lvl = f.mean(&f.all, bars[i], bars[(i + 2).min(nb - 1)]);
         let mut e = (i + 2).min(nb - 1);
-        while e < nb - 1 && e < i + 32 && f.mean(&f.all, bars[e], bars[e + 1]) > lvl - 3.0 {
+        let mut quiet_run = 0usize;
+        while e < nb - 1 && e < i + 32 {
+            if f.mean(&f.all, bars[e], bars[e + 1]) <= lvl - 3.0 {
+                quiet_run += 1;
+                if quiet_run >= 2 {
+                    e -= 1;
+                    break;
+                }
+            } else {
+                quiet_run = 0;
+            }
             e += 1;
         }
         drops.push(at);
@@ -541,5 +576,91 @@ pub fn detect(
         drop_ends: ends,
         builds,
         strength,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_feat_bytes(bars: &[i64], bar_band_fn: impl Fn(usize, usize, f64) -> u8) -> Vec<u8> {
+        let total_ms = *bars.last().unwrap_or(&0) + 2000;
+        let n_frames = ((total_ms as f32 / SPEC_MS) as usize).max(32);
+        let mut out = vec![0u8; n_frames * SPEC_BANDS];
+        for f in 0..n_frames {
+            let ms = f as f32 * SPEC_MS + SPEC_OFFSET_MS;
+            let bar_idx = bars
+                .iter()
+                .rposition(|&b| b as f32 <= ms)
+                .unwrap_or(0);
+            let bar_start = bars[bar_idx] as f32;
+            let bar_end = bars.get(bar_idx + 1).copied().unwrap_or(total_ms) as f32;
+            let u = ((ms - bar_start) / (bar_end - bar_start).max(1.0)).clamp(0.0, 1.0) as f64;
+            for b in 0..SPEC_BANDS {
+                out[f * SPEC_BANDS + b] = bar_band_fn(bar_idx, b, u);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn calm_track_emits_no_fake_drops_even_with_lyrics() {
+        let bars: Vec<i64> = (0..24).map(|i| i * 2000).collect();
+        // Gentle calm track with subtle phrase swell (+/- 1.5 dB) and low bass variation
+        let feat = make_feat_bytes(&bars, |bar, b, u| {
+            let base = if b < 6 { 110.0 } else if b < 16 { 130.0 } else { 95.0 };
+            let swell = if (8..16).contains(&bar) { 6.0 } else { 0.0 };
+            let ripple = (u * std::f64::consts::PI).sin() * 2.0;
+            (base + swell + ripple).clamp(0.0, 255.0) as u8
+        });
+        let lyrics = vec![
+            LyricTiming { ms: 2000, text: "quiet morning rain falls down".into() },
+            LyricTiming { ms: 6000, text: "shadows drift across the room".into() },
+            LyricTiming { ms: 16000, text: "quiet morning rain falls down".into() },
+            LyricTiming { ms: 24000, text: "softly fading into blue".into() },
+        ];
+        let r1 = detect(&bars, &feat, None, None);
+        assert!(r1.drops.is_empty(), "calm track emitted fake drops: {:?}", r1);
+        let r2 = detect(&bars, &feat, Some(&lyrics), None);
+        assert!(
+            r2.drops.is_empty(),
+            "calm track with lyrics emitted fake drops: {:?}",
+            r2
+        );
+    }
+
+    #[test]
+    fn real_drop_detected_and_requires_two_quiet_bars_to_end() {
+        let bars: Vec<i64> = (0..28).map(|i| i * 2000).collect();
+        let feat = make_feat_bytes(&bars, |bar, b, _u| {
+            if bar < 8 {
+                // Realistic breakdown (~14 dB below drop) with mild rising build in bars 4..8
+                let build = if bar >= 4 && b >= 14 { (bar - 3) as f64 * 8.0 } else { 0.0 };
+                (155.0 + build).clamp(0.0, 255.0) as u8
+            } else if bar == 14 {
+                // Single-bar quiet fill inside drop — must NOT terminate drop!
+                150
+            } else if (8..20).contains(&bar) {
+                // Loud full-spectrum drop with heavy bass
+                if b < 6 { 225 } else { 195 }
+            } else {
+                // Quiet outro (>= 2 consecutive quiet bars)
+                148
+            }
+        });
+        let res = detect(&bars, &feat, None, None);
+        assert_eq!(res.drops.len(), 1, "expected 1 drop, got {:?}", res);
+        assert!(
+            (res.drops[0] - bars[8]).abs() <= 500,
+            "drop misaligned: {} vs {}",
+            res.drops[0],
+            bars[8]
+        );
+        assert!(
+            res.drop_ends[0] >= bars[18],
+            "drop ended prematurely on 1-bar fill: end={} vs bars[18]={}",
+            res.drop_ends[0],
+            bars[18]
+        );
     }
 }

@@ -785,6 +785,9 @@ struct DeckShared {
     vlc_clock_seq: AtomicU64,
     vlc_time_ms: AtomicI64,
     vlc_time_at_us: AtomicI64,
+    vlc_seeking: AtomicBool,
+    vlc_audio_delay_ms: AtomicI64,
+    vlc_smooth: Mutex<(i64, i64)>,
     seek_base_ms: AtomicI64,
     buf_start_us: AtomicI64,
     last_cb_us: AtomicI64,
@@ -818,6 +821,9 @@ impl DeckShared {
             vlc_clock_seq: AtomicU64::new(0),
             vlc_time_ms: AtomicI64::new(-1),
             vlc_time_at_us: AtomicI64::new(0),
+            vlc_seeking: AtomicBool::new(false),
+            vlc_audio_delay_ms: AtomicI64::new(0),
+            vlc_smooth: Mutex::new((-1, 0)),
             seek_base_ms: AtomicI64::new(start_ms.max(0)),
             buf_start_us: AtomicI64::new(0),
             last_cb_us: AtomicI64::new(0),
@@ -875,16 +881,70 @@ impl DeckShared {
         self.vlc_clock_seq.fetch_add(1, Ordering::Release);
     }
 
+    /// Подтверждённый VLC тик после перемотки: снимает режим ожидания seek и выравнивает сглаженные часы.
+    #[inline]
+    pub(super) fn set_vlc_time_confirmed(&self, time_ms: i64, at_us: i64) {
+        let clamped = time_ms.max(0);
+        Self::seqlock_enter(&self.vlc_clock_seq);
+        self.vlc_time_ms.store(clamped, Ordering::Relaxed);
+        self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
+        self.vlc_seeking.store(false, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+        *self.vlc_smooth.lock() = (-1, 0);
+    }
+
+    /// Фиксирует целевую позицию асинхронной перемотки VLC без слепой экстраполяции до подтверждения тиком.
+    #[inline]
+    pub(super) fn set_vlc_seek(&self, target_ms: i64, at_us: i64) {
+        let clamped = target_ms.max(0);
+        Self::seqlock_enter(&self.vlc_clock_seq);
+        self.vlc_time_ms.store(clamped, Ordering::Relaxed);
+        self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
+        self.vlc_seeking.store(true, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+        *self.vlc_smooth.lock() = (clamped, at_us);
+    }
+
+    /// Активирует ожидание seek из `DeckHandle::seek()`, только если дека работает на libVLC.
+    #[inline]
+    fn begin_vlc_seek_if_active(&self, target_ms: i64, at_us: i64) {
+        let clamped = target_ms.max(0);
+        let mut applied = false;
+        Self::seqlock_enter(&self.vlc_clock_seq);
+        if self.vlc_time_ms.load(Ordering::Relaxed) >= 0 {
+            self.vlc_time_ms.store(clamped, Ordering::Relaxed);
+            self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
+            self.vlc_seeking.store(true, Ordering::Relaxed);
+            applied = true;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+        if applied {
+            *self.vlc_smooth.lock() = (clamped, at_us);
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_vlc_audio_delay_ms(&self, delay_ms: i64) {
+        self.vlc_audio_delay_ms.store(delay_ms, Ordering::Relaxed);
+    }
+
     #[inline]
     pub(super) fn touch_vlc_time_at(&self, at_us: i64) {
         Self::seqlock_enter(&self.vlc_clock_seq);
         self.vlc_time_at_us.store(at_us, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
         self.vlc_clock_seq.fetch_add(1, Ordering::Release);
+        let mut smooth = self.vlc_smooth.lock();
+        if smooth.0 >= 0 {
+            smooth.1 = at_us;
+        }
     }
 
     #[inline]
-    fn read_vlc_time(&self) -> (i64, i64) {
+    fn read_vlc_time_state(&self) -> (i64, i64, bool, i64) {
         for _ in 0..8 {
             let s1 = self.vlc_clock_seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
@@ -893,15 +953,57 @@ impl DeckShared {
             }
             let t = self.vlc_time_ms.load(Ordering::Relaxed);
             let at = self.vlc_time_at_us.load(Ordering::Relaxed);
+            let seeking = self.vlc_seeking.load(Ordering::Relaxed);
+            let delay_ms = self.vlc_audio_delay_ms.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
             if self.vlc_clock_seq.load(Ordering::Relaxed) == s1 {
-                return (t, at);
+                return (t, at, seeking, delay_ms);
             }
         }
         (
             self.vlc_time_ms.load(Ordering::Relaxed),
             self.vlc_time_at_us.load(Ordering::Relaxed),
+            self.vlc_seeking.load(Ordering::Relaxed),
+            self.vlc_audio_delay_ms.load(Ordering::Relaxed),
         )
+    }
+
+    fn vlc_audible_time_ms_at(&self, now_us: i64, playing: bool) -> i64 {
+        let (vlc_time, at_us, seeking, delay_ms) = self.read_vlc_time_state();
+        let len = self.length_ms.load(Ordering::Relaxed);
+        let clamp_len = |ms: i64| {
+            let m = ms.max(0);
+            if len > 0 { m.min(len) } else { m }
+        };
+        if seeking {
+            let target = clamp_len(vlc_time);
+            *self.vlc_smooth.lock() = (target, now_us);
+            return target;
+        }
+        let base_ms = clamp_len(vlc_time - delay_ms);
+        let est_ms = if playing && at_us > 0 {
+            let delta_us = (now_us - at_us).clamp(0, 350_000);
+            clamp_len(base_ms + (delta_us + 500) / 1000)
+        } else {
+            base_ms
+        };
+        let mut smooth = self.vlc_smooth.lock();
+        let (prev_ms, prev_at_us) = *smooth;
+        let out = if prev_ms < 0 || (est_ms - prev_ms).abs() > 400 {
+            est_ms
+        } else if est_ms < prev_ms {
+            prev_ms
+        } else if playing && prev_at_us > 0 && now_us >= prev_at_us {
+            let dt_us = (now_us - prev_at_us).min(1_000_000);
+            let max_step_ms = (dt_us + dt_us / 4) / 1000;
+            est_ms.min(prev_ms + max_step_ms)
+        } else {
+            est_ms
+        };
+        if prev_ms < 0 || !playing || out != prev_ms || est_ms <= prev_ms || now_us < prev_at_us {
+            *smooth = (out, now_us);
+        }
+        out
     }
 
     /// Wait-free в RT-колбэке: если другой поток прямо сейчас сбрасывает часы, пропускаем запись этого тика.
@@ -1026,20 +1128,13 @@ impl DeckHandle {
         self.audible_time_ms()
     }
     pub fn audible_time_ms(&self) -> i64 {
-        let (vlc_time, at_us) = self.shared.read_vlc_time();
-        if vlc_time >= 0 {
-            let playing = !self.shared.paused.load(Ordering::Relaxed)
-                && self.status() == DeckStatus::Playing;
-            if playing && at_us > 0 {
-                let delta_us = (mono_us() - at_us).clamp(0, 350_000);
-                let interp = vlc_time + (delta_us + 500) / 1000;
-                let len = self.shared.length_ms.load(Ordering::Relaxed);
-                return if len > 0 { interp.min(len) } else { interp };
-            }
-            return vlc_time;
+        let playing = !self.shared.paused.load(Ordering::Relaxed)
+            && self.status() == DeckStatus::Playing;
+        let now_u = mono_us();
+        if self.shared.vlc_time_ms.load(Ordering::Relaxed) >= 0 {
+            return self.shared.vlc_audible_time_ms_at(now_u, playing);
         }
-        let playing = !self.shared.paused.load(Ordering::Relaxed) && self.status() == DeckStatus::Playing;
-        self.shared.audible_time_ms_at(mono_us(), playing)
+        self.shared.audible_time_ms_at(now_u, playing)
     }
     pub fn length_ms(&self) -> i64 {
         self.shared.length_ms.load(Ordering::Relaxed)
@@ -1048,7 +1143,7 @@ impl DeckHandle {
         if p {
             self.shared.paused.store(true, Ordering::Release);
             if self.shared.feed_analyzer.load(Ordering::Relaxed) {
-                ANALYZER.flush();
+                ANALYZER.clear_tap_buffer();
             }
             let mut st = self.shared.status.lock();
             if *st == DeckStatus::Playing {
@@ -1068,7 +1163,9 @@ impl DeckHandle {
         }
     }
     pub fn seek(&self, ms: i64) {
-        self.shared.seek_req_ms.store(ms.max(0), Ordering::Release);
+        let clamped = ms.max(0);
+        self.shared.begin_vlc_seek_if_active(clamped, mono_us());
+        self.shared.seek_req_ms.store(clamped, Ordering::Release);
     }
     pub fn set_replay_gain(&self, replay_gain: f32) {
         self.shared.set_replay_gain(replay_gain);
@@ -1135,11 +1232,15 @@ fn build_cpal_stream(
     let mut tap_prod = ANALYZER.attach_tap();
     // Фиксированный стек/замыкание без аллокаций в real-time аудиопотоке
     let mut tap_mono = [0.0f32; 2048];
-    let mix_frames = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+    let mix_frames = move |out: &mut [f32],
+                           info: &cpal::OutputCallbackInfo,
+                           cb_now_base: i64,
+                           cb_us_base: i64,
+                           chunk_offset_frames: usize| {
         out.fill(0.0);
         let frames = out.len() / channels;
-        let cb_now = now_ms();
-        let cb_us = mono_us();
+        let offset_us = (chunk_offset_frames as i64 * 1_000_000) / rate as i64;
+        let cb_us = cb_us_base + offset_us;
         let ts = info.timestamp();
         let fallback_us = (frames as i64 * 1_000_000) / rate as i64;
         let hw_lat_us = ts
@@ -1247,9 +1348,9 @@ fn build_cpal_stream(
             let _ = tap_prod.push_slice(&tap_mono[..tap_len]);
         }
         if total_tapped > 0 {
-            let chunk_ms = (total_tapped as i64 * 1000) / rate as i64;
-            let hw_lat_ms = (hw_lat_us + 500) / 1000;
-            ANALYZER.notify_tap_play_end(cb_now + hw_lat_ms + chunk_ms);
+            let chunk_us = (total_tapped as i64 * 1_000_000) / rate as i64;
+            let tap_end_ms = cb_now_base + (offset_us + hw_lat_us + chunk_us + 500) / 1000;
+            ANALYZER.notify_tap_play_end(tap_end_ms);
         }
         for s in out.iter_mut() {
             let x = if s.is_finite() { *s } else { 0.0 };
@@ -1274,7 +1375,11 @@ fn build_cpal_stream(
             let mut m = mix_frames;
             device.build_output_stream(
                 &config,
-                move |data: &mut [f32], info| m(data, info),
+                move |data: &mut [f32], info| {
+                    let cb_now = now_ms();
+                    let cb_us = mono_us();
+                    m(data, info, cb_now, cb_us, 0);
+                },
                 move |_| err_flag_f32.store(true, Ordering::Release),
                 None,
             )
@@ -1285,9 +1390,13 @@ fn build_cpal_stream(
             device.build_output_stream(
                 &config,
                 move |data: &mut [f64], info| {
+                    let cb_now = now_ms();
+                    let cb_us = mono_us();
+                    let mut off_frames = 0usize;
                     for chunk in data.chunks_mut(chunk_samples) {
                         let s = &mut scratch[..chunk.len()];
-                        m(s, info);
+                        m(s, info, cb_now, cb_us, off_frames);
+                        off_frames += chunk.len() / channels;
                         for (o, &v) in chunk.iter_mut().zip(s.iter()) {
                             *o = v as f64;
                         }
@@ -1303,9 +1412,13 @@ fn build_cpal_stream(
             device.build_output_stream(
                 &config,
                 move |data: &mut [i16], info| {
+                    let cb_now = now_ms();
+                    let cb_us = mono_us();
+                    let mut off_frames = 0usize;
                     for chunk in data.chunks_mut(chunk_samples) {
                         let s = &mut scratch[..chunk.len()];
-                        m(s, info);
+                        m(s, info, cb_now, cb_us, off_frames);
+                        off_frames += chunk.len() / channels;
                         for (o, &v) in chunk.iter_mut().zip(s.iter()) {
                             *o = (v * 32767.0).round() as i16;
                         }
@@ -1321,9 +1434,13 @@ fn build_cpal_stream(
             device.build_output_stream(
                 &config,
                 move |data: &mut [i32], info| {
+                    let cb_now = now_ms();
+                    let cb_us = mono_us();
+                    let mut off_frames = 0usize;
                     for chunk in data.chunks_mut(chunk_samples) {
                         let s = &mut scratch[..chunk.len()];
-                        m(s, info);
+                        m(s, info, cb_now, cb_us, off_frames);
+                        off_frames += chunk.len() / channels;
                         for (o, &v) in chunk.iter_mut().zip(s.iter()) {
                             *o = (v as f64 * 2_147_483_647.0).round() as i32;
                         }
@@ -1339,9 +1456,13 @@ fn build_cpal_stream(
             device.build_output_stream(
                 &config,
                 move |data: &mut [u16], info| {
+                    let cb_now = now_ms();
+                    let cb_us = mono_us();
+                    let mut off_frames = 0usize;
                     for chunk in data.chunks_mut(chunk_samples) {
                         let s = &mut scratch[..chunk.len()];
-                        m(s, info);
+                        m(s, info, cb_now, cb_us, off_frames);
+                        off_frames += chunk.len() / channels;
                         for (o, &v) in chunk.iter_mut().zip(s.iter()) {
                             *o = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
                         }
@@ -2323,11 +2444,11 @@ fn run_decoder(
                     {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
-                    shared.clock_reset(req_seek, now_ms());
-                    sync_base_on_next_pkt = true;
                     if shared.feed_analyzer.load(Ordering::Relaxed) {
                         ANALYZER.flush();
                     }
+                    shared.clock_reset(req_seek, now_ms());
+                    sync_base_on_next_pkt = true;
                 }
                 Err(symphonia::core::errors::Error::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -2489,6 +2610,42 @@ mod tests {
 
         d.clock_reset(42_000, 0);
         assert_eq!(d.audible_time_ms_at(cb2 + 5000, true), 42_000);
+    }
+
+    #[test]
+    fn vlc_clock_smooths_backward_jitter_clamps_async_seek_and_applies_delay() {
+        let d = DeckShared::new(false, 0);
+        d.length_ms.store(100_000, Ordering::Relaxed);
+        d.set_vlc_time(1_000, 1_000_000);
+
+        // Normal interpolation reaches 1260 ms at +260 ms.
+        assert_eq!(d.vlc_audible_time_ms_at(1_260_000, true), 1_260);
+
+        // Coarse VLC tick slightly behind extrapolated value (1230 ms vs 1260 ms): no backward snap!
+        d.set_vlc_time(1_230, 1_260_000);
+        assert_eq!(d.vlc_audible_time_ms_at(1_265_000, true), 1_260);
+        // Once interpolation overtakes 1260 ms, clock resumes advancing smoothly.
+        assert_eq!(d.vlc_audible_time_ms_at(1_300_000, true), 1_270);
+
+        // Large backward discontinuity (> 400 ms) snaps immediately.
+        d.set_vlc_time(500, 1_310_000);
+        assert_eq!(d.vlc_audible_time_ms_at(1_310_000, true), 500);
+
+        // Forward slew limiting caps sudden small jump to 1.25x wall-clock speed.
+        d.set_vlc_time(700, 1_326_000);
+        assert_eq!(d.vlc_audible_time_ms_at(1_326_000, true), 520);
+
+        // Async seek holds target without blind +350 ms extrapolation until confirmed.
+        d.set_vlc_seek(15_000, 2_000_000);
+        assert_eq!(d.vlc_audible_time_ms_at(2_350_000, true), 15_000);
+        d.set_vlc_time_confirmed(14_920, 2_400_000);
+        assert_eq!(d.vlc_audible_time_ms_at(2_400_000, true), 14_920);
+        assert_eq!(d.vlc_audible_time_ms_at(2_420_000, true), 14_940);
+
+        // Non-zero audio delay shifts audible position accordingly.
+        d.set_vlc_audio_delay_ms(50);
+        d.set_vlc_time_confirmed(10_000, 3_000_000);
+        assert_eq!(d.vlc_audible_time_ms_at(3_000_000, true), 9_950);
     }
 
     #[test]

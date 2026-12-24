@@ -31,6 +31,7 @@ macro_rules! vlc_api {
         struct Api {
             version: String,
             $($name: $signature,)+
+            audio_get_delay: Option<unsafe extern "C" fn(Handle) -> i64>,
             _library: Library,
             _core: Option<Library>,
         }
@@ -43,9 +44,14 @@ macro_rules! vlc_api {
                 let version_c = CStr::from_ptr(ver_ptr);
                 let version = version_c.to_string_lossy().into_owned();
                 ensure!(version.starts_with("3."), "Melos требует VLC 3 (найден {version})");
+                let audio_get_delay = library
+                    .get::<unsafe extern "C" fn(Handle) -> i64>(b"libvlc_audio_get_delay")
+                    .ok()
+                    .map(|s| *s);
                 Ok(Self {
                     version,
                     $($name: *library.get::<$signature>(concat!("libvlc_", stringify!($name)).as_bytes())?,)+
+                    audio_get_delay,
                     _library: library,
                     _core: core,
                 })
@@ -1199,9 +1205,11 @@ pub(super) fn play(
     let opened_at = Instant::now();
     let mut buffering_since: Option<Instant> = None;
     let mut last_vol_retry = opened_at;
-    let mut last_seek_at: Option<(Instant, i64)> = None;
+    let mut last_seek_at: Option<(Instant, i64, i64)> = None;
     let mut last_resume_at: Option<Instant> = None;
     let mut last_vlc_time: i64 = start_ms.max(0);
+    let mut prev_effective_status = DeckStatus::Opening;
+    let mut last_audio_delay_ms: i64 = 0;
     shared.set_vlc_time(last_vlc_time, mono_us());
 
     while !shared.cancel.load(Ordering::Acquire) {
@@ -1317,8 +1325,8 @@ pub(super) fn play(
                     let prev_time = last_vlc_time;
                     (api.media_player_set_time)(player, seek);
                     last_vlc_time = seek;
-                    last_seek_at = Some((Instant::now(), prev_time));
-                    shared.set_vlc_time(seek, mono_us());
+                    last_seek_at = Some((Instant::now(), prev_time, seek));
+                    shared.set_vlc_seek(seek, mono_us());
                 }
             }
             if !started && matches!(status, DeckStatus::Playing | DeckStatus::Paused) {
@@ -1332,45 +1340,87 @@ pub(super) fn play(
             vlc.set_eq(eq);
             eq_version = version;
         }
+        let want_paused_now = shared.paused.load(Ordering::Acquire);
+        let unpause_grace_now = !want_paused_now
+            && status == DeckStatus::Paused
+            && last_resume_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        if status == DeckStatus::Playing {
+            last_resume_at = None;
+        }
+        let effective_status = if started && want_paused_now {
+            DeckStatus::Paused
+        } else if started && unpause_grace_now {
+            DeckStatus::Playing
+        } else {
+            status
+        };
+        // Сбрасываем опорную метку интерполяции при переходе Opening → Playing и Buffering → Playing,
+        // чтобы часы не прыгали вперёд на +350 мс за время запуска или ребуферизации.
+        if effective_status == DeckStatus::Playing
+            && matches!(prev_effective_status, DeckStatus::Opening | DeckStatus::Buffering)
+        {
+            shared.touch_vlc_time_at(mono_us());
+        }
+        if let Some(get_delay) = api.audio_get_delay {
+            let delay_us = unsafe { get_delay(player) };
+            if (-5_000_000..=5_000_000).contains(&delay_us) {
+                let delay_ms = (delay_us + if delay_us >= 0 { 500 } else { -500 }) / 1000;
+                if delay_ms != last_audio_delay_ms {
+                    last_audio_delay_ms = delay_ms;
+                    shared.set_vlc_audio_delay_ms(delay_ms);
+                }
+            }
+        }
         let time_ms = unsafe { (api.media_player_get_time)(player) };
         let length_ms = unsafe { (api.media_player_get_length)(player) };
-        if time_ms >= 0 && time_ms != last_vlc_time {
-            // Защита от «отскока» ползунка при короткой и длинной перемотке и при старте с start_ms > 0
-            let ignore_stale_seek = last_seek_at.is_some_and(|(t, prev)| {
-                t.elapsed() < Duration::from_millis(350)
-                    && (time_ms - prev).abs() < (time_ms - last_vlc_time).abs()
-            });
-            let ignore_startup_zero = start_ms > 500
-                && opened_at.elapsed() < Duration::from_millis(700)
-                && time_ms < start_ms / 2;
-            if !ignore_stale_seek && !ignore_startup_zero {
-                last_seek_at = None;
-                last_vlc_time = time_ms;
-                shared.set_vlc_time(time_ms, mono_us());
+        if time_ms >= 0 {
+            if let Some((seek_started, prev_time, target)) = last_seek_at {
+                // Ждём подтверждения пост-seek тика от VLC около целевой позиции перед снятием clamp.
+                let elapsed = seek_started.elapsed();
+                let dist_target = (time_ms - target).abs();
+                let dist_prev = (time_ms - prev_time).abs();
+                let seek_span = (target - prev_time).abs();
+                let tol = ((seek_span + 1) / 2).clamp(250, 1500);
+                let confirmed = if elapsed >= Duration::from_millis(800) {
+                    true
+                } else if seek_span == 0 {
+                    elapsed >= Duration::from_millis(120) && dist_target <= 1500
+                } else {
+                    time_ms != prev_time
+                        && ((dist_target <= tol && dist_target <= dist_prev)
+                            || (elapsed >= Duration::from_millis(350) && dist_target <= 1500))
+                };
+                if confirmed {
+                    last_seek_at = None;
+                    last_vlc_time = time_ms;
+                    shared.set_vlc_time_confirmed(time_ms, mono_us());
+                }
+            } else if time_ms != last_vlc_time {
+                let ignore_startup_zero = start_ms > 500
+                    && opened_at.elapsed() < Duration::from_millis(700)
+                    && time_ms < start_ms / 2;
+                if !ignore_startup_zero {
+                    last_vlc_time = time_ms;
+                    shared.set_vlc_time(time_ms, mono_us());
+                }
             }
         }
         if length_ms > 0 {
             shared.length_ms.store(length_ms, Ordering::Relaxed);
         }
-        let mut current = shared.status.lock();
-        if !shared.cancel.load(Ordering::Acquire) {
-            let want_paused = shared.paused.load(Ordering::Acquire);
-            let unpause_grace = !want_paused
-                && status == DeckStatus::Paused
-                && last_resume_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-            if status == DeckStatus::Playing {
-                last_resume_at = None;
+        {
+            let mut current = shared.status.lock();
+            if !shared.cancel.load(Ordering::Acquire) {
+                *current = effective_status;
             }
-            *current = if started && want_paused {
-                DeckStatus::Paused
-            } else if started && unpause_grace {
-                DeckStatus::Playing
-            } else {
-                status
-            };
         }
-        drop(current);
-        std::thread::sleep(Duration::from_millis(20));
+        prev_effective_status = effective_status;
+        let poll_ms = if matches!(effective_status, DeckStatus::Playing | DeckStatus::Buffering) {
+            8
+        } else {
+            20
+        };
+        std::thread::sleep(Duration::from_millis(poll_ms));
     }
     Ok(())
 }
