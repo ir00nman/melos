@@ -1681,7 +1681,7 @@ impl eframe::App for MelosApp {
                 }
                 paint_toasts(ctx, &p);
                 self.imm_fx
-                    .draw_palette_wave(ctx, full, &self.look, &self.pulse, &self.imm);
+                    .draw_palette_wave(ctx, full, &p, &self.look, &self.pulse, &self.imm);
                 self.brain.draw_tentacle_overlay(
                     ctx,
                     &p,

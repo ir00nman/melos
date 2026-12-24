@@ -125,6 +125,7 @@ pub struct Look {
     pub theme: ThemeMode,
     pub accent: Accent,
     pub motion: bool,
+    pub vivid: bool,
     pub brain: bool,
     pub immersion: bool,
     pub fullscreen_click_exit: bool,
@@ -161,6 +162,7 @@ impl Look {
                 .map(|s| Accent::parse(&s))
                 .unwrap_or(Accent::Mono),
             motion: SETTINGS.bool("motion").unwrap_or(true),
+            vivid: SETTINGS.bool("vivid").unwrap_or(false),
             brain: SETTINGS.bool("brain").unwrap_or(true),
             immersion: SETTINGS.bool("immersion").unwrap_or(false),
             fullscreen_click_exit: SETTINGS.bool("immersion.click_exit").unwrap_or(true),
@@ -191,6 +193,7 @@ impl Look {
         SETTINGS.put_str("theme", self.theme.as_str());
         SETTINGS.put_str("accent", self.accent.as_str());
         SETTINGS.put_bool("motion", self.motion);
+        SETTINGS.put_bool("vivid", self.vivid);
         SETTINGS.put_bool("brain", self.brain);
         SETTINGS.put_bool("immersion", self.immersion);
         SETTINGS.put_bool("immersion.click_exit", self.fullscreen_click_exit);
@@ -220,6 +223,8 @@ pub struct Palette {
     pub c2: Color32,
     pub c3: Color32,
     pub covered: bool,
+    /// Плавная сила режима «Повышенный контраст» (0..=1): ярче эффекты и насыщеннее цвета обложек.
+    pub vivid: f32,
 }
 
 impl Palette {
@@ -245,6 +250,7 @@ pub struct PaletteAnimator {
     cur_acc: [f32; 3],
     cur_c2: [f32; 3],
     cur_c3: [f32; 3],
+    cur_vivid: f32,
     inited: bool,
     animating: bool,
 }
@@ -255,6 +261,7 @@ impl PaletteAnimator {
             cur_acc: [0.96, 0.96, 0.96],
             cur_c2: [0.96, 0.96, 0.96],
             cur_c3: [0.96, 0.96, 0.96],
+            cur_vivid: 0.0,
             inited: false,
             animating: false,
         }
@@ -271,47 +278,62 @@ impl PaletteAnimator {
             ThemeMode::Light => false,
         };
         let auto = look.accent == Accent::Auto;
+        let shape_color = |c: Color32| {
+            if look.vivid {
+                boost_vivid(c, dark)
+            } else if dark {
+                lift_for_dark(c)
+            } else {
+                drop_for_light(c)
+            }
+        };
         let target = if auto {
             if let Some(c) = look.cover_color {
-                if dark { lift_for_dark(c) } else { drop_for_light(c) }
+                shape_color(c)
             } else if dark {
                 look.accent.dark()
             } else {
                 look.accent.light()
             }
-        } else if dark {
-            look.accent.dark()
         } else {
-            look.accent.light()
+            let base = if dark { look.accent.dark() } else { look.accent.light() };
+            if look.vivid {
+                boost_vivid(base, dark)
+            } else {
+                base
+            }
         };
 
         let t2 = look
             .cover_palette
             .get(1)
             .copied()
-            .map(|c| if dark { lift_for_dark(c) } else { drop_for_light(c) })
+            .map(shape_color)
             .unwrap_or(target);
         let t3 = look
             .cover_palette
             .get(2)
             .copied()
-            .map(|c| if dark { lift_for_dark(c) } else { drop_for_light(c) })
+            .map(shape_color)
             .unwrap_or(target);
 
         let ta = to_rgb_f(target);
         let tc2 = to_rgb_f(t2);
         let tc3 = to_rgb_f(t3);
+        let tv = if look.vivid { 1.0 } else { 0.0 };
 
         if !self.inited || !look.motion {
             self.cur_acc = ta;
             self.cur_c2 = tc2;
             self.cur_c3 = tc3;
+            self.cur_vivid = tv;
             self.inited = true;
             self.animating = false;
         } else {
             let k1 = 1.0 - (-dt * 7.5).exp();
             let k2 = 1.0 - (-dt * 3.5).exp();
-            let mut max_diff = 0.0f32;
+            let mut max_diff = (tv - self.cur_vivid).abs();
+            self.cur_vivid += (tv - self.cur_vivid) * k1;
             for i in 0..3 {
                 self.cur_acc[i] += (ta[i] - self.cur_acc[i]) * k1;
                 self.cur_c2[i] += (tc2[i] - self.cur_c2[i]) * k2;
@@ -324,6 +346,7 @@ impl PaletteAnimator {
             self.animating = max_diff > 0.002;
         }
 
+        let vivid = self.cur_vivid.clamp(0.0, 1.0);
         let acc = from_rgb_f(self.cur_acc);
         let c2 = from_rgb_f(self.cur_c2);
         let c3 = from_rgb_f(self.cur_c3);
@@ -336,40 +359,73 @@ impl PaletteAnimator {
         let tn: [f32; 5] = if !auto {
             [0.0; 5]
         } else if dark {
-            [0.10, 0.16, 0.20, 0.34, 0.22]
+            [
+                0.10 - 0.02 * vivid,
+                0.16 + 0.04 * vivid,
+                0.20 + 0.06 * vivid,
+                0.34 + 0.22 * vivid,
+                0.22 + 0.08 * vivid,
+            ]
         } else {
-            [0.04, 0.07, 0.09, 0.16, 0.09]
+            [
+                0.04 + 0.04 * vivid,
+                0.07 + 0.06 * vivid,
+                0.09 + 0.07 * vivid,
+                0.16 + 0.14 * vivid,
+                0.09 + 0.07 * vivid,
+            ]
         };
 
         if dark {
-            let glass = if covered { 0.74 } else { 1.0 };
+            let glass = if covered { 0.74 - 0.03 * vivid } else { 1.0 };
             Palette {
                 dark: true,
-                bg: lerp_c(Color32::from_rgb(0x0A, 0x0A, 0x0A), acc, tn[0] * 0.55),
+                bg: lerp_c(
+                    lerp_c(Color32::from_rgb(0x0A, 0x0A, 0x0A), Color32::from_rgb(0x02, 0x02, 0x02), vivid),
+                    acc,
+                    tn[0] * (0.55 + 0.25 * vivid),
+                ),
                 card: with_alpha(
-                    lerp_c(Color32::from_rgb(0x14, 0x14, 0x14), acc, tn[1] * 0.5),
+                    lerp_c(
+                        lerp_c(Color32::from_rgb(0x14, 0x14, 0x14), Color32::from_rgb(0x0A, 0x0A, 0x0A), vivid),
+                        acc,
+                        tn[1] * (0.50 + 0.20 * vivid),
+                    ),
                     glass,
                 ),
                 card2: with_alpha(
-                    lerp_c(Color32::from_rgb(0x1F, 0x1F, 0x1F), acc, tn[2] * 0.5),
-                    if covered { 0.90 } else { 1.0 },
+                    lerp_c(
+                        lerp_c(Color32::from_rgb(0x1F, 0x1F, 0x1F), Color32::from_rgb(0x13, 0x13, 0x13), vivid),
+                        acc,
+                        tn[2] * (0.50 + 0.20 * vivid),
+                    ),
+                    if covered { 0.90 - 0.02 * vivid } else { 1.0 },
                 ),
-                bd: lerp_c(Color32::from_rgb(0x33, 0x33, 0x33), acc, tn[3] * 0.6),
+                bd: lerp_c(
+                    lerp_c(Color32::from_rgb(0x33, 0x33, 0x33), Color32::from_rgb(0x46, 0x46, 0x46), vivid),
+                    acc,
+                    tn[3] * (0.60 + 0.30 * vivid),
+                ),
                 chip: with_alpha(
-                    lerp_c(Color32::from_rgb(0x1C, 0x1C, 0x1C), acc, tn[4] * 0.5),
-                    if covered { 0.85 } else { 1.0 },
+                    lerp_c(
+                        lerp_c(Color32::from_rgb(0x1C, 0x1C, 0x1C), Color32::from_rgb(0x11, 0x11, 0x11), vivid),
+                        acc,
+                        tn[4] * (0.50 + 0.20 * vivid),
+                    ),
+                    if covered { 0.85 - 0.03 * vivid } else { 1.0 },
                 ),
-                txt: Color32::from_rgb(0xF7, 0xF7, 0xF7),
-                muted: Color32::from_rgb(0xBD, 0xBD, 0xBD),
+                txt: lerp_c(Color32::from_rgb(0xF7, 0xF7, 0xF7), Color32::WHITE, vivid),
+                muted: lerp_c(Color32::from_rgb(0xBD, 0xBD, 0xBD), Color32::from_rgb(0xD8, 0xD8, 0xD8), vivid),
                 critical: Color32::from_rgb(0xFF, 0x6B, 0x66),
                 ok: Color32::from_rgb(0x3C, 0xC4, 0x7F),
                 warn: Color32::from_rgb(0xFF, 0xB3, 0x3D),
                 acc,
                 acc_ink: ink,
-                scrim: from_straight_srgba(0, 0, 0, 166),
+                scrim: from_straight_srgba(0, 0, 0, (166.0 + 26.0 * vivid).round() as u8),
                 c2,
                 c3,
                 covered,
+                vivid,
             }
         } else {
             Palette {
@@ -377,22 +433,27 @@ impl PaletteAnimator {
                 bg: lerp_c(Color32::WHITE, acc, tn[0]),
                 card: with_alpha(
                     lerp_c(Color32::from_rgb(0xF5, 0xF5, 0xF5), acc, tn[1]),
-                    if covered { 0.82 } else { 1.0 },
+                    if covered { 0.82 - 0.08 * vivid } else { 1.0 },
                 ),
                 card2: lerp_c(Color32::WHITE, acc, tn[2]),
-                bd: lerp_c(Color32::from_rgb(0xDA, 0xDA, 0xDA), acc, tn[3]),
+                bd: lerp_c(
+                    lerp_c(Color32::from_rgb(0xDA, 0xDA, 0xDA), Color32::from_rgb(0xB8, 0xB8, 0xB8), vivid),
+                    acc,
+                    tn[3],
+                ),
                 chip: lerp_c(Color32::from_rgb(0xEE, 0xEE, 0xEE), acc, tn[4]),
-                txt: Color32::from_rgb(0x0E, 0x0E, 0x0E),
-                muted: Color32::from_rgb(0x4A, 0x4A, 0x4A),
+                txt: lerp_c(Color32::from_rgb(0x0E, 0x0E, 0x0E), Color32::BLACK, vivid),
+                muted: lerp_c(Color32::from_rgb(0x4A, 0x4A, 0x4A), Color32::from_rgb(0x2D, 0x2D, 0x2D), vivid),
                 critical: Color32::from_rgb(0xC6, 0x2A, 0x1E),
                 ok: Color32::from_rgb(0x13, 0x7A, 0x48),
                 warn: Color32::from_rgb(0xA8, 0x6A, 0x00),
                 acc,
                 acc_ink: ink,
-                scrim: from_straight_srgba(17, 17, 17, 102),
+                scrim: from_straight_srgba(17, 17, 17, (102.0 + 24.0 * vivid).round() as u8),
                 c2,
                 c3,
                 covered,
+                vivid,
             }
         }
     }
@@ -503,6 +564,60 @@ fn drop_for_light(mut c: Color32) -> Color32 {
         }
     }
     c
+}
+
+/// Усиливает насыщенность и выразительность цвета по кривой вибрации (нейтральный моно оставляет чистым).
+pub fn boost_vivid(c: Color32, dark: bool) -> Color32 {
+    let [r, g, b] = to_rgb_f(c);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    if d < 1e-4 {
+        return c;
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min).max(1e-6)
+    } else {
+        d / (max + min).max(1e-6)
+    };
+    if s < 0.04 {
+        return c;
+    }
+    let h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let s2 = (1.0 - (1.0 - s).powf(2.45)).clamp(0.0, 1.0);
+    let l2 = if dark {
+        (l * 1.06 + 0.04).clamp(0.46, 0.57)
+    } else {
+        (l * 0.82).clamp(0.28, 0.44)
+    };
+    let q = if l2 < 0.5 {
+        l2 * (1.0 + s2)
+    } else {
+        l2 + s2 - l2 * s2
+    };
+    let p_val = 2.0 * l2 - q;
+    let hue2rgb = |t0: f32| -> f32 {
+        let mut t = t0;
+        if t < 0.0 { t += 1.0; }
+        if t > 1.0 { t -= 1.0; }
+        if t < 1.0 / 6.0 {
+            p_val + (q - p_val) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p_val + (q - p_val) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p_val
+        }
+    };
+    from_rgb_f([hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0)])
 }
 
 pub fn font_medium() -> FontFamily {
@@ -677,5 +792,75 @@ pub fn service_name_in(name: &str) -> &str {
         "Яндекс Музыка" => "Яндекс Музыке",
         "VK Музыка" => "VK Музыке",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sat_of(c: Color32) -> f32 {
+        let [r, g, b] = to_rgb_f(c);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let l = (max + min) * 0.5;
+        if d < 1e-4 {
+            0.0
+        } else if l > 0.5 {
+            d / (2.0 - max - min).max(1e-6)
+        } else {
+            d / (max + min).max(1e-6)
+        }
+    }
+
+    #[test]
+    fn boost_vivid_enhances_cover_color_and_preserves_neutral() {
+        let muted = Color32::from_rgb(120, 145, 175);
+        let boosted_dark = boost_vivid(muted, true);
+        let boosted_light = boost_vivid(muted, false);
+        assert!(sat_of(boosted_dark) > sat_of(muted) + 0.15);
+        assert!(sat_of(boosted_light) > sat_of(muted) + 0.15);
+        assert!(luminance(boosted_dark) > luminance(boosted_light));
+
+        let white = Color32::from_rgb(0xF5, 0xF5, 0xF5);
+        assert_eq!(boost_vivid(white, true), white);
+    }
+
+    #[test]
+    fn palette_animator_transitions_vivid_contrast_smoothly() {
+        let cover = Color32::from_rgb(110, 140, 190);
+        let mut look = Look {
+            theme: ThemeMode::Dark,
+            accent: Accent::Auto,
+            motion: true,
+            vivid: false,
+            brain: true,
+            immersion: false,
+            fullscreen_click_exit: true,
+            preferred_service: "ynd".to_string(),
+            sidebar_collapsed: false,
+            pinned_services: Vec::new(),
+            sync_shift_ms: 0,
+            cover_color: Some(cover),
+            cover_palette: vec![cover, Color32::from_rgb(180, 120, 160), Color32::from_rgb(110, 175, 150)],
+        };
+        let mut anim = PaletteAnimator::new();
+        let p_norm = anim.update(&look, true, 0.016);
+        assert_eq!(p_norm.vivid, 0.0);
+
+        look.vivid = true;
+        let p_mid = anim.update(&look, true, 0.05);
+        assert!(p_mid.vivid > 0.0 && p_mid.vivid < 1.0);
+        assert!(anim.is_animating());
+
+        let mut p_hi = p_mid;
+        for _ in 0..40 {
+            p_hi = anim.update(&look, true, 0.05);
+        }
+        assert!(p_hi.vivid > 0.99);
+        assert!(sat_of(p_hi.acc) > sat_of(p_norm.acc));
+        assert!(p_hi.txt.r() >= p_norm.txt.r());
+        assert!(p_hi.card.a() < p_norm.card.a());
     }
 }

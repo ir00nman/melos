@@ -977,7 +977,7 @@ impl SheetsState {
                 ui,
                 p,
                 "Сервис по умолчанию",
-                Some("Приоритет при общем поиске"),
+                None,
                 trig_w,
                 |ui| {
                     let (trig_r, trig_resp) =
@@ -1041,7 +1041,7 @@ impl SheetsState {
                 ui,
                 p,
                 "VLC не найден",
-                Some("Используется резервный аудиодвижок"),
+                None,
                 156.0,
                 |ui| {
                     if secondary_btn(ui, p, atlas, "Скачать VLC", Some(Ic::Link), false).clicked() {
@@ -1138,12 +1138,7 @@ impl SheetsState {
         }
 
         let mut xf_on = PLAYER.xf_on();
-        let xf_sub = if cfg!(target_os = "windows") && backend.is_vlc {
-            Some("С VLC на Windows работает плавное затухание без наложения")
-        } else {
-            None
-        };
-        if switch_row(ui, p, "Кроссфейд между треками", xf_sub, &mut xf_on) {
+        if switch_row(ui, p, "Кроссфейд между треками", None, &mut xf_on) {
             PLAYER.set_xf_on(xf_on);
         }
         if xf_on {
@@ -1271,25 +1266,16 @@ impl SheetsState {
             });
         }
 
+        if switch_row(ui, p, "Повышенный контраст", None, &mut look.vivid) {
+            look.save();
+        }
         if switch_row(ui, p, "Анимации", None, &mut look.motion) {
             look.save();
         }
-        if switch_row(
-            ui,
-            p,
-            "Мозг",
-            Some("Визуализация в такт музыке на главной"),
-            &mut look.brain,
-        ) {
+        if switch_row(ui, p, "Мозг", None, &mut look.brain) {
             look.save();
         }
-        if switch_row(
-            ui,
-            p,
-            "Автопереход на весь экран",
-            Some("Включается при бездействии во время воспроизведения"),
-            &mut look.immersion,
-        ) {
+        if switch_row(ui, p, "Автопереход на весь экран", None, &mut look.immersion) {
             look.save();
         }
         if switch_row(
@@ -1305,7 +1291,7 @@ impl SheetsState {
             ui,
             p,
             "Сдвиг анимаций",
-            Some("Поправка под задержку Bluetooth (+ раньше, − позже)"),
+            None,
             &format!("{} мс", look.sync_shift_ms),
         );
         if shift_delta != 0 {
@@ -1464,13 +1450,7 @@ impl SheetsState {
         }
 
         let mut offline = NetStatus::manual_offline();
-        if switch_row(
-            ui,
-            p,
-            "Офлайн-режим",
-            Some("Воспроизводить только загруженные треки"),
-            &mut offline,
-        ) {
+        if switch_row(ui, p, "Офлайн-режим", None, &mut offline) {
             NetStatus::set_manual_offline(offline);
         }
 
@@ -1638,12 +1618,6 @@ impl SheetsState {
         }
 
         if snap.top_tracks.is_empty() && snap.top_artists.is_empty() {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Топ-5 треков и исполнителей появится по мере прослушивания")
-                    .font(FontId::new(FS_SM, FontFamily::Proportional))
-                    .color(sub_ink(p)),
-            );
             return;
         }
 
@@ -3068,7 +3042,8 @@ fn paint_rainbow_disc(painter: &egui::Painter, center: Pos2, rad: f32) {
 
 
 fn sub_ink(p: &Palette) -> Color32 {
-    with_alpha(p.txt, if p.dark { 0.54 } else { 0.56 })
+    let base = if p.dark { 0.54 } else { 0.56 };
+    with_alpha(p.txt, base + 0.20 * p.vivid)
 }
 
 fn fmt_listened_short(ms: u64) -> String {

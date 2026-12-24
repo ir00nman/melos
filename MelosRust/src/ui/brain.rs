@@ -2847,21 +2847,22 @@ impl BrainEngine {
         let painter = ui.painter_at(clip_r);
 
         // A) Мягкое свечение ядра + ореолы узлов (halo_tex)
+        let vivid = p.vivid;
         let mut halo_mesh = Mesh::with_texture(halo_id);
         halo_mesh.vertices.reserve(8 + self.halos.len() * 4);
         halo_mesh.indices.reserve(18 + self.halos.len() * 6);
         if light > 0.0 && motion {
-            let eff = ((0.12 + 0.5 * tension + 0.45 * drop + 0.15 * bang_flash) * light).min(0.85);
+            let eff = ((0.12 + 0.5 * tension + 0.45 * drop + 0.15 * bang_flash) * light * (1.0 + 0.55 * vivid)).min(1.0);
             if eff > 0.02 {
                 let lc = if !p.dark {
                     p.acc
                 } else if look.accent == Accent::Auto && p.covered {
-                    lerp_color(p.acc, Color32::WHITE, 0.35)
+                    lerp_color(p.acc, Color32::WHITE, 0.35 - 0.25 * vivid)
                 } else {
                     Color32::WHITE
                 };
-                let glow_r = radius * 0.50;
-                let ga = (eff * 0.143).clamp(0.0, 0.28);
+                let glow_r = radius * (0.50 + 0.08 * vivid);
+                let ga = (eff * (0.143 + 0.12 * vivid)).clamp(0.0, 0.28 + 0.16 * vivid);
                 crate::ui::immersion::add_halo_oct(
                     &mut halo_mesh,
                     rect.left() + cx,
@@ -2872,10 +2873,10 @@ impl BrainEngine {
             }
         }
         if !self.halos.is_empty() {
-            let hc = lerp_color(base, hi_col, 0.6);
+            let hc = lerp_color(base, hi_col, 0.6 - 0.18 * vivid);
             for hl in &self.halos {
-                let rad = hl[2] * 0.5;
-                let a = (0.22 * hl[3]).clamp(0.0, 1.0);
+                let rad = hl[2] * (0.5 + 0.22 * vivid);
+                let a = ((0.22 + 0.24 * vivid) * hl[3]).clamp(0.0, 1.0);
                 if rad >= 1.0 && a >= 0.01 {
                     add_quad(&mut halo_mesh, rect.left() + hl[0], rect.top() + hl[1], rad, with_alpha(hc, a));
                 }
@@ -2916,7 +2917,7 @@ impl BrainEngine {
                 if vis <= 0.0 {
                     continue;
                 }
-                let a = vis * st.base * (0.55 + 0.45 * (time * st.tw + st.ph).sin()) * dim_ef;
+                let a = (vis * st.base * (0.55 + 0.45 * (time * st.tw + st.ph).sin()) * dim_ef * (1.0 + 0.55 * vivid)).min(1.0);
                 if a <= 0.03 {
                     continue;
                 }
@@ -2926,9 +2927,9 @@ impl BrainEngine {
                 let col = if st.tint { base } else { p.txt };
                 add_quad(&mut star_mesh, sx, sy, r * CIRCLE_QUAD_SCALE, with_alpha(col, a));
                 if st.spark {
-                    let l_ray = r * 5.2;
-                    let hw = (r * 0.28).max(0.5);
-                    let c_mid = with_alpha(col, (a * 0.55).min(1.0));
+                    let l_ray = r * (5.2 + 1.4 * vivid);
+                    let hw = (r * (0.28 + 0.08 * vivid)).max(0.5);
+                    let c_mid = with_alpha(col, (a * (0.55 + 0.30 * vivid)).min(1.0));
                     let c_tip = Color32::TRANSPARENT;
                     add_ray(&mut star_mesh, sx, sy, sx - l_ray, sy, hw, c_mid, c_tip);
                     add_ray(&mut star_mesh, sx, sy, sx + l_ray, sy, hw, c_mid, c_tip);
@@ -2995,19 +2996,23 @@ impl BrainEngine {
                     hot_col,
                 )
             } else {
-                let mix = if hot { 0.9 } else { near * if is_line { 0.6 } else { 0.4 } };
-                let alpha = ((0.25 + near * 0.75) * v.min(1.0) * if is_line { 1.15 } else { 1.0 }).clamp(0.12, 1.0);
+                let mix = if hot {
+                    0.9 - 0.12 * vivid
+                } else {
+                    near * if is_line { 0.6 - 0.10 * vivid } else { 0.4 - 0.10 * vivid }
+                };
+                let alpha = ((0.25 + near * 0.75) * v.min(1.0) * if is_line { 1.15 + 0.25 * vivid } else { 1.0 + 0.20 * vivid }).clamp(0.12, 1.0);
                 let bright_k = if hot { 0.55 + 0.45 * dim_ef } else { dim_ef };
                 (
                     origin_x + gx as f32 * cell + off,
                     origin_y + gy as f32 * cell + off,
                     dot,
-                    with_alpha(lerp_color(base, hi_col, mix), alpha * bright_k),
+                    with_alpha(lerp_color(base, hi_col, mix), (alpha * bright_k).min(1.0)),
                 )
             };
             add_pixel_rect(&mut dot_mesh, x0, y0, sz, col);
             if do_split {
-                let a_frac = col.a() as f32 / 255.0 * 0.28;
+                let a_frac = (col.a() as f32 / 255.0 * (0.28 + 0.22 * vivid)).min(1.0);
                 if let Some(ml) = split_l.as_mut() {
                     add_pixel_rect(ml, x0 - split_px, y0, sz, with_alpha(p.c3, a_frac));
                 }
@@ -3217,8 +3222,9 @@ impl BrainEngine {
         let ppp = ctx.pixels_per_point().max(1.0);
         let cell = self.cell_px.max(2.0);
         let dot_sz = ((cell * 0.72 * ppp).round().max(1.5)) / ppp;
+        let vivid = p.vivid;
         let hi_col = if p.dark { Color32::WHITE } else { p.txt };
-        let col = lerp_color(p.acc, hi_col, 0.35);
+        let col = lerp_color(p.acc, hi_col, 0.35 - 0.15 * vivid);
         let snap_px = |v: f32, d: f32| ((v - d * 0.5) * ppp).round() / ppp;
 
         let len = (target - src).length();
@@ -3229,7 +3235,7 @@ impl BrainEngine {
             let pt = quad(t);
             let gx = (pt.x / cell).round() * cell;
             let gy = (pt.y / cell).round() * cell;
-            let a = (0.35 + 0.58 * t) * reach;
+            let a = ((0.35 + 0.58 * t) * (1.0 + 0.25 * vivid) * reach).min(1.0);
             let d = (dot_sz * (0.85 + 0.35 * t) * ppp).round().max(1.0) / ppp;
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(snap_px(gx, d), snap_px(gy, d)), Vec2::splat(d)),
@@ -3281,12 +3287,13 @@ pub fn draw_bursts_and_ripples(ctx: &Context, pulse: &PulseState, p: &Palette) {
         egui::Order::Foreground,
         egui::Id::new("fx_burst_ripple"),
     ));
+    let vivid = p.vivid;
     for r in &pulse.ripples {
         let u = (r.age / 0.56).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - u).powi(3);
         let rad = 6.0 + 22.0 * ease;
-        let dot_r = (1.6 * (1.0 - u * 0.6)).max(0.5);
-        let a = (1.0 - u) * 0.9;
+        let dot_r = (1.6 * (1.0 + 0.22 * vivid) * (1.0 - u * 0.6)).max(0.5);
+        let a = ((1.0 - u) * (0.9 + 0.1 * vivid)).min(1.0);
         // 10 вращающихся точек без сплошного круга.
         for i in 0..10 {
             let ang = (i as f32 / 10.0) * std::f32::consts::TAU + u * 0.6;
@@ -3299,11 +3306,11 @@ pub fn draw_bursts_and_ripples(ctx: &Context, pulse: &PulseState, p: &Palette) {
         let ease = 1.0 - (1.0 - u).powi(3);
         // Расширяющийся ореол вокруг источника всплеска
         let halo_r = 12.0 + 42.0 * b.power * ease;
-        let halo_a = (1.0 - u) * (1.0 - u) * 0.34;
+        let halo_a = (1.0 - u) * (1.0 - u) * (0.34 + 0.24 * vivid);
         painter.circle_stroke(
             b.pos,
             halo_r,
-            egui::Stroke::new(2.2 * (1.0 - 0.5 * u), with_alpha(b.color, halo_a)),
+            egui::Stroke::new((2.2 + 0.9 * vivid) * (1.0 - 0.5 * u), with_alpha(b.color, halo_a)),
         );
         // 12 частиц с разными скоростями и размерами
         let count = 12usize;
@@ -3313,8 +3320,8 @@ pub fn draw_bursts_and_ripples(ctx: &Context, pulse: &PulseState, p: &Palette) {
             let ang = (i as f32 / count as f32) * std::f32::consts::TAU + (h1 - 0.5) * 0.35;
             let dist = (10.0 + 52.0 * b.power * (0.55 + 0.65 * h2)) * ease;
             let pos = Pos2::new(b.pos.x + ang.cos() * dist, b.pos.y + ang.sin() * dist);
-            let a = (1.0 - u) * 0.88;
-            let rad = ((1.8 + 1.8 * h1) * (1.0 - 0.55 * u)).max(0.7);
+            let a = ((1.0 - u) * (0.88 + 0.12 * vivid)).min(1.0);
+            let rad = ((1.8 + 1.8 * h1) * (1.0 + 0.28 * vivid) * (1.0 - 0.55 * u)).max(0.7);
             painter.circle_filled(pos, rad, with_alpha(b.color, a));
         }
     }
@@ -3491,9 +3498,10 @@ impl DotCoverState {
             } else {
                 0.0
             };
-            let a = (0.18 + b * 0.8 + beat * 0.3).clamp(0.0, 1.0);
+            let vivid = p.vivid;
+            let a = (0.18 + 0.14 * vivid + b * (0.8 + 0.2 * vivid) + beat * (0.3 + 0.2 * vivid)).clamp(0.0, 1.0);
             let col = with_alpha(lerp_color(p.acc, p.c2, k as f32 / count as f32), a);
-            painter.circle_filled(pt, dot * (1.0 + b * 0.8) * 0.5, col);
+            painter.circle_filled(pt, dot * (1.0 + b * (0.8 + 0.35 * vivid)) * 0.5, col);
         }
     }
 }
