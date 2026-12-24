@@ -14,8 +14,8 @@ use crate::ui::images::ImageCache;
 use crate::ui::kit::{icon_btn, secondary_btn, switch_row, text_trunc};
 use crate::ui::state::{post_ui, NavState, Screen, UiCmd, MELOS_SECTION};
 use crate::ui::theme::{
-    font_bold, font_medium, font_semibold, lerp_c, tracks_count, with_alpha, Accent, Look, Palette,
-    ThemeMode, FS_BODY, FS_DISPLAY, FS_SM, FS_TITLE, R_BTN, R_LG, R_MD, R_SM,
+    font_bold, font_medium, font_semibold, lerp_c, luminance, tracks_count, with_alpha, Accent,
+    Look, Palette, ThemeMode, FS_BODY, FS_DISPLAY, FS_SM, FS_TITLE, R_BTN, R_LG, R_MD, R_SM,
 };
 use egui::epaint::{Mesh, RectShape, Vertex};
 use egui::{
@@ -1266,7 +1266,22 @@ impl SheetsState {
             });
         }
 
-        if switch_row(ui, p, "Повышенный контраст", None, &mut look.vivid) {
+        if step_slider_row(
+            ui,
+            p,
+            "Контрастность",
+            &crate::ui::theme::CONTRAST_LABELS,
+            &mut look.contrast,
+        ) {
+            look.save();
+        }
+        if step_slider_row(
+            ui,
+            p,
+            "Яркость эффектов",
+            &crate::ui::theme::FX_BRIGHT_LABELS,
+            &mut look.fx_brightness,
+        ) {
             look.save();
         }
         if switch_row(ui, p, "Анимации", None, &mut look.motion) {
@@ -3043,7 +3058,7 @@ fn paint_rainbow_disc(painter: &egui::Painter, center: Pos2, rad: f32) {
 
 fn sub_ink(p: &Palette) -> Color32 {
     let base = if p.dark { 0.54 } else { 0.56 };
-    with_alpha(p.txt, base + 0.20 * p.vivid)
+    with_alpha(p.txt, base + 0.22 * p.contrast01())
 }
 
 fn fmt_listened_short(ms: u64) -> String {
@@ -3324,6 +3339,171 @@ fn seg_setting_row<T: PartialEq + Copy>(
         ui.add_space(4.0);
         settings_seg(ui, p, options, selected)
     }
+}
+
+/// Стильный 4-позиционный слайдер с делениями, плавным ползунком и акцентным свечением.
+fn step_slider_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    labels: &[&str; 4],
+    val: &mut u8,
+) -> bool {
+    let cur = (*val).min(3);
+    let track_w = 136.0_f32;
+    let pad_x = 12.0_f32;
+    let hit_w = track_w + pad_x * 2.0;
+    let lbl_slot_w = 64.0_f32;
+    let right_w = lbl_slot_w + 10.0 + hit_w;
+    let mut changed = false;
+
+    let draw_slider = |ui: &mut Ui, val: &mut u8, changed: &mut bool| {
+        let id = ui.make_persistent_id(("step_slider", label));
+        let (hit_r, resp) = ui.allocate_exact_size(Vec2::new(hit_w, 32.0), Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let x0 = hit_r.left() + pad_x;
+        let x1 = hit_r.right() - pad_x;
+        let cy = hit_r.center().y;
+        let span = (x1 - x0).max(1.0);
+
+        if resp.clicked() || resp.dragged() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                let raw = ((ptr.x - x0) / span).clamp(0.0, 1.0);
+                let next = (raw * 3.0).round().clamp(0.0, 3.0) as u8;
+                if next != *val {
+                    *val = next;
+                    *changed = true;
+                }
+            }
+        }
+
+        let target_t = (*val).min(3) as f32 / 3.0;
+        let t = ui
+            .ctx()
+            .animate_value_with_time(id, target_t, 0.14)
+            .clamp(0.0, 1.0);
+        let active = resp.hovered() || resp.dragged();
+        let tx = x0 + span * t;
+        let thumb_col = lerp_c(p.acc, p.c2, t);
+        let painter = ui.painter();
+
+        // Базовый трек
+        let rail_h = 4.0_f32;
+        let rail_r = Rect::from_min_max(
+            Pos2::new(x0, cy - rail_h * 0.5),
+            Pos2::new(x1, cy + rail_h * 0.5),
+        );
+        painter.rect_filled(
+            rail_r,
+            CornerRadius::same(2),
+            with_alpha(p.txt, if p.dark { 0.14 } else { 0.12 }),
+        );
+
+        // Активная светящаяся полоса (градиент acc → c2)
+        if t > 0.005 {
+            let glow_h = if active { 10.0 } else { 8.0 };
+            let glow_r = Rect::from_min_max(
+                Pos2::new(x0 - 2.0, cy - glow_h * 0.5),
+                Pos2::new(tx + 2.0, cy + glow_h * 0.5),
+            );
+            painter.rect_filled(
+                glow_r,
+                CornerRadius::same((glow_h * 0.5) as u8),
+                with_alpha(thumb_col, if active { 0.24 } else { 0.14 }),
+            );
+            let segs = 10usize;
+            for s in 0..segs {
+                let u0 = s as f32 / segs as f32 * t;
+                let u1 = (s + 1) as f32 / segs as f32 * t;
+                let sx0 = x0 + span * u0;
+                let sx1 = x0 + span * u1;
+                let sc = lerp_c(p.acc, p.c2, (u0 + u1) * 0.5);
+                let sr = Rect::from_min_max(
+                    Pos2::new(sx0, cy - rail_h * 0.5),
+                    Pos2::new(sx1 + 0.5, cy + rail_h * 0.5),
+                );
+                let rad = if s == 0 && s + 1 == segs {
+                    CornerRadius::same(2)
+                } else if s == 0 {
+                    CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }
+                } else if s + 1 == segs {
+                    CornerRadius { ne: 2, se: 2, nw: 0, sw: 0 }
+                } else {
+                    CornerRadius::ZERO
+                };
+                painter.rect_filled(sr, rad, sc);
+            }
+        }
+
+        // 4 точки-деления (пройденные светятся акцентом)
+        for i in 0..4usize {
+            let u = i as f32 / 3.0;
+            let dx = x0 + span * u;
+            let lit = u <= t + 0.02;
+            let dc = if lit {
+                lerp_c(p.acc, p.c2, u)
+            } else {
+                with_alpha(p.txt, if p.dark { 0.28 } else { 0.22 })
+            };
+            painter.circle_filled(Pos2::new(dx, cy), if lit { 3.3 } else { 2.8 }, dc);
+        }
+
+        // Ползунок с мягким ореолом
+        let halo_r = if resp.dragged() {
+            13.5
+        } else if resp.hovered() {
+            11.5
+        } else {
+            9.5
+        };
+        painter.circle_filled(
+            Pos2::new(tx, cy),
+            halo_r,
+            with_alpha(thumb_col, if active { 0.26 } else { 0.14 }),
+        );
+        let knob_r = if resp.dragged() { 8.5 } else { 7.5 };
+        painter.circle_filled(Pos2::new(tx, cy), knob_r, thumb_col);
+        let core_r = if p.dark { 3.2 } else { 3.0 };
+        let core_col = if luminance(thumb_col) > 0.65 {
+            Color32::from_rgb(0x11, 0x11, 0x11)
+        } else {
+            Color32::WHITE
+        };
+        painter.circle_filled(Pos2::new(tx, cy), core_r, core_col);
+    };
+
+    if ui.available_width() >= right_w + 130.0 {
+        setting_row_sub(ui, p, label, None, right_w, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (lr, _) = ui.allocate_exact_size(Vec2::new(lbl_slot_w, 20.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(lr.right(), lr.center().y),
+                    Align2::RIGHT_CENTER,
+                    labels[cur as usize],
+                    FontId::new(FS_SM, FontFamily::Proportional),
+                    sub_ink(p),
+                );
+                draw_slider(ui, val, &mut changed);
+            });
+        });
+    } else {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .font(FontId::new(FS_BODY, font_medium()))
+                    .color(p.txt),
+            );
+            ui.label(
+                egui::RichText::new(labels[cur as usize])
+                    .font(FontId::new(FS_SM, FontFamily::Proportional))
+                    .color(sub_ink(p)),
+            );
+        });
+        draw_slider(ui, val, &mut changed);
+    }
+    changed
 }
 
 /// Единый капсульный степпер `[ − | значение | + ]` высотой 32px.

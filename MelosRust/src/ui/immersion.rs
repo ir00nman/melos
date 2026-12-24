@@ -226,7 +226,10 @@ impl ImmersionFxState {
         }
 
         if p.covered && self.cover_glow_alpha > 0.01 {
-            let v = p.vivid;
+            let fxb = p.fx_boost();
+            let amb_mul = if fxb >= 0.0 { 1.0 + 0.28 * fxb } else { 1.0 + 0.80 * fxb };
+            let flash_mul = if fxb >= 0.0 { 1.0 + 1.25 * fxb } else { 1.0 + 1.05 * fxb };
+            let c01 = p.contrast01();
             let time_s = if animate { (now % 10_000_000) as f32 / 1000.0 } else { 0.0 };
             for i in 0..3 {
                 let tg = if i == self.bd_blob_turn { 1.0 } else { 0.0 };
@@ -237,13 +240,12 @@ impl ImmersionFxState {
                 };
                 self.bd_blob_glow[i] += (tg - self.bd_blob_glow[i]) * k;
             }
-            let theme_k = if p.dark { 1.0 } else { 0.55 + 0.15 * v };
+            let theme_k = if p.dark { 1.0 } else { 0.55 + 0.14 * c01 };
             let calm_k = 1.0 - 0.6 * pulse.st_calm;
-            let beat_power = if look.motion { pulse.bass * (0.09 + 0.16 * v) } else { 0.0 };
-            let blob_r = w.max(h) * (0.62 - 0.12 * v);
+            let beat_power = if look.motion { pulse.bass * 0.09 * flash_mul } else { 0.0 };
+            let blob_r = w.max(h) * (0.62 - 0.11 * c01);
             let cols = [p.acc, p.c2, p.c3];
             let base_as = [0.26_f32, 0.21, 0.20];
-            let vivid_mul = 1.0 + 0.28 * v;
             let anchors = [
                 (0.22 + 0.08 * (time_s * 0.13).sin(), 0.30 + 0.10 * (time_s * 0.11).cos()),
                 (0.80 + 0.07 * (time_s * 0.09).cos(), 0.25 + 0.08 * (time_s * 0.15).sin()),
@@ -253,7 +255,7 @@ impl ImmersionFxState {
             m.vertices.reserve(24);
             m.indices.reserve(54);
             for i in 0..3 {
-                let a = ((base_as[i] * vivid_mul + beat_power * self.bd_blob_glow[i]) * theme_k * calm_k * self.cover_glow_alpha).clamp(0.0, 0.44);
+                let a = ((base_as[i] * amb_mul + beat_power * self.bd_blob_glow[i]) * theme_k * calm_k * self.cover_glow_alpha).clamp(0.0, 0.54);
                 if a > 0.003 {
                     add_halo_oct(
                         &mut m,
@@ -280,11 +282,14 @@ impl ImmersionFxState {
             } else {
                 0.0
             };
-            let v = p.vivid;
-            let k = if p.dark { 1.0 } else { 0.7 + 0.15 * v };
+            let fxb = p.fx_boost();
+            let amb_mul = if fxb >= 0.0 { 1.0 + 0.35 * fxb } else { 1.0 + 0.85 * fxb };
+            let wave_mul = 1.0 + 0.95 * fxb;
+            let c01 = p.contrast01();
+            let k = if p.dark { 1.0 } else { 0.7 + 0.15 * c01 };
             let base_col = with_alpha(
-                lerp_c(p.txt, p.acc, 0.35 + 0.45 * v),
-                (0.05 + 0.025 * imm_d) * (1.0 + 0.35 * v) * k,
+                lerp_c(p.txt, p.acc, 0.35 + 0.45 * c01),
+                (0.05 + 0.025 * imm_d) * amb_mul * k,
             );
             let base_sz = (1.7 * ppp).round().max(1.0) / ppp;
             let snap_px = |v: f32, sz: f32| ((v - sz * 0.5) * ppp).round() / ppp;
@@ -356,13 +361,13 @@ impl ImmersionFxState {
                         let inner = (front - band).max(0.0);
                         let outer_sq = outer * outer;
                         let inner_sq = inner * inner;
-                        let lit_sz = ((1.7 * (1.3 + 0.25 * imm.drop_level + 0.25 * v)) * ppp)
+                        let lit_sz = ((1.7 * (1.3 + 0.25 * imm.drop_level + 0.25 * fxb.max(0.0))) * ppp)
                             .round()
                             .max(2.0)
                             / ppp;
                         let lit_col = with_alpha(
                             p.acc,
-                            (0.05 + (0.22 + 0.16 * imm.drop_level + (0.22 + 0.14 * imm.drop_level) * v) * beat) * k,
+                            ((0.05 + (0.22 + 0.16 * imm.drop_level) * beat) * wave_mul * k).clamp(0.0, 0.95),
                         );
 
                         // Рисуем поверх только подсвеченные точки в узком кольце волны (~150 шт вместо 4000)
@@ -413,11 +418,13 @@ impl ImmersionFxState {
         }
 
         if self.cover_glow_alpha > 0.01 {
-            let v = p.vivid;
-            let light_k = if p.dark { 1.0 } else { 0.65 + 0.15 * v };
-            let a_main = (0.14 + 0.07 * v) * light_k * self.cover_glow_alpha;
-            let a_sec = (0.11 + 0.06 * v) * light_k * self.cover_glow_alpha;
-            let r1 = w.max(h) * (0.90 - 0.16 * v);
+            let fxb = p.fx_boost();
+            let amb_mul = if fxb >= 0.0 { 1.0 + 0.28 * fxb } else { 1.0 + 0.80 * fxb };
+            let c01 = p.contrast01();
+            let light_k = if p.dark { 1.0 } else { 0.65 + 0.14 * c01 };
+            let a_main = (0.14 * amb_mul * light_k * self.cover_glow_alpha).clamp(0.0, 0.32);
+            let a_sec = (0.11 * amb_mul * light_k * self.cover_glow_alpha).clamp(0.0, 0.26);
+            let r1 = w.max(h) * (0.90 - 0.15 * c01);
             let r2 = r1 * 0.80;
             let mut m = Mesh::with_texture(halo_id);
             m.vertices.reserve(16);
@@ -465,21 +472,22 @@ impl ImmersionFxState {
             egui::Order::Foreground,
             egui::Id::new("palette_wave_fx"),
         ));
-        let v = p.vivid;
+        let fxb = p.fx_boost();
+        let flash_mul = if fxb >= 0.0 { 1.0 + 1.20 * fxb } else { 1.0 + 1.0 * fxb };
         let origin = palette_wave_origin(win_rect, look, pulse, imm);
         let max_r = (origin.x - win_rect.left())
             .max(win_rect.right() - origin.x)
             .hypot((origin.y - win_rect.top()).max(win_rect.bottom() - origin.y));
         let ease = 1.0 - (1.0 - u).powi(3);
         let rad = max_r * ease;
-        let fill_a = (1.0 - u) * (1.0 - u) * (0.09 + 0.10 * v);
-        let ring_a = (1.0 - u) * (1.0 - u) * (0.22 + 0.24 * v);
+        let fill_a = ((1.0 - u) * (1.0 - u) * 0.09 * flash_mul).clamp(0.0, 0.26);
+        let ring_a = ((1.0 - u) * (1.0 - u) * 0.22 * flash_mul).clamp(0.0, 0.56);
         let mut mesh = Mesh::default();
         if rad > 1.0 && fill_a > 0.002 {
             add_disc_mesh(&mut mesh, origin.x, origin.y, rad, with_alpha(wc, fill_a), 64);
         }
         if rad > 1.0 && ring_a > 0.002 {
-            let sw = (28.0 + 10.0 * v) * (1.0 - u * 0.6);
+            let sw = (28.0 + 10.0 * fxb.max(0.0)) * (1.0 - u * 0.6);
             add_ring_mesh(
                 &mut mesh,
                 origin.x,
@@ -601,22 +609,47 @@ impl ImmersionFxState {
 
         let painter = ui.painter_at(win_rect);
 
-        // Режим 0: Аврора — два мягких радиальных поля, дышат по очереди
-        let v = p.vivid;
+        // Режим 0: Аврора — два мягких радиальных поля, дышат по очереди + цветная вспышка на дропе
+        let fxb = p.fx_boost();
+        let fx_pos = fxb.max(0.0);
+        let amb_mul = if fxb >= 0.0 { 1.0 + 0.25 * fxb } else { 1.0 + 0.90 * fxb };
+        let flash_mul = if fxb >= 0.0 { 1.0 + 1.25 * fxb } else { 1.0 + 1.05 * fxb };
+        let ring_mul = 1.0 + 0.95 * fxb;
+
+        // Цветная полноэкранная вспышка от центра Brain на дропах и сильных бочках (усиливается «Яркостью эффектов»)
+        let drop_flash = (drop * 0.85 + pulse.punch(now) * 0.30 * (0.4 + 0.6 * energy)).clamp(0.0, 1.0);
+        if drop_flash > 0.02 && d > 0.01 {
+            let flash_a = (drop_flash * (0.07 + 0.14 * fx_pos) * if fxb < 0.0 { 1.0 + fxb } else { 1.0 } * d * theme_k).clamp(0.0, 0.34);
+            if flash_a > 0.004 {
+                let mut fm = Mesh::with_texture(halo_id);
+                fm.vertices.reserve(16);
+                fm.indices.reserve(36);
+                add_halo_oct(&mut fm, cx, cy, max_r * (0.85 + 0.20 * drop_flash), with_alpha(p.acc, flash_a));
+                add_halo_oct(
+                    &mut fm,
+                    cx + (time_sec * 0.4).sin() * w * 0.12,
+                    cy + (time_sec * 0.3).cos() * h * 0.10,
+                    max_r * 0.65,
+                    with_alpha(p.c2, flash_a * 0.72),
+                );
+                painter.add(Shape::mesh(fm));
+            }
+        }
+
         let w_aurora = self.weights[0] * d * theme_k;
         if w_aurora > 0.01 {
             let mod_k = (1.0 - 0.5 * inhale) * (1.0 - 0.45 * calm);
-            let base_a = (0.08 + 0.07 * drop) * (1.0 + 0.25 * v) * w_aurora * mod_k;
-            let pulse_a = (0.08 * bass + 0.09 * drop) * (1.0 + 0.75 * v) * w_aurora * mod_k;
-            let r1 = w.min(h) * (0.56 + 0.16 * drop) * (1.0 - 0.06 * v);
+            let base_a = (0.08 + 0.07 * drop) * amb_mul * w_aurora * mod_k;
+            let pulse_a = (0.08 * bass + 0.09 * drop) * flash_mul * w_aurora * mod_k;
+            let r1 = w.min(h) * (0.56 + 0.16 * drop) * (1.0 - 0.04 * p.contrast01());
             let o1x = cx + (time_sec * 0.20).sin() * w * 0.04;
             let o1y = cy + (time_sec * 0.17).cos() * h * 0.04;
-            let a1 = (base_a + pulse_a * self.aurora_glow[0]).clamp(0.0, 0.30 + 0.10 * v);
+            let a1 = (base_a + pulse_a * self.aurora_glow[0]).clamp(0.0, 0.30 + 0.22 * fx_pos);
 
-            let r2 = w.min(h) * (0.52 + 0.14 * drop) * (1.0 - 0.06 * v);
+            let r2 = w.min(h) * (0.52 + 0.14 * drop) * (1.0 - 0.04 * p.contrast01());
             let o2x = win_rect.left() + w * 0.78 + (time_sec * 0.14).cos() * w * 0.05;
             let o2y = win_rect.top() + h * 0.52 + (time_sec * 0.18).sin() * h * 0.08;
-            let a2 = (base_a * 0.75 + pulse_a * 0.85 * self.aurora_glow[1]).clamp(0.0, 0.26 + 0.10 * v);
+            let a2 = (base_a * 0.75 + pulse_a * 0.85 * self.aurora_glow[1]).clamp(0.0, 0.26 + 0.20 * fx_pos);
 
             let mut m = Mesh::with_texture(halo_id);
             m.vertices.reserve(16);
@@ -651,15 +684,15 @@ impl ImmersionFxState {
                     1.0 - (u - 0.08) / 0.92
                 }
                 .clamp(0.0, 1.0);
-                let a = env * env * (0.22 + 0.22 * v) * ring.strength * w_echo.min(1.0);
+                let a = (env * env * 0.22 * flash_mul * ring.strength * w_echo.min(1.0)).clamp(0.0, 0.62);
                 if a > 0.002 {
                     add_ring_mesh(
                         &mut ring_mesh,
                         cx,
                         cy,
                         rad,
-                        1.3 + 0.9 * v,
-                        0.8 + 0.7 * v,
+                        1.3 + 0.9 * fx_pos,
+                        0.8 + 0.7 * fx_pos,
                         with_alpha(col(ring.color_idx), a),
                         96,
                     );
@@ -677,11 +710,11 @@ impl ImmersionFxState {
                 * (0.16 + 0.36 * drop + 0.16 * tension)
                 * (1.0 - 0.75 * inhale)
                 * (1.0 - 0.45 * calm);
-            let arc_alpha = (0.10 + 0.15 * drop) * (1.0 + 0.80 * v) * w_orbit * (1.0 - 0.5 * calm);
+            let arc_alpha = (0.10 + 0.15 * drop) * ring_mul * w_orbit * (1.0 - 0.5 * calm);
             let radii = [w.min(h) * 0.32, w.min(h) * 0.41];
             let levels = [bass, treble];
             let dirs = [1.0_f32, -0.68];
-            let sw = 1.2 + 0.5 * drop + 0.8 * v;
+            let sw = 1.2 + 0.5 * drop + 0.8 * fx_pos;
             let mut orbit_mesh = Mesh::default();
             orbit_mesh.vertices.reserve(2 * 29 * 4);
             orbit_mesh.indices.reserve(2 * 28 * 18);
@@ -689,8 +722,8 @@ impl ImmersionFxState {
                 let r = radii[i] * (1.0 + 0.04 * levels[i] + 0.04 * drop - 0.04 * inhale);
                 let sweep = (55.0 + 72.0 * levels[i] + 32.0 * drop).to_radians();
                 let start = self.orbit_angle * dirs[i] + (i as f32 * 150.0).to_radians();
-                let c = with_alpha(col(i), arc_alpha.clamp(0.0, 0.28 + 0.20 * v));
-                add_arc_mesh(&mut orbit_mesh, cx, cy, r, start, sweep, sw, 0.8 + 0.6 * v, c, 28);
+                let c = with_alpha(col(i), arc_alpha.clamp(0.0, 0.28 + 0.24 * fx_pos));
+                add_arc_mesh(&mut orbit_mesh, cx, cy, r, start, sweep, sw, 0.8 + 0.6 * fx_pos, c, 28);
             }
             if !orbit_mesh.indices.is_empty() {
                 painter.add(Shape::mesh(orbit_mesh));

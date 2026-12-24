@@ -568,7 +568,7 @@ pub fn seg<T: PartialEq + Copy>(
 pub fn switch_row(ui: &mut Ui, p: &Palette, label: &str, subtitle: Option<&str>, val: &mut bool) -> bool {
     let mut changed = false;
     let avail_w = ui.available_width();
-    let sub_col = with_alpha(p.txt, (if p.dark { 0.54 } else { 0.56 }) + 0.20 * p.vivid);
+    let sub_col = with_alpha(p.txt, (if p.dark { 0.54 } else { 0.56 }) + 0.22 * p.contrast01());
     let text_w = (avail_w - 58.0).max(60.0);
     let sub_galley = subtitle.map(|sub| {
         ui.painter()
